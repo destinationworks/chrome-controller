@@ -58,5 +58,10 @@
     "@earendil-works/pi-coding-agent": {
       "optional": true
     }
+  },
+  "overrides": {
+    "@modelcontextprotocol/sdk": {
+      "cross-spawn": "^7.1.2"
+    }
   }
 }
