@@ -1,0 +1,23 @@
+# 2026-12-02 — MCP tool schemas must satisfy Gemini OpenAPI constraints
+
+- **Status:** Resolved
+- **Task/context:** Investigating why Google Gemini (via Antigravity CLI) rejected every model turn with HTTP 400 when `chrome-controller` MCP tools were registered.
+- **Unexpected observation or failure:** Calling Gemini with `chrome-controller` enabled failed the whole request with `INVALID_ARGUMENT (code 400): GenerateContentRequest.tools[0].function_declarations[29].parameters.properties[actions].items: missing field`. Recursive inspection of `tools/list` also uncovered a second offender: `chrome_query_tabs.inputSchema.properties[queryInfo]` defined `{ type: 'object', description: ... }` without a non-empty `properties` map, which Gemini rejects for nested `OBJECT` nodes.
+- **Evidence:**
+  - `src/mcp.ts` defined `chrome_batch.inputSchema.properties.actions` as `{ type: 'array' }` with no `items`, and `chrome_query_tabs.inputSchema.properties.queryInfo` as `{ type: 'object', description: 'Chrome tabs.query filter object.' }` with no `properties`.
+  - Connecting a real MCP `Client` over `StdioClientTransport` to `src/mcp.ts` and running `assertGeminiCompatibleSchema` on `tools/list` failed on both:
+    - `chrome_query_tabs.inputSchema.properties[queryInfo].properties: missing or non-object field on object schema`
+    - `chrome_batch.inputSchema.properties[actions].items: missing or non-object field on array schema`
+- **Approaches tried:**
+  - **Attempt:** Leave `items` as an untyped `{ type: 'object' }` or use a 24-branch `anyOf`/`oneOf` schema for `chrome_batch.actions`.
+    - **Outcome:** Rejected
+    - **Why:** An empty `{ type: 'object' }` still violates Gemini's requirement that nested `OBJECT` nodes have non-empty `properties`, and a 24-branch `anyOf` bloats the tool schema and risks Gemini schema state-machine complexity limits without matching `chrome_batch`'s permissive parameter forwarding.
+  - **Attempt:** Define explicit Gemini-compatible OpenAPI 3.0 schemas (`QUERY_INFO_SCHEMA` and `BATCH_ACTION_ITEM_SCHEMA`) using only Gemini-supported keywords, locking `action.enum` to `ALLOWED_BATCH_ACTIONS` and `method.enum` to `BATCH_CDP_METHODS` from `src/server.ts`, and enforcing recursive `tools/list` validation in `src/mcp.test.ts`.
+    - **Outcome:** Worked
+    - **Why:** Satisfies both `chrome_batch`'s full batch contract (all 24 allowed actions, CDP input helpers, and per-item timeout overrides) and `chrome_query_tabs`'s Chrome `tabs.QueryInfo` filters while remaining strictly inside Gemini's `FunctionDeclaration.parameters` schema subset.
+- **Root cause:** `src/mcp.ts` defined `chrome_batch.actions` without `items` and `chrome_query_tabs.queryInfo` as an empty nested `object`, and no automated test inspected the live `tools/list` schemas returned by the MCP server.
+- **Resolution:** Added `QUERY_INFO_SCHEMA` and `BATCH_ACTION_ITEM_SCHEMA` in `src/mcp.ts` without weakening any runtime validation in `server.ts` or `Chrome Extension/background.js`, and added recursive `tools/list` Gemini schema compatibility tests and negative validator checks in `src/mcp.test.ts`.
+- **Verification:** `npx tsx --test src/mcp.test.ts`, `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`, and `npm audit --omit=dev` all passed after the final edit.
+- **Prevention/follow-up:** Added a rule in `AGENTS.md` requiring all MCP tool schemas in `src/mcp.ts` to stay within Gemini's OpenAPI schema subset as enforced by the `tools/list` regression tests in `src/mcp.test.ts`.
+- **Reusable learning:** Every MCP tool `inputSchema` exposed via `tools/list` must conform to Gemini's `FunctionDeclaration.parameters` subset (every `type: 'array'` declares `items`, every nested `type: 'object'` declares non-empty `properties`, and no unsupported JSON Schema keywords such as `anyOf`, `oneOf`, `$ref`, or `additionalProperties` are used), and tests must verify the live `tools/list` output recursively.
+- **References:** `src/mcp.ts`, `src/mcp.test.ts`, `src/server.ts`, `AGENTS.md`.
