@@ -77,6 +77,7 @@ While actively working, reread `user-updates.md` for new instructions at least o
 - `src/ipc-client.ts` is the only IPC client; the Pi extension and the MCP server both wrap it. Do not add another copy: a transport fix landed in one copy and not the other.
 - Never rest-destructure (`const { ...params } = parsed`) the result of `JSON.parse` before verifying `parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)`: spreading a JSON string or array enumerates every indexed character or element.
 - When converting a `right`- or `bottom`-anchored DOM element into `left`/`top` coordinates on `mousedown` for dragging, disable CSS transitions before calling `getBoundingClientRect()` so mid-transition dimensions cannot corrupt the drag origin.
+- Every MCP tool `inputSchema` in `src/mcp.ts` must stay within Gemini's OpenAPI schema subset (every `type: 'array'` declares `items`, every nested `type: 'object'` declares non-empty `properties`, and no unsupported JSON Schema keywords are used), as enforced by the recursive `tools/list` regression test in `src/mcp.test.ts`.
 
 ## Chrome Web Store
 

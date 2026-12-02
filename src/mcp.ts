@@ -9,6 +9,7 @@ import { describeIpcFailure, IpcError as TransportIpcError, sendIpcRequest, type
 import { getSocketPath } from './native-host.js';
 import { HEALTH_CHROME_WAIT_MS, HOST_LOCAL_WAIT_MS, ipcClientTimeoutMs, withChromeWait } from './chrome-wait.js';
 import { buildExtractContentExpression, buildExtractRegionsExpression, isNativeOnlyRequest } from './tool-helpers.js';
+import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
 import { probeHost, type ProbeResult, type HostState } from './watchdog.js';
 import {
   normalizeInstanceName,
@@ -416,6 +417,121 @@ export async function handleMcpToolCall(
   throw new Error(`Unknown MCP tool: ${toolName}`);
 }
 
+const QUERY_INFO_SCHEMA = {
+  type: 'object',
+  description: 'Chrome tabs.query filter object.',
+  properties: {
+    active: { type: 'boolean', description: 'Whether the tabs are active in their windows.' },
+    pinned: { type: 'boolean', description: 'Whether the tabs are pinned.' },
+    audible: { type: 'boolean', description: 'Whether the tabs are audible.' },
+    muted: { type: 'boolean', description: 'Whether the tabs are muted.' },
+    highlighted: { type: 'boolean', description: 'Whether the tabs are highlighted.' },
+    discarded: { type: 'boolean', description: 'Whether the tabs are discarded.' },
+    autoDiscardable: { type: 'boolean', description: 'Whether the tabs can be discarded automatically by the browser.' },
+    currentWindow: { type: 'boolean', description: 'Whether the tabs are in the current window.' },
+    lastFocusedWindow: { type: 'boolean', description: 'Whether the tabs are in the last focused window.' },
+    status: { type: 'string', enum: ['unloaded', 'loading', 'complete'], description: 'Tab loading status.' },
+    title: { type: 'string', description: 'Match page titles against a pattern.' },
+    url: { type: 'string', description: 'Match tabs against a URL pattern.' },
+    groupId: { type: 'number', description: 'ID of the group that the tabs are in.' },
+    windowId: { type: 'number', description: 'ID of the parent window.' },
+    windowType: { type: 'string', enum: ['normal', 'popup', 'panel', 'app', 'devtools'], description: 'Type of window the tabs are in.' },
+    index: { type: 'number', description: 'Position of the tabs within their windows.' },
+  },
+};
+
+const BATCH_ACTION_ITEM_SCHEMA = {
+  type: 'object',
+  description: 'One Chrome Controller action payload to execute in the batch.',
+  required: ['action'],
+  properties: {
+    action: {
+      type: 'string',
+      enum: Array.from(ALLOWED_BATCH_ACTIONS),
+      description: 'Allowed Chrome Controller batch action name.',
+    },
+    tabId: { type: 'number', description: 'Target Chrome tab id.' },
+    url: { type: 'string', description: 'URL for createTab or updateTab.' },
+    active: {
+      type: 'boolean',
+      description: 'Whether the tab or visual highlight is active (createTab, updateTab, visualizeAction).',
+    },
+    queryInfo: QUERY_INFO_SCHEMA,
+    activate: { type: 'boolean', description: 'Whether to activate the tab (selectTab).' },
+    funcBody: { type: 'string', description: 'JavaScript function body to execute (executeScript).' },
+    requiredVersion: { type: 'string', description: 'Chrome DevTools Protocol version, default 1.3.' },
+    selector: { type: 'string', description: 'CSS selector for clickSelector, fillSelector, or selectOption.' },
+    elementId: { type: 'number', description: 'Numerical element id tag from snapshotElements.' },
+    text: { type: 'string', description: 'Text to fill into an input (fillSelector).' },
+    value: { type: 'string', description: 'Option value to select (selectOption).' },
+    showOverlay: { type: 'boolean', description: 'Whether to show visual element badges (snapshotElements).' },
+    screenshotOptions: {
+      type: 'object',
+      description: 'Options for captureScreenshot.',
+      properties: {
+        format: { type: 'string', enum: ['png', 'jpeg', 'webp'], description: 'Image format.' },
+        quality: { type: 'number', description: 'Compression quality 0-100.' },
+        fromSurface: { type: 'boolean', description: 'Capture from surface rather than view.' },
+        captureBeyondViewport: { type: 'boolean', description: 'Capture beyond the viewport.' },
+      },
+    },
+    fps: { type: 'number', description: 'Frames per second (captureVideo).' },
+    duration: { type: 'number', description: 'Recording duration in seconds (captureVideo).' },
+    format: { type: 'string', enum: ['jpeg', 'png'], description: 'Frame image format (captureVideo).' },
+    quality: { type: 'number', description: 'Frame compression quality 0-100 (captureVideo).' },
+    reason: { type: 'string', description: 'Reason shown when releasing a tab (releaseTab).' },
+    type: { type: 'string', description: 'Visual action type (visualizeAction).' },
+    x: { type: 'number', description: 'X coordinate in pixels (visualizeAction).' },
+    y: { type: 'number', description: 'Y coordinate in pixels (visualizeAction).' },
+    detail: { type: 'string', description: 'Detail text shown in the overlay feed (visualizeAction).' },
+    button: { type: 'string', enum: ['none', 'left', 'middle', 'right'], description: 'Mouse button (visualizeAction).' },
+    expression: { type: 'string', description: 'JavaScript expression to evaluate (evaluateOnPage).' },
+    returnByValue: { type: 'boolean', description: 'Return evaluation result by value (evaluateOnPage).' },
+    awaitPromise: { type: 'boolean', description: 'Await returned promises (evaluateOnPage).' },
+    timeoutMs: {
+      type: 'number',
+      description: 'Collection window in ms for getConsoleLogs, or explicit per-item wait in ms.',
+    },
+    requestTimeoutMs: { type: 'number', description: 'Explicit per-item request timeout in ms (1-120000).' },
+    closeTabs: { type: 'boolean', description: 'Close AI Tool tabs instead of releasing them (cleanupManagedTabs).' },
+    windowId: { type: 'number', description: 'Target window id (cleanupManagedTabs).' },
+    hidden: { type: 'boolean', description: 'Hide or show the page overlay (setOverlayHidden).' },
+    method: {
+      type: 'string',
+      enum: Array.from(BATCH_CDP_METHODS),
+      description: 'Allowed CDP input method for sendCommand.',
+    },
+    commandParams: {
+      type: 'object',
+      description: 'Parameters for allowed sendCommand CDP methods (Input.insertText or Input.dispatchMouseEvent).',
+      properties: {
+        text: { type: 'string', description: 'Text to insert (Input.insertText).' },
+        animateTyping: { type: 'boolean', description: 'Animate typing character-by-character (Input.insertText).' },
+        typingDelayMs: { type: 'number', description: 'Delay per character in ms (Input.insertText).' },
+        typingJitterMs: { type: 'number', description: 'Per-character delay jitter in ms (Input.insertText).' },
+        sound: { type: 'boolean', description: 'Play typing sound (Input.insertText).' },
+        type: {
+          type: 'string',
+          enum: ['mouseMoved', 'mousePressed', 'mouseReleased', 'mouseWheel'],
+          description: 'Mouse event type (Input.dispatchMouseEvent).',
+        },
+        x: { type: 'number', description: 'X coordinate in pixels (Input.dispatchMouseEvent).' },
+        y: { type: 'number', description: 'Y coordinate in pixels (Input.dispatchMouseEvent).' },
+        button: {
+          type: 'string',
+          enum: ['none', 'left', 'middle', 'right'],
+          description: 'Mouse button (Input.dispatchMouseEvent).',
+        },
+        clickCount: { type: 'number', description: 'Click count (Input.dispatchMouseEvent).' },
+        modifiers: { type: 'number', description: 'Bit field of pressed modifier keys (Input.dispatchMouseEvent).' },
+        buttons: { type: 'number', description: 'Bit field of pressed mouse buttons (Input.dispatchMouseEvent).' },
+        deltaX: { type: 'number', description: 'Horizontal wheel delta in CSS pixels (Input.dispatchMouseEvent).' },
+        deltaY: { type: 'number', description: 'Vertical wheel delta in CSS pixels (Input.dispatchMouseEvent).' },
+      },
+    },
+  },
+};
+
 async function main(): Promise<void> {
   const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
@@ -439,7 +555,7 @@ async function main(): Promise<void> {
         inputSchema: {
           type: 'object',
           properties: {
-            queryInfo: { type: 'object', description: 'Chrome tabs.query filter object.' },
+            queryInfo: QUERY_INFO_SCHEMA,
           },
         },
       },
@@ -593,7 +709,12 @@ async function main(): Promise<void> {
           properties: {
             mode: { type: 'string', enum: ['parallel', 'sequential'] },
             stopOnError: { type: 'boolean' },
-            actions: { type: 'array' },
+            actions: {
+              type: 'array',
+              description: 'Ordered list of Chrome Controller action payloads to execute.',
+              minItems: 1,
+              items: BATCH_ACTION_ITEM_SCHEMA,
+            },
           },
           required: ['actions'],
         },
