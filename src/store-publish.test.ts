@@ -12,7 +12,8 @@ import {
 } from '../scripts/store-api.js';
 import { buildPackage, isNewerVersion, readZip } from '../scripts/store-package.js';
 import {
-  closePublisherChrome, consoleFieldPlan, editUrl, inspectControls, labelPattern, openConsoleTab, openSignInChrome, profileInUse, saveDraft, startPublisherChrome, syncFields,
+  closePublisherChrome, consoleFieldPlan, editUrl, inspectControls, labelPattern, openConsoleTab, openSignInChrome,
+  parseComboboxAriaValue, profileInUse, saveDraft, startPublisherChrome, syncFields,
 } from '../scripts/store-console.js';
 import { credentialDeps, parseArgs, runPublish } from '../scripts/store-publish.js';
 import { authorize } from '../scripts/store-oauth.js';
@@ -361,20 +362,47 @@ test('version comparison is numeric per component, as Chrome compares them', () 
 
 // ── Developer Console ─────────────────────────────────────────────────────────
 
-type Control = { value: string; fills: number; ignoreFill?: boolean; tag?: string; optional?: boolean };
+type Control = {
+  value: string;
+  fills: number;
+  ignoreFill?: boolean;
+  tag?: string;
+  optional?: boolean;
+  ariaFormat?: 'legacy' | 'valueAfterColon' | 'expandedQuoted';
+};
 // A console page reduced to labelled controls with the accessible names the live console
 // gives them (recorded 2026-11-10): required fields end in "*", and a combobox's name ends
-// with its current value, e.g. "Category* Developer Tools". getByRole accepts a RegExp for
-// fields and only an exact string for options, so a field is never matched by a substring.
+// with its current value, e.g. "Category* Developer Tools". Newer Developer Console builds
+// also expose `- combobox "Category": Developer Tools` in ariaSnapshot(). getByRole accepts a
+// RegExp for fields and only an exact string for options, so a field is never matched by a substring.
 function fakeConsolePage(controls: Array<[string, string, string, Partial<Control>?]>, options: string[] = ['Developer Tools', 'English']) {
   const registry = [
     ...controls.map(([role, name, value, extra]) => ({ role, name, state: { value, fills: 0, ...extra } as Control })),
     ...options.map((name) => ({ role: 'option', name, state: { value: '', fills: 0 } as Control })),
   ];
-  const accessibleName = (control: typeof registry[number]) => control.role === 'option'
-    ? control.name
-    // A native <select> is named by its label alone; the console's own comboboxes add the value.
-    : `${control.name}${control.state.optional ? '' : '*'}${control.role === 'combobox' && control.state.tag !== 'SELECT' && control.state.value ? ` ${control.state.value}` : ''}`;
+  const accessibleName = (control: typeof registry[number]) => {
+    if (control.role === 'option') return control.name;
+    const isModernCombobox = control.role === 'combobox' && (control.state.ariaFormat === 'valueAfterColon' || control.state.ariaFormat === 'expandedQuoted');
+    // A native <select> and newer Material comboboxes are named by their label alone.
+    const includeValueInName = control.role === 'combobox' && control.state.tag !== 'SELECT' && !isModernCombobox && control.state.value;
+    return `${control.name}${control.state.optional ? '' : '*'}${includeValueInName ? ` ${control.state.value}` : ''}`;
+  };
+  const snapshotLine = (role: string, control: typeof registry[number]) => {
+    const quotedName = `"${accessibleName(control).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    if (role !== 'combobox') return `- ${role} ${quotedName}`;
+    if (control.state.ariaFormat === 'valueAfterColon') {
+      if (!control.state.value) return `- combobox ${quotedName}`;
+      if (control.state.value.includes(': ') || control.state.value.startsWith('"') || control.state.value.includes('\\')) {
+        return `- combobox ${quotedName}: "${control.state.value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+      }
+      return `- combobox ${quotedName}: ${control.state.value}`;
+    }
+    if (control.state.ariaFormat === 'expandedQuoted') {
+      const escapedValue = control.state.value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return `- combobox ${quotedName} [expanded]: "${escapedValue}"`;
+    }
+    return `- combobox ${quotedName}`;
+  };
   let openSelect: Control | undefined;
   const clicks: string[] = [];
   const page = {
@@ -388,12 +416,15 @@ function fakeConsolePage(controls: Array<[string, string, string, Partial<Contro
         evaluate: async (fn: (node: unknown) => string) => fn(matches[0].state.tag === 'SELECT'
           ? { tagName: 'SELECT', selectedOptions: [{ textContent: ` ${matches[0].state.value} ` }], innerText: 'Workflow\nDeveloper Tools\nEducation' }
           : { tagName: 'DIV', innerText: `${matches[0].name}\n${matches[0].state.value}` }),
-        ariaSnapshot: async () => `- ${role} "${accessibleName(matches[0]).replace(/"/g, '\\"')}"`,
+        ariaSnapshot: async () => snapshotLine(role, matches[0]),
         fill: async (value: string) => { matches[0].state.fills += 1; if (!matches[0].state.ignoreFill) matches[0].state.value = value; },
         click: async () => {
           clicks.push(`${role}:${matches[0].name}`);
           if (role === 'combobox') openSelect = matches[0].state;
-          else if (role === 'option' && openSelect) { openSelect.value = String(query.name); openSelect.fills += 1; }
+          else if (role === 'option' && openSelect) {
+            openSelect.fills += 1;
+            if (!openSelect.ignoreFill) openSelect.value = String(query.name);
+          }
         },
       };
     },
@@ -441,6 +472,69 @@ test('a write updates only differing fields, selects options and verifies each b
 test('a select reads its displayed value, not every option it offers', async () => {
   const { page } = fakeConsolePage([['combobox', 'Category', 'Developer Tools', { tag: 'SELECT' }], ['combobox', 'Language', 'English']]);
   assert.deepEqual(await syncFields(page, [field('Category', 'Developer Tools', 'select'), field('Language', 'English', 'select')], { dryRun: true, log: noLog }), []);
+});
+
+test('a modern console combobox with aria value after colon reads and updates its value cleanly', async () => {
+  const matching = fakeConsolePage([
+    ['combobox', 'Category', 'Developer Tools', { optional: true, ariaFormat: 'valueAfterColon' }],
+    ['combobox', 'Language', 'English: "US"\\1', { ariaFormat: 'expandedQuoted' }],
+  ]);
+  assert.deepEqual(
+    await syncFields(
+      matching.page,
+      [field('Category', 'Developer Tools', 'select'), field('Language', 'English: "US"\\1', 'select')],
+      { dryRun: true, log: noLog },
+    ),
+    [],
+  );
+
+  const updating = fakeConsolePage([
+    ['combobox', 'Category', '', { optional: true, ariaFormat: 'valueAfterColon' }],
+    ['combobox', 'Language', 'Spanish', { optional: true, ariaFormat: 'valueAfterColon' }],
+  ]);
+  const changes = await syncFields(
+    updating.page,
+    [field('Category', 'Developer Tools', 'select'), field('Language', 'English', 'select')],
+    { dryRun: false, log: noLog },
+  );
+  assert.deepEqual(changes, [
+    { label: 'Category', from: '', to: 'Developer Tools' },
+    { label: 'Language', from: 'Spanish', to: 'English' },
+  ]);
+  assert.equal(updating.state('Category').value, 'Developer Tools');
+  assert.equal(updating.state('Language').value, 'English');
+
+  const droppedCombobox = fakeConsolePage([
+    ['combobox', 'Category', 'Workflow', { optional: true, ignoreFill: true, ariaFormat: 'valueAfterColon' }],
+  ]);
+  await assert.rejects(
+    syncFields(droppedCombobox.page, [field('Category', 'Developer Tools', 'select')], { dryRun: false, log: noLog }),
+    /did not keep the new value/,
+  );
+});
+
+test('parseComboboxAriaValue handles multiline expanded trees, single-quoted YAML keys, attributes, and empty snapshots', () => {
+  assert.equal(
+    parseComboboxAriaValue(
+      [
+        '- combobox "Category" [disabled] [expanded]:',
+        '  - /placeholder: Choose category',
+        '  - text: Category',
+        '  - listbox:',
+        '    - option "Workflow"',
+        '  - generic: Developer Tools',
+      ].join('\n'),
+      'Category',
+    ),
+    'Developer Tools',
+  );
+  assert.equal(
+    parseComboboxAriaValue('- \'combobox "Category: Primary"\': "Dev: \\"Tools\\""', 'Category: Primary'),
+    'Dev: "Tools"',
+  );
+  assert.equal(parseComboboxAriaValue('- combobox "Category":', 'Category'), '');
+  assert.equal(parseComboboxAriaValue('- combobox "Category": ""', 'Category'), '');
+  assert.equal(parseComboboxAriaValue('- combobox "a.b* Value"', 'a.b'), 'Value');
 });
 
 test('field labels match the console\'s names with "*" and combobox values, but never a longer label', () => {

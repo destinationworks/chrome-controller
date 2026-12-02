@@ -152,15 +152,84 @@ async function controlFor(page, field) {
   return locator;
 }
 
+function unescapeControlText(raw) {
+  return raw.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)/g, (_, seq) => {
+    if (seq === 'n') return '\n';
+    if (seq === 'r') return '\r';
+    if (seq === 't') return '\t';
+    if (seq === 'b') return '\b';
+    if (seq === 'f') return '\f';
+    if (seq.startsWith('x') || seq.startsWith('u')) return String.fromCharCode(parseInt(seq.slice(1), 16));
+    return seq;
+  });
+}
+
+function unquoteYamlScalar(raw) {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return unescapeControlText(trimmed.slice(1, -1)).trim();
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/''/g, "'").trim();
+  }
+  return trimmed;
+}
+
+// Reads the first non-popup, non-prop descendant text from a multiline ariaSnapshot() when
+// Playwright places child ARIA nodes (such as `- generic: Developer Tools`) below the combobox.
+function parseMultilineComboboxValue(lines, label) {
+  const bareLabel = label.trim().replace(/\*$/, '').trim();
+  let skipIndent = Infinity;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    const indentMatch = /^(\s*)-\s+(.*)$/.exec(line);
+    if (!indentMatch) continue;
+    const indent = indentMatch[1].length;
+    if (indent <= skipIndent) skipIndent = Infinity;
+    else continue;
+    const body = indentMatch[2];
+    if (body.startsWith('/')) continue;
+    if (/^(?:listbox|menu)(?:\s|"|:|$)/.test(body)) {
+      skipIndent = indent;
+      continue;
+    }
+    const colon = body.indexOf(':');
+    const candidate = colon === -1 ? '' : unquoteYamlScalar(body.slice(colon + 1));
+    if (candidate && candidate !== bareLabel && candidate !== `${bareLabel}*`) return candidate;
+  }
+  return '';
+}
+
 // A native <select> reports every option as its text, so read the selected one. The console's
 // own comboboxes put their label in innerText too ("Category\nDeveloper Tools"), so their value
-// is read from the accessible name instead, after the label and its "*".
+// is read from ariaSnapshot(): legacy Material embeds the value in the accessible name
+// ("Category* Developer Tools"), while current Developer Console builds place it after the colon
+// (`- combobox "Category": Developer Tools`) or inside child nodes when expanded.
+export function parseComboboxAriaValue(snapshot, label) {
+  const lines = snapshot.trim().split(/\r?\n/);
+  const firstLine = lines[0] ?? '';
+  // Unwrap Playwright's single-quoted key (`- 'combobox "A: B"': Value`) when present.
+  let normalizedFirst = firstLine;
+  const singleQuoted = /^-\s+'((?:[^']|'')*)'(?::\s*(.*))?$/.exec(firstLine);
+  if (singleQuoted) {
+    const innerKey = singleQuoted[1].replace(/''/g, "'");
+    normalizedFirst = `- ${innerKey}${singleQuoted[2] !== undefined ? `: ${singleQuoted[2]}` : ''}`;
+  }
+  const match = /^-\s+\S+\s+"((?:[^"\\]|\\.)*)"(?:\s+\[[^\]]+\])*(?::\s*(.*))?$/.exec(normalizedFirst);
+  if (!match) return '';
+  const name = unescapeControlText(match[1]);
+  const fromName = name.replace(new RegExp(`^${escapeLabel(label)}\\*? ?`), '').trim();
+  if (fromName) return fromName;
+  const inline = unquoteYamlScalar(match[2] ?? '');
+  if (inline) return inline;
+  return parseMultilineComboboxValue(lines, label);
+}
+
 async function readControl(locator, field) {
   if (field.kind !== 'select') return locator.inputValue();
   const native = await locator.evaluate((node) => (node.tagName === 'SELECT' ? (node.selectedOptions[0]?.textContent ?? '').trim() : null));
   if (native !== null) return native;
-  const name = /"((?:[^"\\]|\\.)*)"/.exec(await locator.ariaSnapshot())?.[1]?.replace(/\\(.)/g, '$1') ?? '';
-  return name.replace(new RegExp(`^${escapeLabel(field.label)}\\*? ?`), '').trim();
+  return parseComboboxAriaValue(await locator.ariaSnapshot(), field.label);
 }
 
 // Locates every field before touching any, so a changed layout writes nothing; then, unless
