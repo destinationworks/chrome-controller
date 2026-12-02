@@ -50,8 +50,13 @@ function createWorker(
     tabsGet?: (tabId: number) => Promise<Record<string, unknown>>;
     tabsQuery?: (queryInfo: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
     tabsRemove?: (tabIds: number | number[]) => Promise<void>;
+    tabsCreate?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    tabsGroup?: (opts: Record<string, unknown>) => Promise<number>;
     tabGroupsQuery?: (queryInfo: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
     tabsSendMessage?: (tabId: number, message: Record<string, unknown>) => Promise<unknown>;
+    windowsCreate?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    windowsGetAll?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
+    localStorage?: Map<string, unknown>;
     now?: () => number;
     storageReadsFailing?: boolean;
     timers?: { setTimeout: (fn: () => void, ms?: number) => unknown; clearTimeout: (id: unknown) => void };
@@ -138,6 +143,16 @@ function createWorker(
           sharedStorage.delete(key);
         },
       },
+      ...(options.localStorage ? {
+        local: {
+          async get(key: string) {
+            return options.localStorage!.has(key) ? { [key]: clone(options.localStorage!.get(key)) } : {};
+          },
+          async set(values: Record<string, unknown>) {
+            for (const [key, value] of Object.entries(values)) options.localStorage!.set(key, clone(value));
+          },
+        },
+      } : {}),
     },
     alarms: {
       onAlarm: alarmEvent,
@@ -154,14 +169,29 @@ function createWorker(
       async sendMessage(tabId: number, message: Record<string, unknown>) {
         return options.tabsSendMessage ? options.tabsSendMessage(tabId, message) : { success: true };
       },
-      async group() { chromeTouches.push('tabs.group'); return 1; },
+      async group(opts: Record<string, unknown>) {
+        chromeTouches.push('tabs.group');
+        return options.tabsGroup ? options.tabsGroup(opts) : 1;
+      },
       async remove(tabIds: number | number[]) {
         removeTabCalls += 1;
         if (options.tabsRemove) await options.tabsRemove(tabIds);
       },
       async update() { chromeTouches.push('tabs.update'); return {}; },
-      async create() { return {}; },
+      async create(opts: Record<string, unknown>) {
+        return options.tabsCreate ? options.tabsCreate(opts) : {};
+      },
     },
+    ...(options.windowsCreate || options.windowsGetAll ? {
+      windows: {
+        async create(opts: Record<string, unknown>) {
+          return options.windowsCreate ? options.windowsCreate(opts) : {};
+        },
+        async getAll(opts: Record<string, unknown> = {}) {
+          return options.windowsGetAll ? options.windowsGetAll(opts) : [];
+        },
+      },
+    } : {}),
     tabGroups: {
       onRemoved: eventHook(),
       async query(queryInfo: Record<string, unknown> = {}) {
@@ -1660,4 +1690,202 @@ test('cleanupManagedTabs scopes group and tab cleanup to windowId when provided'
   const invalidResponse = worker.nativeMessages.find((m) => m.id === 921);
   assert.match(String(invalidResponse?.error), /Invalid windowId/);
   assert.equal(removedBatches.length, 1, 'invalid windowId must not widen cleanup to all windows');
+});
+
+test('parallel multi-tab control keeps multiple tabs active and broadcasts overlay state', async () => {
+  const sentMessages: Array<{ tabId: number; message: Record<string, unknown> }> = [];
+  const worker = createWorker(new Map(), {
+    tabsSendMessage: async (tabId, message) => {
+      sentMessages.push({ tabId, message });
+      return { success: true };
+    },
+  });
+  await flushWorkerTasks();
+
+  await worker.nativeOnMessage.emit({ id: 930, action: 'selectTab', tabId: 101, activate: false });
+  await worker.nativeOnMessage.emit({ id: 931, action: 'selectTab', tabId: 102, activate: false });
+
+  const releasedDuringSwitch = sentMessages.filter(
+    (entry) => entry.message.action === 'setControllerState' && entry.message.status === 'released',
+  );
+  assert.equal(releasedDuringSwitch.length, 0, 'selecting a second tab must not release the first tab');
+
+  await worker.nativeOnMessage.emit({ id: 932, action: 'getOverlayState' });
+  const stateReply = worker.nativeMessages.find((m) => m.id === 932)?.result as Record<string, unknown>;
+  assert.deepEqual(stateReply.controlledTabIds, [101, 102]);
+
+  sentMessages.length = 0;
+  await worker.nativeOnMessage.emit({ id: 933, action: 'setOverlayHidden', hidden: true });
+  const overlayTabs = sentMessages
+    .filter((entry) => entry.message.action === 'setOverlayHidden' && entry.message.hidden === true)
+    .map((entry) => entry.tabId);
+  assert.deepEqual(overlayTabs.sort(), [101, 102]);
+
+  await worker.nativeOnMessage.emit({ id: 934, action: 'releaseTab', tabId: 101 });
+  await worker.nativeOnMessage.emit({ id: 935, action: 'getOverlayState' });
+  const afterRelease = worker.nativeMessages.find((m) => m.id === 935)?.result as Record<string, unknown>;
+  assert.deepEqual(afterRelease.controlledTabIds, [102]);
+});
+
+test('concurrent tab grouping in the same window creates only one AI Tool group', async () => {
+  const createdGroups: number[] = [];
+  const tabsGroupCalls: Array<Record<string, unknown>> = [];
+  let nextGroupId = 70;
+  const tabGroupByTab = new Map<number, number>();
+  const worker = createWorker(new Map(), {
+    tabsGet: async (tabId) => ({ id: tabId, windowId: 5, groupId: tabGroupByTab.get(tabId) ?? -1 }),
+    tabGroupsQuery: async ({ windowId, title }) => {
+      if (windowId === 5 && title === 'AI Tool' && createdGroups.length > 0) {
+        return [{ id: createdGroups[0], windowId: 5, title: 'AI Tool' }];
+      }
+      return [];
+    },
+    tabsGroup: async (opts) => {
+      tabsGroupCalls.push(opts);
+      const tabId = opts.tabIds as number;
+      if (opts.groupId === undefined) {
+        const gid = nextGroupId++;
+        createdGroups.push(gid);
+        tabGroupByTab.set(tabId, gid);
+        return gid;
+      }
+      tabGroupByTab.set(tabId, opts.groupId as number);
+      return opts.groupId as number;
+    },
+  });
+  await flushWorkerTasks();
+
+  await Promise.all([
+    worker.nativeOnMessage.emit({ id: 940, action: 'selectTab', tabId: 11, activate: false }),
+    worker.nativeOnMessage.emit({ id: 941, action: 'selectTab', tabId: 12, activate: false }),
+  ]);
+
+  assert.equal(createdGroups.length, 1, 'concurrent operations in one window must share one AI Tool group');
+  assert.equal(tabsGroupCalls[0]?.groupId, undefined);
+  assert.equal(tabsGroupCalls[1]?.groupId, createdGroups[0]);
+});
+
+test('createTab falls back to chrome.windows.create when Chrome has no current window', async () => {
+  const windowCreates: Array<Record<string, unknown>> = [];
+  const worker = createWorker(new Map(), {
+    tabsCreate: async () => {
+      throw new Error('No current window');
+    },
+    windowsCreate: async (opts) => {
+      windowCreates.push(opts);
+      return { id: 9, tabs: [{ id: 555, windowId: 9, url: opts.url, active: true }] };
+    },
+  });
+  await flushWorkerTasks();
+
+  await worker.nativeOnMessage.emit({ id: 950, action: 'createTab', url: 'https://example.com', active: true });
+  const reply = worker.nativeMessages.find((m) => m.id === 950);
+  assert.equal(reply?.error, undefined);
+  assert.equal((reply?.result as Record<string, unknown>)?.id, 555);
+  assert.deepEqual(structuredClone(windowCreates), [{ url: 'https://example.com', focused: true }]);
+});
+
+test('worker persists profileId, sends hello, and reports hasTab and getProfileSummary', async () => {
+  const localStore = new Map<string, unknown>();
+  const worker = createWorker(new Map(), {
+    localStorage: localStore,
+    tabsGet: async (tabId) => {
+      if (tabId === 301) return { id: 301, windowId: 7 };
+      throw new Error(`No tab with id: ${tabId}`);
+    },
+    tabsQuery: async () => [{ id: 301, windowId: 7, active: true }],
+    windowsGetAll: async () => [{ id: 7, focused: true, type: 'normal' }],
+  });
+  await flushWorkerTasks();
+
+  const hello = worker.nativeMessages.find((m) => m.action === 'hello');
+  assert.ok(hello && typeof hello.profileId === 'string' && /^prof_[0-9a-f]{12}$/.test(hello.profileId));
+  assert.equal(localStore.get('chromeControllerProfileId'), hello.profileId);
+
+  await worker.nativeOnMessage.emit({ id: 960, action: 'hasTab', tabId: 301 });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 960)?.result, {
+    exists: true,
+    tabId: 301,
+    windowId: 7,
+    profileId: hello.profileId,
+  });
+
+  await worker.nativeOnMessage.emit({ id: 961, action: 'hasTab', tabId: 999 });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 961)?.result, { exists: false });
+
+  await worker.nativeOnMessage.emit({ id: 962, action: 'getProfileSummary' });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 962)?.result, {
+    profileId: hello.profileId,
+    extensionId: 'a'.repeat(32),
+    windowCount: 1,
+    hasFocusedWindow: true,
+    tabCount: 1,
+    controlledTabIds: [],
+  });
+});
+
+test('getProfileSummary reports hasFocusedWindow false when only unfocused windows have active tabs', async () => {
+  const worker = createWorker(new Map(), {
+    tabsQuery: async () => [{ id: 10, windowId: 1, active: true }],
+    windowsGetAll: async () => [{ id: 1, focused: false, type: 'normal' }],
+  });
+  await flushWorkerTasks();
+
+  await worker.nativeOnMessage.emit({ id: 965, action: 'getProfileSummary' });
+  const summary = worker.nativeMessages.find((m) => m.id === 965)?.result as Record<string, unknown>;
+  assert.equal(summary.windowCount, 1);
+  assert.equal(summary.hasFocusedWindow, false);
+});
+
+test('worker reuses valid stored profileId, regenerates invalid ones, and exposes state via runtime messages', async () => {
+  const validStore = new Map<string, unknown>([['chromeControllerProfileId', 'prof_saved123456']]);
+  const w1 = createWorker(new Map(), { localStorage: validStore });
+  await flushWorkerTasks();
+  const hello1 = w1.nativeMessages.find((m) => m.action === 'hello');
+  assert.equal(hello1?.profileId, 'prof_saved123456');
+
+  const invalidStore = new Map<string, unknown>([['chromeControllerProfileId', 'bad id with spaces!']]);
+  const w2 = createWorker(new Map(), { localStorage: invalidStore });
+  await flushWorkerTasks();
+  const hello2 = w2.nativeMessages.find((m) => m.action === 'hello');
+  assert.match(String(hello2?.profileId), /^prof_[0-9a-f]{12}$/);
+  assert.equal(invalidStore.get('chromeControllerProfileId'), hello2?.profileId);
+
+  await w1.nativeOnMessage.emit({ id: 970, action: 'selectTab', tabId: 88, activate: false });
+  const runtimeHook = (w1.context as unknown as { chrome: { runtime: { onMessage: { emit: (...args: unknown[]) => Promise<void> } } } }).chrome.runtime.onMessage;
+  let connState: Record<string, unknown> | undefined;
+  await runtimeHook.emit({ action: 'getConnectionState' }, {}, (res: Record<string, unknown>) => { connState = res; });
+  assert.equal(connState?.profileId, 'prof_saved123456');
+  assert.deepEqual(structuredClone(connState?.controlledTabIds), [88]);
+});
+
+test('releaseTab during pending tab grouping prevents stale selected state', async () => {
+  let releaseTabsGet!: (tab: Record<string, unknown>) => void;
+  let getCount = 0;
+  const sentMessages: Array<{ tabId: number; message: Record<string, unknown> }> = [];
+  const worker = createWorker(new Map(), {
+    tabsGet: async (tabId) => {
+      getCount += 1;
+      if (getCount === 1) {
+        return new Promise((resolve) => { releaseTabsGet = resolve; });
+      }
+      return { id: tabId, windowId: 1 };
+    },
+    tabsSendMessage: async (tabId, message) => {
+      sentMessages.push({ tabId, message });
+      return { success: true };
+    },
+  });
+  await flushWorkerTasks();
+
+  const selectPromise = worker.nativeOnMessage.emit({ id: 975, action: 'selectTab', tabId: 50, activate: false });
+  await flushWorkerTasks();
+  await worker.nativeOnMessage.emit({ id: 976, action: 'releaseTab', tabId: 50 });
+  releaseTabsGet({ id: 50, windowId: 1 });
+  await selectPromise;
+
+  const selectedStates = sentMessages.filter(
+    (entry) => entry.message.action === 'setControllerState' && entry.message.selected === true,
+  );
+  assert.equal(selectedStates.length, 0, 'released tab must not be re-marked selected after group await');
 });

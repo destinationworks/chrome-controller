@@ -12,9 +12,17 @@
 import net from 'node:net';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { sendIpcRequest } from './ipc-client.js';
 import { getSocketPath, readHostPid, pidFilePathForSocket } from './native-host.js';
 
 export type HostState = 'alive' | 'wedged' | 'stale-socket' | 'down';
+
+export interface ProbeProfileSummary {
+  profileId: string;
+  role?: string;
+  pid?: number;
+  extensionId?: string | null;
+}
 
 export interface ProbeResult {
   state: HostState;
@@ -22,6 +30,7 @@ export interface ProbeResult {
   pid: number | null;
   detail: string;
   liveness?: Record<string, unknown>;
+  profiles?: ProbeProfileSummary[];
 }
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 3000;
@@ -305,6 +314,20 @@ export function formatReport(probe: ProbeResult, recovery?: RecoveryResult): str
       `chrome: connected=${l.chromeConnected} lastMessageAt=${l.lastChromeMessageAt ?? 'never'} pending=${l.pendingRequests}`,
     );
   }
+  const rawProfiles = probe.profiles ?? (Array.isArray(probe.liveness?.profiles) ? probe.liveness.profiles : undefined);
+  if (Array.isArray(rawProfiles) && rawProfiles.length > 0) {
+    const summary = rawProfiles
+      .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry))
+      .map((entry) => {
+        const id = String(entry.profileId ?? 'unknown');
+        const role = entry.role ? String(entry.role) : 'host';
+        const pidText = typeof entry.pid === 'number' && entry.pid > 0 ? ` pid=${entry.pid}` : '';
+        return `${id}(${role}${pidText})`;
+      });
+    if (summary.length > 0) {
+      lines.push(`profiles: ${summary.join(', ')}`);
+    }
+  }
   if (probe.state === 'wedged' && !recovery) {
     lines.push('hint:   run with --recover to escalate SIGTERM -> SIGKILL, then re-enable the extension in chrome://extensions.');
   }
@@ -324,6 +347,17 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const socketPath = getSocketPath();
   const probe = await probeHost(socketPath, timeoutMs);
+  if (probe.state === 'alive') {
+    try {
+      const status = await sendIpcRequest(socketPath, { id: 2, action: 'hostStatus' }, timeoutMs);
+      const res = status.result as { profiles?: unknown } | undefined;
+      if (status.success && res && Array.isArray(res.profiles)) {
+        probe.profiles = res.profiles as ProbeProfileSummary[];
+      }
+    } catch {
+      // Older hosts predating hostStatus still work via hostPing alone.
+    }
+  }
 
   let recovery: RecoveryResult | undefined;
   if (recover && probe.state === 'wedged' && probe.pid !== null) {

@@ -563,3 +563,68 @@ test('probeHost treats a numeric socketPath as a filesystem path, never a TCP po
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('formatReport and runCli surface connected multi-profile topology', async () => {
+  const rendered = formatReport({
+    state: 'alive',
+    socketPath: '/tmp/s.sock',
+    pid: 123,
+    detail: 'ok',
+    profiles: [
+      { profileId: 'prof_leader', role: 'leader', pid: 123 },
+      { profileId: 'prof_peer', role: 'peer', pid: 456 },
+    ],
+  });
+  assert.match(rendered, /profiles: prof_leader\(leader pid=123\), prof_peer\(peer pid=456\)/);
+
+  const original = process.env.CHROME_CONTROLLER_SOCKET;
+  const { dir, socket } = tmpSocket('wd-cli-profiles-');
+  const server = net.createServer((c) => {
+    c.on('data', (chunk) => {
+      for (const line of chunk.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        const req = JSON.parse(line) as { id: number; action: string };
+        if (req.action === 'hostPing') {
+          c.write(JSON.stringify({ id: req.id, success: true, result: { pong: true, pid: 111, uptimeMs: 1000, chromeConnected: true, lastChromeMessageAt: null, pendingRequests: 0 } }) + '\n');
+        } else if (req.action === 'hostStatus') {
+          c.write(JSON.stringify({ id: req.id, success: true, result: { profiles: [{ profileId: 'prof_a', role: 'leader', pid: 111 }, { profileId: 'prof_b', role: 'peer', pid: 222 }] } }) + '\n');
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socket, resolve));
+  process.env.CHROME_CONTROLLER_SOCKET = socket;
+  const output: string[] = [];
+  const origLog = console.log;
+  console.log = (msg: unknown) => { output.push(String(msg)); };
+  try {
+    const code = await runCli(['--json']);
+    assert.strictEqual(code, 0);
+    const parsed = JSON.parse(output.join('')) as { profiles?: unknown[] };
+    assert.deepStrictEqual(parsed.profiles, [
+      { profileId: 'prof_a', role: 'leader', pid: 111 },
+      { profileId: 'prof_b', role: 'peer', pid: 222 },
+    ]);
+
+    output.length = 0;
+    const textCode = await runCli([]);
+    assert.strictEqual(textCode, 0);
+    assert.match(output.join('\n'), /profiles: prof_a\(leader pid=111\), prof_b\(peer pid=222\)/);
+
+    // Malformed entries in profiles must be ignored cleanly.
+    const filtered = formatReport({
+      state: 'alive',
+      socketPath: '/tmp/s.sock',
+      pid: 123,
+      detail: 'ok',
+      profiles: [null as never, 'bad' as never, { profileId: 'prof_ok', role: 'leader' }],
+    });
+    assert.match(filtered, /profiles: prof_ok\(leader\)/);
+  } finally {
+    console.log = origLog;
+    server.close();
+    if (original === undefined) delete process.env.CHROME_CONTROLLER_SOCKET;
+    else process.env.CHROME_CONTROLLER_SOCKET = original;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

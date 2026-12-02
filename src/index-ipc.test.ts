@@ -642,3 +642,30 @@ test('sensitive requests never skip IPC for CHROME_CONTROLLER_URL and never fall
   );
   assert.deepEqual(relayCalls, [], 'sensitive batch must never fall back to the relay when IPC is down');
 });
+
+test('Pi tools forward profileId (including empty string for host fail-closed validation) and preserve profileId in short queryTabs', async () => {
+  const host = await startFakeHost((req, socket) => {
+    if (req.action === 'queryTabs') {
+      socket.write(JSON.stringify({
+        success: true,
+        result: [{ id: 1, title: 'T', url: 'https://a.test', active: true, windowId: 2, profileId: 'prof_1', extra: 'drop' }],
+      }) + '\n');
+      return;
+    }
+    socket.write(JSON.stringify({ success: true, result: { ok: true } }) + '\n');
+  });
+  const tools = loadTools();
+  try {
+    const tabs = parsed(await tools['chrome_query_tabs'].execute('p1', { profileId: 'prof_1' }, undefined));
+    assert.deepEqual(tabs.result, [
+      { id: 1, title: 'T', url: 'https://a.test', active: true, windowId: 2, profileId: 'prof_1' },
+    ]);
+    await tools['chrome_click'].execute('p2', { tabId: 1, selector: '#go', profileId: '' }, undefined);
+    await tools['chrome_type_text'].execute('p3', { tabId: 1, text: 'hi', profileId: 'prof_1' }, undefined);
+    assert.equal(host.requests[0].profileId, 'prof_1');
+    assert.equal(host.requests[1].profileId, '');
+    assert.equal(host.requests[2].profileId, 'prof_1');
+  } finally {
+    await host.close();
+  }
+});

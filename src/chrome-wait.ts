@@ -34,6 +34,19 @@ export const MAX_CHROME_WAIT_MS = 120000;
  */
 export const IPC_CLIENT_MARGIN_MS = 2000;
 
+/**
+ * How much longer a leader host waits for a peer host than that peer's own
+ * Chrome deadline. Strictly less than IPC_CLIENT_MARGIN_MS so the ordering
+ * `chromeWaitMs < peerForwardTimeoutMs < ipcClientTimeoutMs` holds by construction.
+ */
+export const PEER_FORWARD_MARGIN_MS = 1000;
+
+/**
+ * Short bounded wait used when the leader probes connected profiles for routing
+ * (`hasTab`, `getProfileSummary`, `listProfiles`).
+ */
+export const PROFILE_PROBE_WAIT_MS = 3000;
+
 /** The client's wait for an answer the host gives by itself, without Chrome
  *  (hostPing). A Chrome budget does not apply; this matches the watchdog's probe. */
 export const HOST_LOCAL_WAIT_MS = 3000;
@@ -207,6 +220,27 @@ export function withChromeWait(action: string, params: Params): Params {
   return sent;
 }
 
+function hostDeadlineMsForRequest(action: string, params: Params): number {
+  if (GUARDED_ACTIONS.has(action)) {
+    return 3 * DEFAULT_CHROME_WAIT_MS;
+  }
+  try {
+    return chromeWaitMs(action, params);
+  } catch {
+    return DEFAULT_CHROME_WAIT_MS;
+  }
+}
+
+/**
+ * How long a leader host waits for a peer host to execute a forwarded request:
+ * strictly above the peer's Chrome deadline and strictly below the IPC client's
+ * timeout so `chromeWaitMs < peerForwardTimeoutMs < ipcClientTimeoutMs`.
+ */
+export function peerForwardTimeoutMs(action: string, params: Params): number {
+  if (HOST_LOCAL_ACTIONS.has(action)) return HOST_LOCAL_WAIT_MS;
+  return hostDeadlineMsForRequest(action, params) + PEER_FORWARD_MARGIN_MS;
+}
+
 /**
  * How long an IPC client waits for the host: the host's own deadline for this
  * request plus the delivery margin. hostPing, which the host answers without
@@ -217,15 +251,5 @@ export function withChromeWait(action: string, params: Params): Params {
  */
 export function ipcClientTimeoutMs(action: string, params: Params): number {
   if (HOST_LOCAL_ACTIONS.has(action)) return HOST_LOCAL_WAIT_MS;
-  let hostDeadlineMs: number;
-  if (GUARDED_ACTIONS.has(action)) {
-    hostDeadlineMs = 3 * DEFAULT_CHROME_WAIT_MS;
-  } else {
-    try {
-      hostDeadlineMs = chromeWaitMs(action, params);
-    } catch {
-      hostDeadlineMs = DEFAULT_CHROME_WAIT_MS;
-    }
-  }
-  return hostDeadlineMs + IPC_CLIENT_MARGIN_MS;
+  return hostDeadlineMsForRequest(action, params) + IPC_CLIENT_MARGIN_MS;
 }

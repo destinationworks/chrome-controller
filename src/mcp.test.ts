@@ -1533,3 +1533,50 @@ test('handleMcpToolCall sanitizes extract parameters and forwards windowId on cl
     params: { closeTabs: true, windowId: 12 },
   });
 });
+
+test('handleMcpToolCall forwards profileId and windowId when provided and buildHealthReport surfaces profiles', async () => {
+  const calls: Array<{ action: string; params?: Record<string, unknown> }> = [];
+  const fakeRun = async (action: string, params?: Record<string, unknown>) => {
+    calls.push({ action, params });
+    return { ok: true };
+  };
+
+  await handleMcpToolCall('chrome_query_tabs', { profileId: 'prof_abc' }, fakeRun);
+  await handleMcpToolCall('chrome_create_tab', { url: 'https://example.com', windowId: 4, profileId: 'prof_abc' }, fakeRun);
+  await handleMcpToolCall('chrome_click', { tabId: 9, selector: '#ok', profileId: 'prof_abc' }, fakeRun);
+  await handleMcpToolCall('chrome_type_text', { tabId: 9, text: 'hi', profileId: 'prof_abc' }, fakeRun);
+
+  assert.deepEqual(calls[0], { action: 'queryTabs', params: { queryInfo: {}, profileId: 'prof_abc' } });
+  assert.deepEqual(calls[1], { action: 'createTab', params: { url: 'https://example.com', active: undefined, windowId: 4, profileId: 'prof_abc' } });
+  assert.deepEqual(calls[2], { action: 'clickSelector', params: { tabId: 9, selector: '#ok', elementId: undefined, profileId: 'prof_abc' } });
+  assert.equal(calls[3].action, 'batch');
+  assert.equal(calls[3].params?.profileId, 'prof_abc');
+
+  const report = await buildHealthReport(
+    async () => ({ state: 'alive', socketPath: '/s', pid: 1, detail: 'ok' }),
+    async () => [{ id: 9, profileId: 'prof_abc' }],
+    async () => ({ profiles: [{ profileId: 'prof_abc', role: 'leader' }, { profileId: 'prof_def', role: 'peer' }] }),
+  );
+  assert.deepStrictEqual(report.profiles, [
+    { profileId: 'prof_abc', role: 'leader' },
+    { profileId: 'prof_def', role: 'peer' },
+  ]);
+
+  const degradedReport = await buildHealthReport(
+    async () => ({ state: 'alive', socketPath: '/s', pid: 1, detail: 'ok' }),
+    async () => { throw new Error('silent extension'); },
+    async () => ({ profiles: [{ profileId: 'prof_abc', role: 'leader' }] }),
+  );
+  assert.strictEqual(degradedReport.success, false);
+  assert.deepStrictEqual(degradedReport.profiles, [{ profileId: 'prof_abc', role: 'leader' }]);
+
+  await handleMcpToolCall('chrome_batch', { mode: 'parallel', actions: [{ action: 'queryTabs' }], profileId: 'prof_abc' }, fakeRun);
+  await handleMcpToolCall('chrome_mouse', { tabId: 9, action: 'click', x: 1, y: 2, profileId: 'prof_abc' }, fakeRun);
+  await handleMcpToolCall('chrome_cleanup_ai_tabs', { closeTabs: false, profileId: 'prof_abc' }, fakeRun);
+  assert.equal(calls[4].params?.profileId, 'prof_abc');
+  assert.equal(calls[5].params?.profileId, 'prof_abc');
+  assert.deepEqual(calls[6], {
+    action: 'cleanupManagedTabs',
+    params: { closeTabs: false, windowId: undefined, profileId: 'prof_abc' },
+  });
+});

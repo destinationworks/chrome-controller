@@ -1,0 +1,28 @@
+# 2026-12-01 — Multi-profile native-host leader-peer mesh and parallel multi-tab control
+
+- **Status:** Resolved
+- **Task/context:** Investigate blocked `chrome-controller` access reported in the latest *Secure desktop streaming* session and enable parallel many-to-many-to-many operation across multiple Chrome accounts/profiles, multiple agents, and multiple tabs.
+- **Unexpected observation or failure:** A background/windowless Chrome profile held the single global Native Messaging IPC socket (`~/.chrome-controller/run/chrome-controller.sock`) and returned empty `queryTabs` (`[]`) and `Error: No current window` on `createTab`, while the second active Chrome profile's `native-host` process failed to bind with `Native Host socket is already active`. In addition, the extension tracked a single `controlledTabId` (releasing the prior tab on `switchedTab`) and ran concurrent tab-group creation without per-window serialization.
+- **Evidence:**
+  - Session transcript `0a1768be-7f48-46b3-8c10-3dca7a1d82b4` showed `PID 1401` (launched at 02:54 by a windowless Chrome profile) holding `~/.chrome-controller/run/chrome-controller.sock`, returning `[]` and `Error: No current window` while another Chrome profile had open windows.
+  - `src/native-host.ts` previously rejected startup in `prepareSocketPath` whenever any socket already accepted connections, and `Chrome Extension/background.js` previously called `releaseControlledTab(previousTabId, 'switchedTab')` whenever a different `tabId` was targeted.
+- **Approaches tried:**
+  - **Attempt:** Require multiple per-profile socket paths or an external broker daemon.
+    - **Outcome:** Did not work (rejected before implementation).
+    - **Why:** External consumers (such as `secure-clipboard`, MCP clients, and `watchdog`) connect directly to the single well-known `~/.chrome-controller/run/chrome-controller.sock` path without extra configuration or a supervised daemon.
+  - **Attempt:** Leader-Router + Peer Mesh over the single well-known IPC socket (`src/native-host.ts`), combined with persistent per-profile identity (`chromeControllerProfileId`), `controlledTabIds` `Set`, per-window group queue, and `No current window` fallback (`chrome.windows.create`) in `Chrome Extension/background.js`.
+    - **Outcome:** Worked.
+    - **Why:** Preserves zero-daemon single-socket compatibility while letting every Chrome profile register over duplex IPC, routes tabs/creates/batches across profiles concurrently, fails closed on `tabId` collisions or indeterminate guarded admission, and automatically re-elects a new leader if the incumbent exits.
+- **Root cause:** `NativeMessagingHost` assumed a 1:1 singleton relationship between Chrome and the IPC socket, and `background.js` assumed a 1:1 `controlledTabId` and at least one open browser window.
+- **Resolution:**
+  - Added `PEER_FORWARD_MARGIN_MS`, `PROFILE_PROBE_WAIT_MS`, and `peerForwardTimeoutMs` in `src/chrome-wait.ts` and kept routing probe + forward strictly below `ipcClientTimeoutMs`.
+  - Updated `Chrome Extension/background.js` to persist `profileId`, announce `hello`, maintain `controlledTabIds` concurrently without releasing sibling tabs, serialize `ensureControlledTabGroup` per window, deduplicate `chrome.debugger.attach`, add `hasTab` and `getProfileSummary`, and fall back to `chrome.windows.create` on `No current window`.
+  - Updated `src/native-host.ts` to support leader binding, `__registerPeer` duplex forwarding, jittered leader re-election, concurrent IPC dispatch, multi-profile `queryTabs` merging, focused-window `createTab` routing, fail-closed `tabId` collision/guarded checks, cross-profile `batch` execution, and local `hostStatus` topology reporting (preserving `livenessSnapshot()` scalar-only invariant).
+  - Exposed optional `profileId` (and `windowId` on `chrome_create_tab`) in `src/mcp.ts` and `src/index.ts`, plus multi-profile visibility in `buildHealthReport` and `src/watchdog.ts`.
+- **Verification:** Ran `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` after the final edit (including adversarial regression tests for multi-profile routing, guarded isolation, collision rejection, batch smuggling, failover races, and concurrent multi-tab grouping).
+- **Prevention/follow-up:**
+  - Never allow non-`batch` actions carrying `actions`/`commands` to enter `routeBatchAction` when routing in multi-profile mode.
+  - Always bound multi-profile routing probes inside `peerForwardTimeoutMs` so `probe + forward < ipcClientTimeoutMs` holds under silent/slow peers.
+  - Always fail closed on `tabId` collisions or indeterminate peer probes for guarded secret operations unless `profileId` is explicit.
+- **Reusable learning:** When a single well-known local IPC socket must serve multiple producer processes without introducing a separate daemon, a self-electing leader-router + duplex peer mesh with jittered failover preserves existing client compatibility while supporting many-to-many-to-many concurrency.
+- **References:** `src/native-host.ts`, `Chrome Extension/background.js`, `src/chrome-wait.ts`, `src/mcp.ts`, `src/index.ts`, `src/watchdog.ts`.
