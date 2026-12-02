@@ -8,6 +8,7 @@ const KEEPALIVE_INTERVAL_MIN = 1;
 const RELAY_CONFIG_STORAGE_KEY = 'chromeControllerRelayConfig';
 const PROTECTED_TAB_GUARDS_STORAGE_KEY = 'chromeControllerProtectedTabGuards';
 const PROTECTED_TAB_ALARM_PREFIX = 'protected-tab:';
+const PROFILE_ID_STORAGE_KEY = 'chromeControllerProfileId';
 const MAX_GUARD_TTL_SECONDS = 24 * 60 * 60;
 const MIN_RELAY_KEY_BYTES = 32;
 
@@ -21,11 +22,49 @@ let protectedTabStateUnavailable = false;
 let relayConfig = null;
 let relayConfigGeneration = 0;
 let nativePort = null;
+let profileId = null;
 let controlledTabId = null;
-let controlledGroupIdsByWindow = new Map();
+const controlledTabIds = new Set();
+const controlledGroupIdsByWindow = new Map();
+const groupQueueByWindow = new Map();
+const debuggerAttachInFlight = new Map();
 let overlayHidden = false;
 const protectedTabGuardsReady = restoreProtectedTabGuards();
 const relayConfigReady = restoreRelayConfig();
+const profileIdReady = initProfileId();
+
+function generateProfileId() {
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(6);
+    globalThis.crypto.getRandomValues(bytes);
+    return `prof_${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+  }
+  const part = () => Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, '0');
+  return `prof_${(part() + part()).slice(0, 12)}`;
+}
+
+async function initProfileId() {
+  const local = chrome.storage?.local;
+  if (local && typeof local.get === 'function') {
+    try {
+      const stored = await local.get(PROFILE_ID_STORAGE_KEY);
+      const candidate = stored?.[PROFILE_ID_STORAGE_KEY];
+      if (typeof candidate === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(candidate)) {
+        profileId = candidate;
+        return profileId;
+      }
+      profileId = generateProfileId();
+      if (typeof local.set === 'function') {
+        await local.set({ [PROFILE_ID_STORAGE_KEY]: profileId });
+      }
+      return profileId;
+    } catch {
+      // Fall back to an ephemeral profile ID when storage.local is unavailable.
+    }
+  }
+  profileId = generateProfileId();
+  return profileId;
+}
 
 function validRelayConfig(value) {
   return Boolean(
@@ -169,7 +208,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     overlayHidden = Boolean(request.hidden);
     sendResponse({ success: true, hidden: overlayHidden });
   } else if (request.action === 'getOverlayState') {
-    sendResponse({ success: true, overlayHidden, controlledTabId });
+    sendResponse({
+      success: true,
+      overlayHidden,
+      controlledTabId,
+      controlledTabIds: Array.from(controlledTabIds),
+      profileId,
+    });
   } else if (request.action === 'getConnectionState') {
     sendResponse({
       success: true,
@@ -177,7 +222,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       wsConnected: Boolean(socket && socket.readyState === WebSocket.OPEN),
       relayPaired: Boolean(relayConfig),
       extensionId: chrome.runtime.id,
+      profileId,
       controlledTabId,
+      controlledTabIds: Array.from(controlledTabIds),
     });
   }
 });
@@ -216,7 +263,20 @@ function connectNative() {
       void connectWs();
     });
 
-    nativePort.postMessage({ action: 'getRelayConfig' });
+    const connectedPort = nativePort;
+    connectedPort.postMessage({ action: 'getRelayConfig' });
+    void profileIdReady.then((resolvedProfileId) => {
+      if (nativePort !== connectedPort) return;
+      const manifestVersion = typeof chrome.runtime?.getManifest === 'function'
+        ? chrome.runtime.getManifest()?.version ?? null
+        : null;
+      connectedPort.postMessage({
+        action: 'hello',
+        profileId: resolvedProfileId,
+        extensionId: chrome.runtime?.id ?? null,
+        version: manifestVersion,
+      });
+    });
   } catch (err) {
     console.warn('Native messaging connect failed, falling back to WS:', err);
     void connectWs();
@@ -231,6 +291,7 @@ function sendNativeResponse(id, payload) {
 
 async function handleNativeMessage(message) {
   await protectedTabGuardsReady;
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return;
   const { id, action, ...params } = message;
   const sensitive = params.sensitive === true;
   const recoveryClose = sensitive && action === 'removeTab';
@@ -483,32 +544,65 @@ async function getControlledGroupId(windowId) {
   return null;
 }
 
-async function ensureControlledTabGroup(tabId) {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || tab.windowId == null) return null;
+function lastControlledTabId() {
+  let last = null;
+  for (const id of controlledTabIds) last = id;
+  return last;
+}
 
-    const existingGroupId = await getControlledGroupId(tab.windowId);
-    const groupId = await chrome.tabs.group(
-      existingGroupId == null
-        ? { tabIds: tabId }
-        : { tabIds: tabId, groupId: existingGroupId }
-    );
-    controlledGroupIdsByWindow.set(tab.windowId, groupId);
-    await chrome.tabGroups.update(groupId, {
-      title: CONTROLLED_GROUP_TITLE,
-      color: CONTROLLED_GROUP_COLOR,
-      collapsed: false,
-    });
-    return groupId;
+async function ensureControlledTabGroup(tabId) {
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
   } catch (err) {
     console.warn('Could not group controlled tab:', err);
     return null;
+  }
+  if (!tab || tab.windowId == null) return null;
+
+  const windowId = tab.windowId;
+  const previous = groupQueueByWindow.get(windowId) || Promise.resolve();
+  const task = previous.catch(() => {}).then(async () => {
+    try {
+      const freshTab = await chrome.tabs.get(tabId);
+      if (!freshTab || freshTab.windowId == null) return null;
+      const existingGroupId = await getControlledGroupId(freshTab.windowId);
+      if (existingGroupId != null && freshTab.groupId === existingGroupId) {
+        return existingGroupId;
+      }
+      const groupId = await chrome.tabs.group(
+        existingGroupId == null
+          ? { tabIds: tabId }
+          : { tabIds: tabId, groupId: existingGroupId }
+      );
+      controlledGroupIdsByWindow.set(freshTab.windowId, groupId);
+      await chrome.tabGroups.update(groupId, {
+        title: CONTROLLED_GROUP_TITLE,
+        color: CONTROLLED_GROUP_COLOR,
+        collapsed: false,
+      });
+      return groupId;
+    } catch (err) {
+      console.warn('Could not group controlled tab:', err);
+      return null;
+    }
+  });
+  groupQueueByWindow.set(windowId, task);
+  try {
+    return await task;
+  } finally {
+    if (groupQueueByWindow.get(windowId) === task) {
+      groupQueueByWindow.delete(windowId);
+    }
   }
 }
 
 async function releaseControlledTab(tabId, reason = 'released') {
   if (!tabId) return { success: true };
+  controlledTabIds.delete(tabId);
+  if (controlledTabId === tabId) {
+    controlledTabId = lastControlledTabId();
+  }
   await sendTabMessage(tabId, {
     action: 'setControllerState',
     selected: false,
@@ -516,9 +610,6 @@ async function releaseControlledTab(tabId, reason = 'released') {
     reason,
     overlayHidden,
   });
-  if (controlledTabId === tabId) {
-    controlledTabId = null;
-  }
   return { success: true, tabId };
 }
 
@@ -537,8 +628,9 @@ async function cleanupManagedTabs(options = {}) {
 
   if (options.closeTabs === true && tabIds.length > 0) {
     await chrome.tabs.remove(tabIds);
+    for (const id of tabIds) controlledTabIds.delete(id);
     if (tabIds.includes(controlledTabId)) {
-      controlledTabId = null;
+      controlledTabId = lastControlledTabId();
     }
   } else {
     await Promise.all(tabIds.map((tabId) => releaseControlledTab(tabId, 'cleanup')));
@@ -556,14 +648,11 @@ async function cleanupManagedTabs(options = {}) {
 async function setControlledTab(tabId, reason = 'targeted') {
   if (!tabId) return;
 
-  const previousTabId = controlledTabId;
+  controlledTabIds.add(tabId);
   controlledTabId = tabId;
 
-  if (previousTabId && previousTabId !== tabId) {
-    await releaseControlledTab(previousTabId, 'switchedTab');
-  }
-
   await ensureControlledTabGroup(tabId);
+  if (!controlledTabIds.has(tabId)) return;
   await sendTabMessage(tabId, {
     action: 'setControllerState',
     selected: true,
@@ -571,6 +660,26 @@ async function setControlledTab(tabId, reason = 'targeted') {
     reason,
     overlayHidden,
   });
+}
+
+async function ensureDebuggerAttached(tabId, requiredVersion = '1.3') {
+  const inFlight = debuggerAttachInFlight.get(tabId);
+  if (inFlight) return inFlight;
+  const task = (async () => {
+    try {
+      await chrome.debugger.attach({ tabId }, requiredVersion);
+    } catch (err) {
+      if (!/already attached/i.test(err.toString())) throw err;
+    }
+  })();
+  debuggerAttachInFlight.set(tabId, task);
+  try {
+    await task;
+  } finally {
+    if (debuggerAttachInFlight.get(tabId) === task) {
+      debuggerAttachInFlight.delete(tabId);
+    }
+  }
 }
 
 function visualizeAction(tabId, actionType, detail = '', options = {}) {
@@ -777,14 +886,79 @@ async function executeAction(action, params = {}) {
   let result = null;
 
   if (action === 'createTab') {
-    result = await chrome.tabs.create({ url: params.url, active: params.active !== false });
-    await setControlledTab(result.id, 'createTab');
+    const createOpts = { url: params.url, active: params.active !== false };
+    if (Number.isSafeInteger(params.windowId) && params.windowId >= 0) {
+      createOpts.windowId = params.windowId;
+    }
+    try {
+      result = await chrome.tabs.create(createOpts);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/no current window/i.test(msg) && typeof chrome.windows?.create === 'function') {
+        const win = await chrome.windows.create({
+          url: params.url,
+          focused: params.active !== false,
+        });
+        result = win?.tabs?.[0] || win;
+      } else {
+        throw err;
+      }
+    }
+    if (result?.id) {
+      await setControlledTab(result.id, 'createTab');
+    }
   } else if (action === 'queryTabs') {
     result = await chrome.tabs.query(params.queryInfo || {});
+  } else if (action === 'hasTab') {
+    const tabId = Number(params.tabId);
+    if (!Number.isSafeInteger(tabId) || tabId <= 0) {
+      result = { exists: false };
+    } else {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        result = tab && tab.id === tabId
+          ? { exists: true, tabId: tab.id, windowId: tab.windowId, profileId }
+          : { exists: false };
+      } catch {
+        result = { exists: false };
+      }
+    }
+  } else if (action === 'getProfileSummary') {
+    await profileIdReady;
+    const tabs = await chrome.tabs.query({});
+    let windows = [];
+    if (typeof chrome.windows?.getAll === 'function') {
+      try {
+        windows = await chrome.windows.getAll({});
+      } catch {
+        windows = [];
+      }
+    }
+    const nonDevWindows = windows.filter((w) => w && w.type !== 'devtools');
+    const windowIds = new Set(
+      nonDevWindows.map((w) => w.id).filter((id) => typeof id === 'number')
+    );
+    if (windowIds.size === 0) {
+      for (const tab of tabs) {
+        if (typeof tab?.windowId === 'number') windowIds.add(tab.windowId);
+      }
+    }
+    const hasFocusedWindow = nonDevWindows.length > 0
+      ? nonDevWindows.some((w) => w.focused === true)
+      : tabs.some((tab) => tab?.active === true);
+    result = {
+      profileId,
+      extensionId: chrome.runtime?.id ?? null,
+      windowCount: windowIds.size,
+      hasFocusedWindow,
+      tabCount: tabs.length,
+      controlledTabIds: Array.from(controlledTabIds),
+    };
   } else if (action === 'removeTab') {
     await chrome.tabs.remove(params.tabId);
+    controlledTabIds.delete(params.tabId);
     if (controlledTabId === params.tabId) {
-      controlledTabId = null;
+      controlledTabId = lastControlledTabId();
     }
     result = { success: true };
   } else if (action === 'createWindow') {
@@ -797,11 +971,7 @@ async function executeAction(action, params = {}) {
     await setControlledTab(params.tabId || result.id, 'updateTab');
   } else if (action === 'executeScript') {
     await setControlledTab(params.tabId, 'executeScript');
-    try {
-      await chrome.debugger.attach({ tabId: params.tabId }, params.requiredVersion || '1.3');
-    } catch (err) {
-      if (!/already attached/i.test(err.toString())) throw err;
-    }
+    await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     result = await chrome.debugger.sendCommand(
       { tabId: params.tabId },
       'Runtime.evaluate',
@@ -847,11 +1017,7 @@ async function executeAction(action, params = {}) {
     await setControlledTab(params.tabId, 'attachDebugger');
     result = { success: true };
   } else if (action === 'ensureDebugger') {
-    try {
-      await chrome.debugger.attach({ tabId: params.tabId }, params.requiredVersion || '1.3');
-    } catch (err) {
-      if (!/already attached/i.test(err.toString())) throw err;
-    }
+    await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     await setControlledTab(params.tabId, 'ensureDebugger');
     result = { success: true };
   } else if (action === 'detachDebugger') {
@@ -895,11 +1061,7 @@ async function executeAction(action, params = {}) {
     result = await releaseControlledTab(params.tabId, params.reason || 'releaseTab');
   } else if (action === 'captureScreenshot' || action === 'screenshot') {
     await setControlledTab(params.tabId, 'captureScreenshot');
-    try {
-      await chrome.debugger.attach({ tabId: params.tabId }, params.requiredVersion || '1.3');
-    } catch (err) {
-      if (!/already attached/i.test(err.toString())) throw err;
-    }
+    await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     const cmdResult = await chrome.debugger.sendCommand(
       { tabId: params.tabId },
       'Page.captureScreenshot',
@@ -908,11 +1070,7 @@ async function executeAction(action, params = {}) {
     result = { success: true, data: cmdResult, format: (params.screenshotOptions && params.screenshotOptions.format) || 'png' };
   } else if (action === 'captureVideo') {
     await setControlledTab(params.tabId, 'captureVideo');
-    try {
-      await chrome.debugger.attach({ tabId: params.tabId }, params.requiredVersion || '1.3');
-    } catch (err) {
-      if (!/already attached/i.test(err.toString())) throw err;
-    }
+    await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
 
     const fps = Number(params.fps) || 5;
     const duration = Number(params.duration) || 3;
@@ -939,11 +1097,7 @@ async function executeAction(action, params = {}) {
     result = { frames, count: frames.length, fps, duration, format };
   } else if (action === 'evaluateOnPage') {
     await setControlledTab(params.tabId, 'evaluateOnPage');
-    try {
-      await chrome.debugger.attach({ tabId: params.tabId }, params.requiredVersion || '1.3');
-    } catch (err) {
-      if (!/already attached/i.test(err.toString())) throw err;
-    }
+    await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     result = await chrome.debugger.sendCommand(
       { tabId: params.tabId },
       'Runtime.evaluate',
@@ -955,11 +1109,7 @@ async function executeAction(action, params = {}) {
     );
   } else if (action === 'getConsoleLogs') {
     await setControlledTab(params.tabId, 'getConsoleLogs');
-    try {
-      await chrome.debugger.attach({ tabId: params.tabId }, params.requiredVersion || '1.3');
-    } catch (err) {
-      if (!/already attached/i.test(err.toString())) throw err;
-    }
+    await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.enable');
     const logs = [];
     const timeout = Number(params.timeoutMs || 2000);
@@ -985,15 +1135,23 @@ async function executeAction(action, params = {}) {
     result = await cleanupManagedTabs(params);
   } else if (action === 'setOverlayHidden') {
     overlayHidden = Boolean(params.hidden);
-    if (controlledTabId) {
-      await sendTabMessage(controlledTabId, {
-        action: 'setOverlayHidden',
-        hidden: overlayHidden,
-      });
-    }
+    await Promise.all(
+      Array.from(controlledTabIds, (id) =>
+        sendTabMessage(id, {
+          action: 'setOverlayHidden',
+          hidden: overlayHidden,
+        })
+      )
+    );
     result = { success: true, hidden: overlayHidden };
   } else if (action === 'getOverlayState') {
-    result = { success: true, overlayHidden, controlledTabId };
+    result = {
+      success: true,
+      overlayHidden,
+      controlledTabId,
+      controlledTabIds: Array.from(controlledTabIds),
+      profileId,
+    };
   } else {
     throw new Error(`Unknown action: ${action}`);
   }
@@ -1004,6 +1162,7 @@ async function executeAction(action, params = {}) {
 async function handleWsMessage(message, targetSocket = socket, generation = relayConfigGeneration) {
   await protectedTabGuardsReady;
   if (targetSocket !== socket || generation !== relayConfigGeneration) return;
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return;
   const { id, action, ...params } = message;
   const epoch = outputLockEpoch;
   const entryLock = browserOutputLock(epoch);
@@ -1038,8 +1197,9 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   try { await unprotectTab(tabId); } catch { protectedTabStateUnavailable = true; }
+  controlledTabIds.delete(tabId);
   if (controlledTabId === tabId) {
-    controlledTabId = null;
+    controlledTabId = lastControlledTabId();
   }
 });
 

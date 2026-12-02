@@ -78,17 +78,17 @@ TRANSPARENCY & PRIVACY
 ------------------------------------------------------------
 • What it can do: when instructed by the connected agent, the extension can read tab titles and URLs, inspect page content and structure, capture screenshots, and interact with page controls. It shows that activity on the page so you can see which tab and elements the agent is working with.
 • No cookie or history permissions: the extension does not request them.
-• Minimal storage: Chrome session storage holds only protected-tab guard state across service-worker restarts. No page content, credentials, cookies or history are stored.
+• Minimal storage: Chrome session storage holds protected-tab guard state across service-worker restarts, and Chrome local storage holds only a random local profile identifier for multi-profile routing. No page content, credentials, cookies or history are stored.
 • No data collection: no analytics, telemetry, advertising, affiliate tracking or cookie management. The extension sends nothing to external servers; what your agent does with page data is governed by that agent's own configuration and privacy practices.
 • Only use the extension on pages you are authorized to automate.
 • Source code: https://github.com/destinationworks/chrome-controller
 • Privacy policy: https://github.com/destinationworks/chrome-controller/blob/main/PRIVACY.md
 
 ------------------------------------------------------------
-WHAT'S NEW IN 1.3.2
+WHAT'S NEW IN 1.3.3
 ------------------------------------------------------------
-• Guarded secret transfers verify that the target tab exists before capturing or filling a value; unsupported or missing targets fail closed.
-• Content commands that Chrome does not acknowledge are rejected instead of reported as done.
+• Multi-profile Chrome support: multiple Chrome profiles share the local Native Messaging bridge in parallel without a background or windowless profile blocking active windows.
+• Parallel multi-tab control: multiple agents can operate on multiple tabs concurrently without releasing sibling tabs or creating duplicate AI Tool tab groups, and tab creation falls back to opening a window when none is open.
 • No new permissions.
 ```
 
@@ -140,7 +140,7 @@ tabs: Required to query open tabs and create new tabs managed by the local AI ag
 debugger: Required to send DevTools Protocol commands for page interactions, screenshots, and element inspection.
 tabGroups: Required to group AI-controlled tabs into a visible tab group with overlay markers.
 alarms: Required for background keepalive and reconnect timers, and to expire protected-tab guards on schedule.
-storage: Required to persist local security-guard state across service-worker suspension, restart, and timer callbacks. It stores no page content, credentials, cookies, or browsing history.
+storage: Required to persist local security-guard state in session storage and a random per-profile identifier in local storage across service-worker suspension, restart, and timer callbacks. It stores no page content, credentials, cookies, or browsing history.
 nativeMessaging: Required to establish standard I/O IPC communication with the local native host process on the user's computer.
 Host permission: Required to interact with target web pages opened by the local AI agent.
 ```

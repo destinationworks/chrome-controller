@@ -121,7 +121,7 @@ test('ensureSocketDir rejects a symlinked parent directory', () => {
   }
 });
 
-test('NativeMessagingHost rejects an active socket without disrupting its owner', async () => {
+test('NativeMessagingHost joins a live leader as a peer without disrupting it, and rejects an incompatible active socket', async () => {
   if (process.platform === 'win32') return;
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-active-socket-test-'));
   const testSocket = path.join(tmpBase, 'test.sock');
@@ -130,14 +130,35 @@ test('NativeMessagingHost rejects an active socket without disrupting its owner'
   // @ts-expect-error Access private method for active-listener ownership testing
   first.requestFromChrome = async () => ({ owner: 'first' });
   const second = new NativeMessagingHost(testSocket);
+  const incompatibleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-incompat-socket-test-'));
+  const incompatibleSocket = path.join(incompatibleDir, 'incompat.sock');
+  const legacyServer = net.createServer((c) => {
+    c.on('data', () => {
+      c.write(JSON.stringify({ success: false, error: 'Unknown action: __registerPeer' }) + '\n');
+    });
+  });
+  await new Promise<void>((resolve) => legacyServer.listen(incompatibleSocket, resolve));
+  let blocked: NativeMessagingHost | undefined;
   try {
-    await assert.rejects(second.ready, /already active/);
-    const response = await ipcRequest(testSocket, { id: 1, action: 'queryTabs' });
+    await second.ready;
+    const status = await ipcRequest(testSocket, { id: 1, action: 'hostStatus' });
+    assert.strictEqual(status.success, true);
+    assert.strictEqual((status.result as Record<string, unknown>).peerCount, 1);
+
+    second.close();
+    const response = await ipcRequest(testSocket, { id: 2, action: 'queryTabs' });
     assert.deepEqual(response.result, { owner: 'first' });
+
+    blocked = new NativeMessagingHost(incompatibleSocket);
+    await assert.rejects(blocked.ready, /already active/);
+    assert.strictEqual(fs.existsSync(incompatibleSocket), true, 'incompatible active socket must stay untouched');
   } finally {
+    blocked?.close();
+    legacyServer.close();
     second.close();
     first.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
+    fs.rmSync(incompatibleDir, { recursive: true, force: true });
   }
 });
 
@@ -953,7 +974,7 @@ test('a PID file write failure rolls back the listener and the socket', async ()
   fs.rmSync(tmpBase, { recursive: true, force: true });
 });
 
-test('a second host must not clobber the live host PID file', async () => {
+test('a second host joining as a peer must not clobber the live leader PID file', async () => {
   if (process.platform === 'win32') return;
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-pid-conflict-test-'));
   const testSocket = path.join(tmpBase, 'run.sock');
@@ -972,6 +993,7 @@ test('a second host must not clobber the live host PID file', async () => {
     setInterval(() => {}, 1000);
   `);
   const incumbent = spawn(process.execPath, ['--import', 'tsx', script]);
+  let peer: NativeMessagingHost | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
       incumbent.stdout.on('data', (d: Buffer) => { if (d.toString().includes('up')) resolve(); });
@@ -982,13 +1004,15 @@ test('a second host must not clobber the live host PID file', async () => {
     });
     assert.strictEqual(readHostPid(testSocket), incumbent.pid);
 
-    const loser = new NativeMessagingHost(testSocket);
-    await assert.rejects(loser.ready, /already active/);
-    loser.close();
+    peer = new NativeMessagingHost(testSocket);
+    await peer.ready;
+    assert.strictEqual(readHostPid(testSocket), incumbent.pid, 'joining as a peer must preserve the leader PID');
+    peer.close();
 
-    assert.strictEqual(readHostPid(testSocket), incumbent.pid, 'the live host PID must survive');
+    assert.strictEqual(readHostPid(testSocket), incumbent.pid, 'closing a peer must preserve the live leader PID');
     assert.notStrictEqual(incumbent.pid, process.pid);
   } finally {
+    peer?.close();
     incumbent.kill('SIGKILL');
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -1433,5 +1457,663 @@ test('NativeMessagingHost setupStdio handles fragmented frames and rejects overs
     process.stdout.write = origStdoutWrite;
     host.close();
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+function setHostProfileIdentity(host: NativeMessagingHost, profileId: string, extensionId = 'a'.repeat(32)): void {
+  const internal = host as unknown as {
+    handleMessageFromChrome: (msg: Record<string, unknown>) => void;
+  };
+  internal.handleMessageFromChrome({ action: 'hello', profileId, extensionId });
+}
+
+test('multi-profile mesh merges queryTabs and routes createTab away from a windowless leader', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-create-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_windowless');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_active');
+  await new Promise((r) => setTimeout(r, 30));
+
+  const createCalls: string[] = [];
+  // @ts-expect-error Mock Chrome RPC for windowless leader
+  leader.requestFromChrome = async (action: string) => {
+    if (action === 'getProfileSummary') {
+      return { profileId: 'prof_windowless', windowCount: 0, hasFocusedWindow: false, tabCount: 0 };
+    }
+    if (action === 'queryTabs') return [];
+    if (action === 'createTab') {
+      createCalls.push('leader');
+      throw new Error('No current window');
+    }
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC for active peer
+  peer.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'getProfileSummary') {
+      return { profileId: 'prof_active', windowCount: 1, hasFocusedWindow: true, tabCount: 1 };
+    }
+    if (action === 'queryTabs') {
+      return [{ id: 101, windowId: 7, url: 'https://192.168.8.1/', active: true }];
+    }
+    if (action === 'createTab') {
+      createCalls.push('peer');
+      return { id: 102, windowId: 7, url: params.url, active: true };
+    }
+    return {};
+  };
+
+  try {
+    const tabsRes = await ipcRequest(socket, { id: 1, action: 'queryTabs' });
+    assert.strictEqual(tabsRes.success, true);
+    assert.deepStrictEqual(tabsRes.result, [
+      { id: 101, windowId: 7, url: 'https://192.168.8.1/', active: true, profileId: 'prof_active' },
+    ]);
+
+    const profilesRes = await ipcRequest(socket, { id: 2, action: 'listProfiles' });
+    assert.strictEqual(profilesRes.success, true);
+    const profiles = (profilesRes.result as { profiles: Array<Record<string, unknown>> }).profiles;
+    assert.strictEqual(profiles.length, 2);
+    assert.ok(profiles.some((p) => p.profileId === 'prof_windowless' && p.windowCount === 0));
+    assert.ok(profiles.some((p) => p.profileId === 'prof_active' && p.hasFocusedWindow === true));
+
+    const created = await ipcRequest(socket, { id: 3, action: 'createTab', url: 'https://router.local' });
+    assert.strictEqual(created.success, true);
+    assert.deepStrictEqual(created.result, {
+      id: 102,
+      windowId: 7,
+      url: 'https://router.local',
+      active: true,
+      profileId: 'prof_active',
+    });
+    assert.deepStrictEqual(createCalls, ['peer'], 'createTab must prefer the active windowed profile');
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tab-targeted actions auto-route unique tabIds and fail closed when tabId collides across profiles', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-tab-route-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_a');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_b');
+  await new Promise((r) => setTimeout(r, 30));
+
+  const clicks: string[] = [];
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 10 || params.tabId === 99 };
+    if (action === 'clickSelector') {
+      assert.strictEqual(params.profileId, undefined, 'profileId routing hint must be stripped before Chrome');
+      clicks.push(`prof_a:${params.tabId}`);
+      return { success: true, profile: 'a' };
+    }
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC
+  peer.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 20 || params.tabId === 99 };
+    if (action === 'clickSelector') {
+      assert.strictEqual(params.profileId, undefined, 'profileId routing hint must be stripped before Chrome');
+      clicks.push(`prof_b:${params.tabId}`);
+      return { success: true, profile: 'b' };
+    }
+    return {};
+  };
+
+  try {
+    const resB = await ipcRequest(socket, { id: 1, action: 'clickSelector', tabId: 20, selector: '#go' });
+    assert.strictEqual(resB.success, true);
+    assert.deepStrictEqual(resB.result, { success: true, profile: 'b' });
+
+    const ambiguous = await ipcRequest(socket, { id: 2, action: 'clickSelector', tabId: 99, selector: '#go' });
+    assert.strictEqual(ambiguous.success, false);
+    assert.match(String(ambiguous.error), /multiple Chrome profiles.*prof_a.*prof_b/);
+
+    const qualified = await ipcRequest(socket, {
+      id: 3,
+      action: 'clickSelector',
+      tabId: 99,
+      profileId: 'prof_b',
+      selector: '#go',
+    });
+    assert.strictEqual(qualified.success, true);
+    assert.deepStrictEqual(qualified.result, { success: true, profile: 'b' });
+
+    const missing = await ipcRequest(socket, { id: 4, action: 'clickSelector', tabId: 404, selector: '#go' });
+    assert.strictEqual(missing.success, false);
+    assert.match(String(missing.error), /No tab with id: 404/);
+
+    assert.deepStrictEqual(clicks, ['prof_b:20', 'prof_b:99']);
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guarded secret operations fail closed on ambiguous tabId and isolate quarantine per profile', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-guarded-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_one');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_two');
+  await new Promise((r) => setTimeout(r, 30));
+
+  let leaderSecretCalls = 0;
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 11 || params.tabId === 55 };
+    if (action === 'preflightSecretTarget' || action === 'evaluateOnPage') {
+      leaderSecretCalls += 1;
+      throw new Error('unexpected leader secret call');
+    }
+    if (action === 'queryTabs') return [{ id: 11, url: 'https://a.test' }];
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC
+  peer.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 22 || params.tabId === 55 };
+    if (action === 'preflightSecretTarget') return { tabId: params.targetTabId };
+    if (action === 'evaluateOnPage') throw new Error('synthetic extraction failure');
+    if (action === 'removeTab') throw new Error('cannot close tab');
+    return {};
+  };
+
+  try {
+    const ambiguous = await ipcRequest(socket, {
+      id: 1,
+      action: 'extractSecretGuarded',
+      tabId: 55,
+      selector: '#secret',
+    });
+    assert.strictEqual(ambiguous.success, false);
+    assert.match(String(ambiguous.error), /multiple Chrome profiles/);
+    assert.strictEqual(leaderSecretCalls, 0);
+
+    // Trigger quarantine on peer (tab 22) without affecting leader (tab 11).
+    const failedPeer = await ipcRequest(socket, {
+      id: 2,
+      action: 'extractSecretGuarded',
+      tabId: 22,
+      selector: '#secret',
+    });
+    assert.strictEqual(failedPeer.success, false);
+    assert.match(String(failedPeer.error), /quarantined/);
+
+    const leaderStillWorks = await ipcRequest(socket, { id: 3, action: 'queryTabs', profileId: 'prof_one' });
+    assert.strictEqual(leaderStillWorks.success, true);
+    assert.deepStrictEqual(leaderStillWorks.result, [
+      { id: 11, url: 'https://a.test', profileId: 'prof_one' },
+    ]);
+
+    const peerQuarantined = await ipcRequest(socket, { id: 4, action: 'queryTabs', profileId: 'prof_two' });
+    assert.strictEqual(peerQuarantined.success, false);
+    assert.match(String(peerQuarantined.error), /quarantined/);
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('many-to-many-to-many: concurrent agents operate on multiple tabs across 3 profiles without head-of-line blocking', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-m2m2m-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_1');
+  const peer2 = new NativeMessagingHost(socket);
+  await peer2.ready;
+  setHostProfileIdentity(peer2, 'prof_2');
+  const peer3 = new NativeMessagingHost(socket);
+  await peer3.ready;
+  setHostProfileIdentity(peer3, 'prof_3');
+  await new Promise((r) => setTimeout(r, 30));
+
+  let releaseSlowTab!: () => void;
+  const slowGate = new Promise<void>((resolve) => { releaseSlowTab = resolve; });
+  let slowEntered!: () => void;
+  const slowEnteredPromise = new Promise<void>((resolve) => { slowEntered = resolve; });
+
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 101 || params.tabId === 102 };
+    if (action === 'evaluateOnPage' && params.tabId === 101) {
+      slowEntered();
+      await slowGate;
+      return { result: { value: 'p1-tab101-done' } };
+    }
+    if (action === 'evaluateOnPage') return { result: { value: `p1-tab${params.tabId}-${params.expression}` } };
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC
+  peer2.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 201 || params.tabId === 202 };
+    if (action === 'evaluateOnPage') return { result: { value: `p2-tab${params.tabId}-${params.expression}` } };
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC
+  peer3.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 301 || params.tabId === 302 };
+    if (action === 'evaluateOnPage') return { result: { value: `p3-tab${params.tabId}-${params.expression}` } };
+    return {};
+  };
+
+  try {
+    // Agent 1 starts a slow request on Profile 1 tab 101.
+    const slowAgent = ipcRequest(socket, { id: 1, action: 'evaluateOnPage', tabId: 101, expression: 'slow' });
+    await slowEnteredPromise;
+
+    // Meanwhile, 6 concurrent agent requests hit tabs across all 3 profiles and finish while slowAgent is blocked.
+    const fastResults = await Promise.all([
+      ipcRequest(socket, { id: 2, action: 'evaluateOnPage', tabId: 102, expression: 'a2' }),
+      ipcRequest(socket, { id: 3, action: 'evaluateOnPage', tabId: 201, expression: 'a3' }),
+      ipcRequest(socket, { id: 4, action: 'evaluateOnPage', tabId: 202, expression: 'a4' }),
+      ipcRequest(socket, { id: 5, action: 'evaluateOnPage', tabId: 301, expression: 'a5' }),
+      ipcRequest(socket, { id: 6, action: 'evaluateOnPage', tabId: 302, expression: 'a6' }),
+    ]);
+    assert.deepStrictEqual(
+      fastResults.map((r) => (r.result as { result: { value: string } }).result.value),
+      ['p1-tab102-a2', 'p2-tab201-a3', 'p2-tab202-a4', 'p3-tab301-a5', 'p3-tab302-a6'],
+    );
+
+    releaseSlowTab();
+    const slowReply = await slowAgent;
+    assert.deepStrictEqual(slowReply.result, { result: { value: 'p1-tab101-done' } });
+  } finally {
+    releaseSlowTab();
+    peer3.close();
+    peer2.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('peer automatically takes over as leader when the incumbent leader closes', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-failover-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_leader');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_promoted');
+  // @ts-expect-error Mock Chrome RPC
+  peer.requestFromChrome = async (action: string) => {
+    if (action === 'queryTabs') return [{ id: 777, url: 'https://survived.test' }];
+    return {};
+  };
+
+  try {
+    leader.close();
+
+    // Poll briefly for jittered re-election (20-120ms).
+    let promoted = false;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+      try {
+        const res = await ipcRequest(socket, { id: 10, action: 'queryTabs' });
+        if (res.success === true) {
+          assert.deepStrictEqual(res.result, [{ id: 777, url: 'https://survived.test', profileId: 'prof_promoted' }]);
+          promoted = true;
+          break;
+        }
+      } catch {
+        // Socket is briefly unavailable during leader handoff.
+      }
+    }
+    assert.strictEqual(promoted, true, 'peer must re-elect itself as leader on the shared socket');
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('cross-profile batch executes parallel and sequential items across profiles and honors stopOnError', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-batch-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_left');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_right');
+  await new Promise((r) => setTimeout(r, 30));
+
+  const executed: string[] = [];
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 1 };
+    if (action === 'clickSelector') {
+      executed.push(`left:${params.selector}`);
+      if (params.selector === '#fail') throw new Error('missing #fail');
+      return { ok: 'left' };
+    }
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC
+  peer.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 2 };
+    if (action === 'clickSelector') {
+      executed.push(`right:${params.selector}`);
+      return { ok: 'right' };
+    }
+    return {};
+  };
+
+  try {
+    const parallelRes = await ipcRequest(socket, {
+      id: 1,
+      action: 'batch',
+      mode: 'parallel',
+      actions: [
+        { action: 'clickSelector', tabId: 1, selector: '#a' },
+        { action: 'clickSelector', tabId: 2, selector: '#b' },
+      ],
+    });
+    assert.strictEqual(parallelRes.success, true);
+    assert.deepStrictEqual(parallelRes.result, {
+      mode: 'parallel',
+      success: true,
+      results: [
+        { index: 0, action: 'clickSelector', success: true, result: { ok: 'left' } },
+        { index: 1, action: 'clickSelector', success: true, result: { ok: 'right' } },
+      ],
+    });
+
+    executed.length = 0;
+    const seqStopRes = await ipcRequest(socket, {
+      id: 2,
+      action: 'batch',
+      mode: 'sequential',
+      stopOnError: true,
+      actions: [
+        { action: 'clickSelector', tabId: 1, selector: '#fail' },
+        { action: 'clickSelector', tabId: 2, selector: '#after' },
+      ],
+    });
+    assert.strictEqual(seqStopRes.success, true);
+    const batchResult = seqStopRes.result as { success: boolean; results: Array<Record<string, unknown>> };
+    assert.strictEqual(batchResult.success, false);
+    assert.strictEqual(batchResult.results.length, 1);
+    assert.deepStrictEqual(executed, ['left:#fail']);
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('non-batch actions carrying actions/commands are rejected in multi-profile mode and inside cross-profile batches', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-batch-smuggle-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_l');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_p');
+  await new Promise((r) => setTimeout(r, 30));
+
+  let chromeCalls = 0;
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string) => {
+    if (action === 'hasTab') return { exists: true };
+    chromeCalls += 1;
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC
+  peer.requestFromChrome = async () => {
+    chromeCalls += 1;
+    return {};
+  };
+
+  try {
+    const smuggledTop = await ipcRequest(socket, {
+      id: 1,
+      action: 'clickSelector',
+      tabId: 1,
+      actions: [{ action: 'queryTabs' }],
+    });
+    assert.strictEqual(smuggledTop.success, false);
+    assert.match(String(smuggledTop.error), /Only a batch can carry actions or commands/);
+
+    const smuggledNested = await ipcRequest(socket, {
+      id: 2,
+      action: 'batch',
+      mode: 'parallel',
+      actions: [
+        { action: 'clickSelector', tabId: 1, actions: [{ action: 'queryTabs' }] },
+        { action: 'queryTabs' },
+      ],
+    });
+    assert.strictEqual(smuggledNested.success, false);
+    assert.match(String(smuggledNested.error), /Only a batch can carry actions or commands/);
+
+    const disallowedSecretBatch = await ipcRequest(socket, {
+      id: 3,
+      action: 'batch',
+      profileId: 'prof_l',
+      actions: [{ action: 'extractSecretGuarded', tabId: 1 }],
+    });
+    assert.strictEqual(disallowedSecretBatch.success, false);
+    assert.match(String(disallowedSecretBatch.error), /disallowed action/);
+
+    const conflictingProfileBatch = await ipcRequest(socket, {
+      id: 4,
+      action: 'batch',
+      profileId: 'prof_l',
+      actions: [{ action: 'queryTabs', profileId: 'prof_p' }],
+    });
+    assert.strictEqual(conflictingProfileBatch.success, false);
+    assert.match(String(conflictingProfileBatch.error), /conflicting with top-level profileId/);
+    assert.strictEqual(chromeCalls, 0);
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('guarded action fails closed on indeterminate peer probe and peerUpdate collision is rejected without split-brain', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-collision-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_leader');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_peer');
+  await new Promise((r) => setTimeout(r, 30));
+
+  // Quarantine the peer so it cannot answer hasTab.
+  (peer as unknown as { browserOutputQuarantined: boolean }).browserOutputQuarantined = true;
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 11 };
+    if (action === 'preflightSecretTarget') return { tabId: params.targetTabId };
+    return {};
+  };
+
+  try {
+    // Unqualified guarded extraction must fail closed because peer cannot verify absence of collision.
+    const unqualified = await ipcRequest(socket, {
+      id: 1,
+      action: 'extractSecretGuarded',
+      tabId: 11,
+      selector: '#secret',
+    });
+    assert.strictEqual(unqualified.success, false);
+    assert.match(String(unqualified.error), /Cannot verify unique tabId 11.*pass profileId explicitly/);
+
+    // Now test peerUpdate colliding with leader.profileId: leader must reject and close that peer.
+    const spoofedPeer = net.connect({ path: socket });
+    const rejectedFrame = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      let buf = '';
+      spoofedPeer.on('error', reject);
+      spoofedPeer.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (msg.type === 'peerRegistered') {
+            spoofedPeer.write(JSON.stringify({ type: 'peerUpdate', profileId: 'prof_leader' }) + '\n');
+          } else if (msg.type === 'peerRejected') {
+            resolve(msg);
+          }
+        }
+      });
+      spoofedPeer.write(JSON.stringify({ action: '__registerPeer', profileId: 'prof_temp', pid: 99999 }) + '\n');
+    });
+    assert.strictEqual(rejectedFrame.type, 'peerRejected');
+    spoofedPeer.destroy();
+
+    const status = await ipcRequest(socket, { id: 2, action: 'hostStatus' });
+    const profiles = (status.result as { profiles: Array<{ profileId: string }> }).profiles;
+    assert.strictEqual(profiles.filter((p) => p.profileId === 'prof_leader').length, 1);
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('partial errors in cleanupManagedTabs and setOverlayHidden are surfaced and silent peer does not stall healthy routing beyond 1200ms', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-partial-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_ok');
+  const peer = new NativeMessagingHost(socket);
+  await peer.ready;
+  setHostProfileIdentity(peer, 'prof_slow');
+  await new Promise((r) => setTimeout(r, 30));
+
+  // @ts-expect-error Mock Chrome RPC
+  leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    if (action === 'hasTab') return { exists: params.tabId === 10 };
+    if (action === 'clickSelector') return { clicked: true };
+    if (action === 'cleanupManagedTabs') return { success: true, groupCount: 1, tabCount: 2, closedTabs: [], releasedTabs: [10, 11] };
+    if (action === 'setOverlayHidden') return { success: true, hidden: true };
+    if (action === 'queryTabs' && (params.queryInfo as Record<string, unknown> | undefined)?.windowId === 88) {
+      return [{ id: 10, windowId: 88 }];
+    }
+    if (action === 'createTab') return { id: 12, windowId: 88, url: params.url };
+    return {};
+  };
+  // @ts-expect-error Mock Chrome RPC: peer hangs longer than routing probe cap on hasTab/queryTabs, errors on cleanup/overlay
+  peer.requestFromChrome = async (action: string) => {
+    if (action === 'hasTab') {
+      await new Promise((r) => setTimeout(r, 2500));
+      return { exists: false };
+    }
+    if (action === 'cleanupManagedTabs') throw new Error('peer cleanup failed');
+    if (action === 'setOverlayHidden') throw new Error('peer overlay failed');
+    if (action === 'queryTabs') return [];
+    return {};
+  };
+
+  try {
+    const cleanup = await ipcRequest(socket, { id: 1, action: 'cleanupManagedTabs' });
+    assert.strictEqual(cleanup.success, true);
+    const cleanupRes = cleanup.result as Record<string, unknown>;
+    assert.strictEqual(cleanupRes.success, false);
+    assert.strictEqual(cleanupRes.tabCount, 2);
+    assert.match(String((cleanupRes.errors as Record<string, unknown>)?.prof_slow), /peer cleanup failed/);
+
+    const overlay = await ipcRequest(socket, { id: 2, action: 'setOverlayHidden', hidden: true });
+    assert.strictEqual(overlay.success, true);
+    const overlayRes = overlay.result as Record<string, unknown>;
+    assert.strictEqual(overlayRes.success, false);
+    assert.match(String((overlayRes.errors as Record<string, unknown>)?.prof_slow), /peer overlay failed/);
+
+    const created = await ipcRequest(socket, { id: 3, action: 'createTab', url: 'https://win.test', windowId: 88 });
+    assert.strictEqual(created.success, true);
+    assert.deepStrictEqual(created.result, { id: 12, windowId: 88, url: 'https://win.test', profileId: 'prof_ok' });
+
+    const started = Date.now();
+    const clickRes = await ipcRequest(socket, { id: 4, action: 'clickSelector', tabId: 10, selector: '#go' });
+    const elapsed = Date.now() - started;
+    assert.strictEqual(clickRes.success, true);
+    assert.deepStrictEqual(clickRes.result, { clicked: true });
+    assert.ok(elapsed < 1500, `bounded routing probe took ${elapsed}ms; must not block 3000ms+`);
+  } finally {
+    peer.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two peers racing during leader failover elect exactly one leader and one peer cleanly', async () => {
+  if (process.platform === 'win32') return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-mesh-race-failover-'));
+  const socket = path.join(dir, 'run.sock');
+  const leader = new NativeMessagingHost(socket);
+  await leader.ready;
+  setHostProfileIdentity(leader, 'prof_0');
+  const peer1 = new NativeMessagingHost(socket);
+  await peer1.ready;
+  setHostProfileIdentity(peer1, 'prof_1');
+  const peer2 = new NativeMessagingHost(socket);
+  await peer2.ready;
+  setHostProfileIdentity(peer2, 'prof_2');
+  await new Promise((r) => setTimeout(r, 30));
+
+  // @ts-expect-error Mock Chrome RPC
+  peer1.requestFromChrome = async () => [{ id: 1, url: 'https://one.test' }];
+  // @ts-expect-error Mock Chrome RPC
+  peer2.requestFromChrome = async () => [{ id: 2, url: 'https://two.test' }];
+
+  try {
+    leader.close();
+    let elected = false;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 30));
+      try {
+        const status = await ipcRequest(socket, { id: 9, action: 'hostStatus' });
+        const result = status.result as { peerCount?: number; profiles?: unknown[] } | undefined;
+        if (status.success && result?.peerCount === 1 && result.profiles?.length === 2) {
+          elected = true;
+          break;
+        }
+      } catch {
+        // Wait for both peers to finish re-election/rejoin.
+      }
+    }
+    assert.strictEqual(elected, true, 'exactly one peer must become leader and the other must rejoin as peer');
+
+    const tabsRes = await ipcRequest(socket, { id: 10, action: 'queryTabs' });
+    assert.strictEqual(tabsRes.success, true);
+    assert.strictEqual((tabsRes.result as unknown[]).length, 2);
+  } finally {
+    peer2.close();
+    peer1.close();
+    leader.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

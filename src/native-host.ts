@@ -2,12 +2,19 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { randomBytes } from 'node:crypto';
 import {
   buildGuardedExtractionExpression,
   buildGuardedInjectionExpression,
 } from './secure-extraction.js';
 import { normalizeInstanceName, readDiscovery } from './discovery.js';
-import { chromeWaitMs } from './chrome-wait.js';
+import {
+  chromeWaitMs,
+  HOST_LOCAL_WAIT_MS,
+  peerForwardTimeoutMs,
+  PROFILE_PROBE_WAIT_MS,
+} from './chrome-wait.js';
+import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
 
 export function getSocketPath(): string {
   if (process.platform === 'win32') {
@@ -75,13 +82,13 @@ function removeSocketIfOwned(socketPath: string, identity: SocketIdentity): void
   }
 }
 
-async function prepareSocketPath(socketPath: string): Promise<void> {
-  if (process.platform === 'win32') return;
+async function prepareSocketPath(socketPath: string): Promise<'bind' | 'join'> {
+  if (process.platform === 'win32') return 'bind';
   let initialStats: fs.Stats;
   try {
     initialStats = fs.lstatSync(socketPath);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'bind';
     throw error;
   }
   if (initialStats.isSymbolicLink() || !initialStats.isSocket()) {
@@ -91,7 +98,7 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
     throw new Error(`Native Host socket is not owned by the current user: ${socketPath}`);
   }
 
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<'bind' | 'join'>((resolve, reject) => {
     const probe = net.connect({ path: socketPath });
     const timeout = setTimeout(() => {
       probe.destroy();
@@ -100,7 +107,7 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
     probe.once('connect', () => {
       clearTimeout(timeout);
       probe.destroy();
-      reject(new Error(`Native Host socket is already active: ${socketPath}`));
+      resolve('join');
     });
     probe.once('error', (error: NodeJS.ErrnoException) => {
       clearTimeout(timeout);
@@ -121,7 +128,7 @@ async function prepareSocketPath(socketPath: string): Promise<void> {
           return;
         }
       }
-      resolve();
+      resolve('bind');
     });
   });
 }
@@ -249,6 +256,199 @@ function stripInternalSensitiveParams(params: Record<string, unknown>): Record<s
   return sanitized;
 }
 
+const MAX_LINE_BYTES = 10 * 1024 * 1024; // 10MB line buffer cap
+const PROFILE_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+export type HostRole = 'starting' | 'leader' | 'peer' | 'closed';
+
+export interface ProfileInfo {
+  profileId: string;
+  role: 'leader' | 'peer';
+  pid: number;
+  extensionId: string | null;
+  startedAt: number;
+}
+
+interface PendingPeerRequest {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+interface PeerConnection {
+  connId: number;
+  profileId: string;
+  pid: number;
+  extensionId: string | null;
+  startedAt: number;
+  socket: net.Socket;
+  pending: Map<number, PendingPeerRequest>;
+}
+
+type TargetRef =
+  | { kind: 'local'; profileId: string }
+  | { kind: 'peer'; profileId: string; peer: PeerConnection };
+
+function extractExtensionIdFromArgv(argv: readonly string[] = process.argv): string | null {
+  for (const arg of argv) {
+    const match = /^chrome-extension:\/\/([a-p]{32})\/?$/i.exec(arg);
+    if (match) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function attachLineReader(
+  socket: net.Socket,
+  onObject: (parsed: Record<string, unknown>) => void,
+  onInvalidJson?: () => void,
+): void {
+  // Incomplete tail of the current line, held as unmerged chunks. Kernel
+  // reads arrive in ~8KB pieces, so concatenating the accumulated buffer on
+  // every chunk copied O(n^2) bytes: feeding a 10MB line copied ~6.4GB and
+  // blocked the event loop for seconds -- itself a wedge, reachable by any
+  // local process that can open the socket. Chunks are joined once, when
+  // the line is complete.
+  let pending: Buffer[] = [];
+  let pendingLen = 0;
+
+  const resetPending = () => { pending = []; pendingLen = 0; };
+
+  socket.on('data', (chunk) => {
+    const chunkBuffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const lines: Buffer[] = [];
+    let offset = 0;
+    let newlineIndex: number;
+
+    while ((newlineIndex = chunkBuffer.indexOf(0x0a, offset)) >= 0) {
+      const segment = chunkBuffer.subarray(offset, newlineIndex);
+      if (pendingLen + segment.length > MAX_LINE_BYTES) {
+        resetPending();
+        socket.destroy(new Error('IPC line exceeds maximum size limit (10MB)'));
+        return;
+      }
+      lines.push(pendingLen === 0 ? segment : Buffer.concat([...pending, segment]));
+      resetPending();
+      offset = newlineIndex + 1;
+    }
+
+    const tail = chunkBuffer.subarray(offset);
+    if (pendingLen + tail.length > MAX_LINE_BYTES) {
+      resetPending();
+      socket.destroy(new Error('IPC line exceeds maximum size limit (10MB)'));
+      return;
+    }
+    if (tail.length > 0) {
+      pending.push(tail);
+      pendingLen += tail.length;
+    }
+
+    for (const lineBytes of lines) {
+      const line = lineBytes.toString('utf8');
+      if (!line.trim()) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        onInvalidJson?.();
+        continue;
+      }
+      if (!isPlainRecord(parsed)) {
+        onInvalidJson?.();
+        continue;
+      }
+      onObject(parsed);
+    }
+  });
+}
+
+function batchItemsOf(action: string, params: Record<string, unknown>): unknown[] | undefined {
+  const hasActions = params.actions !== undefined;
+  const hasCommands = params.commands !== undefined;
+  if (action !== 'batch') {
+    if (hasActions || hasCommands) throw new Error('Only a batch can carry actions or commands');
+    return undefined;
+  }
+  if (!hasActions && !hasCommands) {
+    throw new Error('Batch payload must include an actions array');
+  }
+  if (hasActions && hasCommands) {
+    throw new Error('Batch payload must use either actions or commands, not both');
+  }
+  const items = hasActions ? params.actions : params.commands;
+  if (!Array.isArray(items)) {
+    throw new Error('Batch payload must include an actions array');
+  }
+  return items;
+}
+
+function annotateTabResult(action: string, result: unknown, profileId: string): unknown {
+  if (action === 'queryTabs') {
+    if (!Array.isArray(result)) return result;
+    return result.map((item) =>
+      isPlainRecord(item) ? { ...item, profileId: item.profileId ?? profileId } : item,
+    );
+  }
+  if (action === 'createTab' || action === 'createWindow') {
+    if (isPlainRecord(result) && Array.isArray(result.tabs)) {
+      return {
+        ...result,
+        profileId: result.profileId ?? profileId,
+        tabs: result.tabs.map((tab) =>
+          isPlainRecord(tab) ? { ...tab, profileId: tab.profileId ?? profileId } : tab,
+        ),
+      };
+    }
+    if (isPlainRecord(result) && (typeof result.id === 'number' || typeof result.tabId === 'number')) {
+      return { ...result, profileId: result.profileId ?? profileId };
+    }
+  }
+  return result;
+}
+
+function stripProfileRoutingParam(params: Record<string, unknown>): Record<string, unknown> {
+  if (params.profileId === undefined) return params;
+  const cleaned = { ...params };
+  delete cleaned.profileId;
+  return cleaned;
+}
+
+function extractTabId(params: Record<string, unknown>): number | null {
+  const raw = params.tabId ?? params.targetTabId;
+  if (raw === undefined) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : -1;
+}
+
+const TAB_TARGETED_ACTIONS = new Set([
+  'selectTab',
+  'releaseTab',
+  'removeTab',
+  'updateTab',
+  'executeScript',
+  'clickSelector',
+  'fillSelector',
+  'selectOption',
+  'snapshotElements',
+  'getPageErrors',
+  'attachDebugger',
+  'ensureDebugger',
+  'detachDebugger',
+  'sendCommand',
+  'visualizeAction',
+  'captureScreenshot',
+  'screenshot',
+  'captureVideo',
+  'evaluateOnPage',
+  'getConsoleLogs',
+  'extractSecretGuarded',
+  'injectSecretGuarded',
+  'hasTab',
+]);
+
 export class NativeMessagingHost {
   private buffer: Buffer = Buffer.alloc(0);
   private stdinChunks: Buffer[] = [];
@@ -267,13 +467,24 @@ export class NativeMessagingHost {
   private closed = false;
   private pidFileWritten = false;
   private lastChromeMessageAt: number | null = null;
+  private role: HostRole = 'starting';
+  private profileId: string = `host-${process.pid}-${randomBytes(4).toString('hex')}`;
+  private extensionId: string | null = extractExtensionIdFromArgv();
+  private peers = new Map<number, PeerConnection>();
+  private peerConnIdCounter = 1;
+  private peerRequestIdCounter = 1;
+  private leaderSocket: net.Socket | null = null;
+  private connectingLeaderSocket: net.Socket | null = null;
+  private handshakeTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempt = 0;
   public readonly startedAt = Date.now();
   public readonly ready: Promise<void>;
 
   constructor(customSocketPath?: string) {
     this.socketPath = customSocketPath || getSocketPath();
     this.setupStdio();
-    this.ready = this.setupIpcServer();
+    this.ready = this.setupIpcOrJoinLeader();
   }
 
   private setupStdio() {
@@ -339,8 +550,12 @@ export class NativeMessagingHost {
       this.expectedLength = null;
 
       try {
-        const msg = JSON.parse(messageBuf.toString('utf8')) as NativeMessage;
-        this.handleMessageFromChrome(msg);
+        const msg = JSON.parse(messageBuf.toString('utf8')) as unknown;
+        if (!isPlainRecord(msg)) {
+          console.error('Ignoring non-object Native Messaging payload from Chrome');
+          continue;
+        }
+        this.handleMessageFromChrome(msg as NativeMessage);
       } catch (err) {
         console.error('Failed to parse JSON from Chrome:', err);
       }
@@ -368,6 +583,30 @@ export class NativeMessagingHost {
     }
     if (msg.action === 'getRelayConfig') {
       this.sendRelayConfigToChrome();
+      return;
+    }
+    if (msg.action === 'hello') {
+      if (typeof msg.profileId === 'string' && PROFILE_ID_PATTERN.test(msg.profileId)) {
+        const nextProfileId = msg.profileId;
+        this.profileId = nextProfileId;
+        if (this.role !== 'peer') {
+          for (const existing of Array.from(this.peers.values())) {
+            if (existing.profileId === nextProfileId) {
+              this.closePeer(existing, `Peer ${nextProfileId} conflicts with leader profileId`);
+            }
+          }
+        }
+      }
+      if (typeof msg.extensionId === 'string' && msg.extensionId.length > 0) {
+        this.extensionId = msg.extensionId;
+      }
+      if (this.role === 'peer' && this.leaderSocket && !this.leaderSocket.destroyed && this.leaderSocket.writable) {
+        this.leaderSocket.write(JSON.stringify({
+          type: 'peerUpdate',
+          profileId: this.profileId,
+          extensionId: this.extensionId,
+        }) + '\n');
+      }
       return;
     }
     if (this.sensitiveExtractionInProgress || this.browserOutputQuarantined) return;
@@ -684,124 +923,1111 @@ export class NativeMessagingHost {
     }
   }
 
-  private async setupIpcServer(): Promise<void> {
+  public hostTopologySnapshot(): Record<string, unknown> {
+    const profiles: ProfileInfo[] = [
+      {
+        profileId: this.profileId,
+        role: this.role === 'peer' ? 'peer' : 'leader',
+        pid: process.pid,
+        extensionId: this.extensionId,
+        startedAt: this.startedAt,
+      },
+      ...Array.from(this.peers.values()).map((peer) => ({
+        profileId: peer.profileId,
+        role: 'peer' as const,
+        pid: peer.pid,
+        extensionId: peer.extensionId,
+        startedAt: peer.startedAt,
+      })),
+    ];
+    return {
+      role: this.role,
+      profileId: this.profileId,
+      extensionId: this.extensionId,
+      peerCount: this.peers.size,
+      profiles,
+    };
+  }
+
+  private getAllTargets(): TargetRef[] {
+    return [
+      { kind: 'local', profileId: this.profileId },
+      ...Array.from(this.peers.values(), (peer) => ({
+        kind: 'peer' as const,
+        profileId: peer.profileId,
+        peer,
+      })),
+    ];
+  }
+
+  private resolveExplicitTarget(profileId: unknown): TargetRef {
+    if (typeof profileId !== 'string' || !PROFILE_ID_PATTERN.test(profileId)) {
+      throw new Error('Invalid profileId');
+    }
+    const target = this.getAllTargets().find((entry) => entry.profileId === profileId);
+    if (!target) {
+      throw new Error(`Unknown Chrome profileId: ${profileId}`);
+    }
+    return target;
+  }
+
+  private async handleLocalIpcAction(action: string, params: Record<string, unknown>): Promise<unknown> {
+    if (action === 'hostPing') {
+      return this.livenessSnapshot();
+    }
+    if (action === 'hostStatus') {
+      return this.sanitizeSensitiveOutput(this.hostTopologySnapshot());
+    }
+    if (this.browserOutputQuarantined) {
+      throw new Error('Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host');
+    }
+    if (this.sensitiveExtractionInProgress) {
+      throw new Error('Browser output is locked during guarded extraction');
+    }
+    if (action === 'extractSecretGuarded') {
+      return this.extractSecretGuarded(params);
+    }
+    if (action === 'injectSecretGuarded') {
+      return this.injectSecretGuarded(params);
+    }
+    const result = await this.requestFromChrome(action, stripInternalSensitiveParams(params));
+    return this.sanitizeSensitiveOutput(result);
+  }
+
+  private forwardToPeer(
+    peer: PeerConnection,
+    action: string,
+    params: Record<string, unknown>,
+    timeoutOverrideMs?: number,
+  ): Promise<unknown> {
+    if (peer.socket.destroyed || !peer.socket.writable) {
+      return Promise.reject(new Error(`Peer profile ${peer.profileId} is not connected`));
+    }
+    const timeoutMs = timeoutOverrideMs !== undefined
+      ? Math.max(1, Math.min(timeoutOverrideMs, peerForwardTimeoutMs(action, params)))
+      : peerForwardTimeoutMs(action, params);
+    const requestId = this.peerRequestIdCounter++;
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (peer.pending.has(requestId)) {
+          peer.pending.delete(requestId);
+          reject(new Error(`Peer profile ${peer.profileId} timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+
+      peer.pending.set(requestId, {
+        resolve: (val) => { clearTimeout(timer); resolve(val); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+        timer,
+      });
+
+      try {
+        peer.socket.write(JSON.stringify({
+          type: 'peerRequest',
+          requestId,
+          action,
+          params,
+        }) + '\n');
+      } catch (err) {
+        clearTimeout(timer);
+        peer.pending.delete(requestId);
+        reject(err instanceof Error ? err : new Error(`Failed to forward request to peer ${peer.profileId}`));
+      }
+    });
+  }
+
+  private invokeOnTarget(
+    target: TargetRef,
+    action: string,
+    params: Record<string, unknown>,
+    timeoutOverrideMs?: number,
+  ): Promise<unknown> {
+    const cleanParams = stripProfileRoutingParam(params);
+    if (target.kind === 'local') {
+      return this.handleLocalIpcAction(action, cleanParams);
+    }
+    return this.forwardToPeer(target.peer, action, cleanParams, timeoutOverrideMs);
+  }
+
+  private routingProbeBudgetMs(action: string, params: Record<string, unknown>): number {
+    const overall = peerForwardTimeoutMs(action, params);
+    return Math.min(800, Math.max(100, Math.floor(overall / 3)));
+  }
+
+  private async probeProfileSummary(
+    target: TargetRef,
+    probeTimeoutMs: number = PROFILE_PROBE_WAIT_MS,
+  ): Promise<Record<string, unknown>> {
+    const fallbackProfile = target.kind === 'local'
+      ? {
+          profileId: this.profileId,
+          role: this.role === 'peer' ? 'peer' : 'leader',
+          pid: process.pid,
+          extensionId: this.extensionId,
+        }
+      : {
+          profileId: target.profileId,
+          role: 'peer',
+          pid: target.peer.pid,
+          extensionId: target.peer.extensionId,
+        };
+
+    const startedAt = Date.now();
+    const firstTimeoutMs = Math.max(50, Math.floor(probeTimeoutMs));
+    try {
+      const summary = await this.invokeOnTarget(
+        target,
+        'getProfileSummary',
+        { timeoutMs: firstTimeoutMs },
+        firstTimeoutMs + 100,
+      );
+      if (isPlainRecord(summary)) {
+        return { ...fallbackProfile, ...summary, profileId: target.profileId, responsive: true };
+      }
+    } catch (error) {
+      const msg = (error as Error).message || '';
+      if (!/unknown action/i.test(msg)) {
+        return { ...fallbackProfile, responsive: false, error: msg };
+      }
+    }
+
+    const remainingMs = Math.max(50, probeTimeoutMs - (Date.now() - startedAt));
+    try {
+      const tabs = await this.invokeOnTarget(
+        target,
+        'queryTabs',
+        { timeoutMs: remainingMs },
+        remainingMs + 100,
+      );
+      const list = Array.isArray(tabs) ? tabs : [];
+      const windowIds = new Set<number>();
+      let hasFocusedWindow = false;
+      for (const tab of list) {
+        if (isPlainRecord(tab)) {
+          if (typeof tab.windowId === 'number') windowIds.add(tab.windowId);
+          if (tab.active === true) hasFocusedWindow = true;
+        }
+      }
+      return {
+        ...fallbackProfile,
+        windowCount: windowIds.size,
+        hasFocusedWindow,
+        tabCount: list.length,
+        responsive: true,
+      };
+    } catch (error) {
+      return { ...fallbackProfile, responsive: false, error: (error as Error).message };
+    }
+  }
+
+  private async probeHasTab(
+    target: TargetRef,
+    tabId: number,
+    probeTimeoutMs: number = PROFILE_PROBE_WAIT_MS,
+  ): Promise<{ exists: boolean; indeterminate?: boolean; reason?: string }> {
+    const startedAt = Date.now();
+    const firstTimeoutMs = Math.max(50, Math.floor(probeTimeoutMs));
+    try {
+      const res = await this.invokeOnTarget(
+        target,
+        'hasTab',
+        { tabId, timeoutMs: firstTimeoutMs },
+        firstTimeoutMs + 100,
+      );
+      if (isPlainRecord(res) && typeof res.exists === 'boolean') {
+        return { exists: res.exists };
+      }
+    } catch (error) {
+      const msg = (error as Error).message || '';
+      if (!/unknown action/i.test(msg)) {
+        return { exists: false, indeterminate: true, reason: msg };
+      }
+    }
+
+    const remainingMs = Math.max(50, probeTimeoutMs - (Date.now() - startedAt));
+    try {
+      const tabs = await this.invokeOnTarget(
+        target,
+        'queryTabs',
+        { timeoutMs: remainingMs },
+        remainingMs + 100,
+      );
+      if (!Array.isArray(tabs)) return { exists: false };
+      return { exists: tabs.some((tab) => isPlainRecord(tab) && (tab.id === tabId || tab.tabId === tabId)) };
+    } catch (error) {
+      return { exists: false, indeterminate: true, reason: (error as Error).message };
+    }
+  }
+
+  private async resolveUniqueTabTarget(
+    targets: TargetRef[],
+    tabId: number,
+    probeTimeoutMs: number,
+    isGuarded: boolean,
+  ): Promise<{ target?: TargetRef; error?: Error }> {
+    const probes = await Promise.all(
+      targets.map(async (target) => ({ target, probe: await this.probeHasTab(target, tabId, probeTimeoutMs) })),
+    );
+    const matches = probes.filter((entry) => entry.probe.exists).map((entry) => entry.target);
+    const indeterminate = probes.filter((entry) => entry.probe.indeterminate);
+
+    if (matches.length > 1) {
+      return {
+        error: new Error(
+          `Tab ${tabId} exists in multiple Chrome profiles (${matches.map((m) => m.profileId).join(', ')}); pass profileId explicitly`,
+        ),
+      };
+    }
+    if (matches.length === 1) {
+      if (isGuarded && indeterminate.length > 0) {
+        return {
+          error: new Error(
+            `Cannot verify unique tabId ${tabId} while profile(s) ${indeterminate.map((e) => e.target.profileId).join(', ')} are locked, quarantined, or unresponsive; pass profileId explicitly`,
+          ),
+        };
+      }
+      return { target: matches[0] };
+    }
+    if (isGuarded) {
+      return { error: new Error('Guarded target admission failed; no secret operation started') };
+    }
+    if (indeterminate.length > 0) {
+      return {
+        error: new Error(
+          `Tab ${tabId} was not found and could not be checked on ${indeterminate.map((e) => `${e.target.profileId} (${e.probe.reason || 'unavailable'})`).join(', ')}`,
+        ),
+      };
+    }
+    return { error: new Error(`No tab with id: ${tabId}`) };
+  }
+
+  private async routeTabAction(
+    action: string,
+    params: Record<string, unknown>,
+    tabId: number,
+  ): Promise<unknown> {
+    if (tabId <= 0) {
+      return this.handleLocalIpcAction(action, stripProfileRoutingParam(params));
+    }
+    const startedAt = Date.now();
+    const overallBudgetMs = peerForwardTimeoutMs(action, params);
+    const probeTimeoutMs = this.routingProbeBudgetMs(action, params);
+    const isGuarded = action === 'extractSecretGuarded' || action === 'injectSecretGuarded';
+    const resolution = await this.resolveUniqueTabTarget(this.getAllTargets(), tabId, probeTimeoutMs, isGuarded);
+    if (resolution.error || !resolution.target) {
+      throw resolution.error || new Error(`No tab with id: ${tabId}`);
+    }
+    const remainingBudgetMs = Math.max(1, overallBudgetMs - (Date.now() - startedAt));
+    return this.invokeOnTarget(resolution.target, action, params, remainingBudgetMs);
+  }
+
+  private async routeCreateAction(action: string, params: Record<string, unknown>): Promise<unknown> {
+    const startedAt = Date.now();
+    const overallBudgetMs = peerForwardTimeoutMs(action, params);
+    const probeTimeoutMs = this.routingProbeBudgetMs(action, params);
+    const targets = this.getAllTargets();
+
+    if (action === 'createTab' && Number.isSafeInteger(params.windowId) && Number(params.windowId) >= 0) {
+      const windowId = Number(params.windowId);
+      const windowProbes = await Promise.all(
+        targets.map(async (target) => {
+          try {
+            const tabs = await this.invokeOnTarget(
+              target,
+              'queryTabs',
+              { queryInfo: { windowId }, timeoutMs: probeTimeoutMs },
+              probeTimeoutMs + 100,
+            );
+            return { target, hasWindow: Array.isArray(tabs) && tabs.length > 0 };
+          } catch {
+            return { target, hasWindow: false };
+          }
+        }),
+      );
+      const windowMatches = windowProbes.filter((entry) => entry.hasWindow).map((entry) => entry.target);
+      if (windowMatches.length === 1) {
+        const remainingBudgetMs = Math.max(1, overallBudgetMs - (Date.now() - startedAt));
+        const res = await this.invokeOnTarget(windowMatches[0], action, params, remainingBudgetMs);
+        return annotateTabResult(action, res, windowMatches[0].profileId);
+      }
+      if (windowMatches.length > 1) {
+        throw new Error(
+          `Window ${windowId} exists in multiple Chrome profiles (${windowMatches.map((m) => m.profileId).join(', ')}); pass profileId explicitly`,
+        );
+      }
+    }
+
+    const remainingProbeMs = Math.max(50, probeTimeoutMs - (Date.now() - startedAt));
+    const summaries = await Promise.all(targets.map((target, index) =>
+      this.probeProfileSummary(target, remainingProbeMs).then((summary) => ({ target, summary, index }))
+    ));
+    const responsive = summaries.filter((entry) => entry.summary.responsive === true);
+    if (responsive.length === 0) {
+      throw new Error('No responsive Chrome profile is available');
+    }
+    const scoreOf = (summary: Record<string, unknown>): number => {
+      if (summary.hasFocusedWindow === true) return 3;
+      if (Number(summary.windowCount) > 0) return 2;
+      if (Number(summary.tabCount) > 0) return 1;
+      return 0;
+    };
+    responsive.sort((a, b) => scoreOf(b.summary) - scoreOf(a.summary) || a.index - b.index);
+    const chosen = responsive[0].target;
+    const remainingBudgetMs = Math.max(1, overallBudgetMs - (Date.now() - startedAt));
+    const result = await this.invokeOnTarget(chosen, action, params, remainingBudgetMs);
+    return annotateTabResult(action, result, chosen.profileId);
+  }
+
+  private async routeBatchAction(params: Record<string, unknown>): Promise<unknown> {
+    const startedAt = Date.now();
+    const overallBudgetMs = peerForwardTimeoutMs('batch', params);
+    const items = batchItemsOf('batch', params)!;
+    const mode = params.mode === 'sequential' ? 'sequential' : 'parallel';
+    const stopOnError = params.stopOnError !== false;
+    const defaultTarget = params.profileId !== undefined
+      ? this.resolveExplicitTarget(params.profileId)
+      : undefined;
+
+    const normalized = items.map((item, index) => {
+      if (!isPlainRecord(item) || typeof item.action !== 'string') {
+        throw new Error(`Batch item ${index} is missing action`);
+      }
+      if (item.action === 'batch') {
+        throw new Error(`Batch item ${index} cannot be a nested batch`);
+      }
+      if (item.actions !== undefined || item.commands !== undefined) {
+        throw new Error('Only a batch can carry actions or commands');
+      }
+      if (!ALLOWED_BATCH_ACTIONS.has(item.action)) {
+        throw new Error(`Batch item ${index} specifies disallowed action "${item.action}"`);
+      }
+      if (item.action === 'sendCommand' && !BATCH_CDP_METHODS.has(String(item.method))) {
+        const method = typeof item.method === 'string' ? item.method : `<${typeof item.method}>`;
+        throw new Error(`Batch item ${index} sends CDP method "${method}", which batches do not allow`);
+      }
+      const { action: itemAction, ...itemParams } = item;
+      if (defaultTarget && itemParams.profileId !== undefined) {
+        const itemTarget = this.resolveExplicitTarget(itemParams.profileId);
+        if (itemTarget !== defaultTarget) {
+          throw new Error(
+            `Batch item ${index} targets profile ${itemTarget.profileId}, conflicting with top-level profileId ${defaultTarget.profileId}`,
+          );
+        }
+      }
+      return { action: itemAction, params: itemParams };
+    });
+
+    if (defaultTarget) {
+      const cleanItems = normalized.map((item) => ({
+        action: item.action,
+        ...stripProfileRoutingParam(item.params),
+      }));
+      const cleanBatch: Record<string, unknown> = {
+        ...stripProfileRoutingParam(params),
+        actions: cleanItems,
+      };
+      delete cleanBatch.commands;
+      return this.invokeOnTarget(defaultTarget, 'batch', cleanBatch, overallBudgetMs);
+    }
+
+    if (this.peers.size === 0) {
+      const cleanItems = normalized.map((item) => ({
+        action: item.action,
+        ...stripProfileRoutingParam(item.params),
+      }));
+      const cleanBatch: Record<string, unknown> = {
+        ...stripProfileRoutingParam(params),
+        actions: cleanItems,
+      };
+      delete cleanBatch.commands;
+      return this.handleLocalIpcAction('batch', cleanBatch);
+    }
+
+    const targets = this.getAllTargets();
+    const probeTimeoutMs = this.routingProbeBudgetMs('batch', params);
+    const uniqueTabIdsToProbe = new Set<number>();
+    for (const item of normalized) {
+      if (item.params.profileId !== undefined) continue;
+      const tabId = extractTabId(item.params);
+      if (tabId !== null && tabId > 0) uniqueTabIdsToProbe.add(tabId);
+    }
+
+    const tabResolutionCache = new Map<number, { target?: TargetRef; error?: Error }>();
+    if (uniqueTabIdsToProbe.size > 0) {
+      await Promise.all(
+        Array.from(uniqueTabIdsToProbe, async (tabId) => {
+          const res = await this.resolveUniqueTabTarget(targets, tabId, probeTimeoutMs, false);
+          tabResolutionCache.set(tabId, res);
+        }),
+      );
+    }
+
+    const resolvedTargets = new Set<TargetRef>();
+    let hasCrossProfileOrBroadcast = false;
+    const itemTargets: Array<TargetRef | undefined> = [];
+
+    for (const item of normalized) {
+      if (item.params.profileId !== undefined) {
+        const target = this.resolveExplicitTarget(item.params.profileId);
+        itemTargets.push(target);
+        resolvedTargets.add(target);
+        continue;
+      }
+      const tabId = extractTabId(item.params);
+      if (tabId !== null && tabId > 0) {
+        const res = tabResolutionCache.get(tabId);
+        if (res?.target) {
+          itemTargets.push(res.target);
+          resolvedTargets.add(res.target);
+        } else {
+          itemTargets.push(undefined);
+          hasCrossProfileOrBroadcast = true;
+        }
+      } else {
+        itemTargets.push(undefined);
+        hasCrossProfileOrBroadcast = true;
+      }
+    }
+
+    if (!hasCrossProfileOrBroadcast && resolvedTargets.size === 1) {
+      const [singleTarget] = Array.from(resolvedTargets);
+      const cleanItems = normalized.map((item) => ({
+        action: item.action,
+        ...stripProfileRoutingParam(item.params),
+      }));
+      const cleanBatch: Record<string, unknown> = {
+        ...stripProfileRoutingParam(params),
+        actions: cleanItems,
+      };
+      delete cleanBatch.commands;
+      const remainingBudgetMs = Math.max(1, overallBudgetMs - (Date.now() - startedAt));
+      return this.invokeOnTarget(singleTarget, 'batch', cleanBatch, remainingBudgetMs);
+    }
+
+    const runItem = async (index: number): Promise<unknown> => {
+      const { action: itemAction, params: itemParams } = normalized[index];
+      const preResolved = itemTargets[index];
+      if (preResolved) {
+        const remainingBudgetMs = Math.max(1, overallBudgetMs - (Date.now() - startedAt));
+        const res = await this.invokeOnTarget(preResolved, itemAction, itemParams, remainingBudgetMs);
+        return annotateTabResult(itemAction, res, preResolved.profileId);
+      }
+      const tabId = extractTabId(itemParams);
+      if (tabId !== null && tabId > 0) {
+        const cachedErr = tabResolutionCache.get(tabId)?.error;
+        if (cachedErr) throw cachedErr;
+      }
+      return this.routeIpcAction(itemAction, itemParams);
+    };
+
+    if (mode === 'sequential') {
+      const results: Array<Record<string, unknown>> = [];
+      for (let index = 0; index < normalized.length; index += 1) {
+        const itemAction = normalized[index].action;
+        try {
+          const result = await runItem(index);
+          results.push({ index, action: itemAction, success: true, result });
+        } catch (err) {
+          results.push({ index, action: itemAction, success: false, error: (err as Error).message });
+          if (stopOnError) break;
+        }
+      }
+      return { mode, results, success: results.every((entry) => entry.success === true) };
+    }
+
+    const settled = await Promise.allSettled(
+      normalized.map((_item, index) => runItem(index)),
+    );
+    const results = settled.map((entry, index) => ({
+      index,
+      action: normalized[index].action,
+      success: entry.status === 'fulfilled',
+      ...(entry.status === 'fulfilled'
+        ? { result: entry.value }
+        : { error: (entry.reason as Error)?.message || String(entry.reason) }),
+    }));
+    return { mode, results, success: results.every((entry) => entry.success === true) };
+  }
+
+  private async routeIpcAction(action: string, params: Record<string, unknown>): Promise<unknown> {
+    if (action === 'hostPing') {
+      return this.livenessSnapshot();
+    }
+    if (action === 'hostStatus') {
+      return this.sanitizeSensitiveOutput(this.hostTopologySnapshot());
+    }
+
+    if (action !== 'batch' && (params.actions !== undefined || params.commands !== undefined)) {
+      throw new Error('Only a batch can carry actions or commands');
+    }
+
+    if (action === 'batch') {
+      return this.routeBatchAction(params);
+    }
+
+    if (params.profileId !== undefined) {
+      const target = this.resolveExplicitTarget(params.profileId);
+      const res = await this.invokeOnTarget(target, action, params);
+      return annotateTabResult(action, res, target.profileId);
+    }
+
+    if (action === 'listProfiles') {
+      const targets = this.getAllTargets();
+      const profiles = await Promise.all(targets.map((target) => this.probeProfileSummary(target)));
+      return { profiles };
+    }
+
+    if (this.peers.size === 0) {
+      const res = await this.handleLocalIpcAction(action, stripProfileRoutingParam(params));
+      return annotateTabResult(action, res, this.profileId);
+    }
+
+    if (action === 'queryTabs') {
+      const targets = this.getAllTargets();
+      const settled = await Promise.allSettled(
+        targets.map(async (target) => ({
+          profileId: target.profileId,
+          result: await this.invokeOnTarget(target, 'queryTabs', params),
+        })),
+      );
+      const merged: unknown[] = [];
+      let fulfilledCount = 0;
+      let firstError: Error | null = null;
+      for (const item of settled) {
+        if (item.status === 'fulfilled') {
+          fulfilledCount += 1;
+          const annotated = annotateTabResult('queryTabs', item.value.result, item.value.profileId);
+          if (Array.isArray(annotated)) {
+            merged.push(...annotated);
+          }
+        } else if (!firstError) {
+          firstError = item.reason instanceof Error ? item.reason : new Error(String(item.reason));
+        }
+      }
+      if (fulfilledCount === 0 && firstError) {
+        throw firstError;
+      }
+      return merged;
+    }
+
+    if (action === 'createTab' || action === 'createWindow') {
+      return this.routeCreateAction(action, params);
+    }
+
+    if (action === 'cleanupManagedTabs') {
+      const targets = this.getAllTargets();
+      const settled = await Promise.allSettled(
+        targets.map(async (target) => ({
+          profileId: target.profileId,
+          result: await this.invokeOnTarget(target, 'cleanupManagedTabs', params),
+        })),
+      );
+      let groupCount = 0;
+      let tabCount = 0;
+      const closedTabs: unknown[] = [];
+      const releasedTabs: unknown[] = [];
+      const byProfile: Record<string, unknown> = {};
+      const errors: Record<string, string> = {};
+      let fulfilledCount = 0;
+      let failedCount = 0;
+      let firstError: Error | null = null;
+      settled.forEach((item, idx) => {
+        const pid = targets[idx].profileId;
+        if (item.status === 'fulfilled') {
+          fulfilledCount += 1;
+          const r = isPlainRecord(item.value.result) ? item.value.result : {};
+          groupCount += Number(r.groupCount || 0);
+          tabCount += Number(r.tabCount || 0);
+          if (Array.isArray(r.closedTabs)) closedTabs.push(...r.closedTabs);
+          if (Array.isArray(r.releasedTabs)) releasedTabs.push(...r.releasedTabs);
+          byProfile[pid] = item.value.result;
+        } else {
+          failedCount += 1;
+          const err = item.reason instanceof Error ? item.reason : new Error(String(item.reason));
+          if (!firstError) firstError = err;
+          errors[pid] = err.message;
+          byProfile[pid] = { success: false, error: err.message };
+        }
+      });
+      if (fulfilledCount === 0 && firstError) {
+        throw firstError;
+      }
+      return {
+        success: failedCount === 0,
+        groupCount,
+        tabCount,
+        closedTabs,
+        releasedTabs,
+        byProfile,
+        ...(failedCount > 0 ? { errors } : {}),
+      };
+    }
+
+    if (action === 'setOverlayHidden') {
+      const targets = this.getAllTargets();
+      const settled = await Promise.allSettled(
+        targets.map((target) => this.invokeOnTarget(target, 'setOverlayHidden', params)),
+      );
+      const errors: Record<string, string> = {};
+      let firstOk: Record<string, unknown> | undefined;
+      let fulfilledCount = 0;
+      let firstError: Error | null = null;
+      settled.forEach((item, idx) => {
+        const pid = targets[idx].profileId;
+        if (item.status === 'fulfilled') {
+          fulfilledCount += 1;
+          if (!firstOk && isPlainRecord(item.value)) firstOk = item.value;
+        } else {
+          const err = item.reason instanceof Error ? item.reason : new Error(String(item.reason));
+          if (!firstError) firstError = err;
+          errors[pid] = err.message;
+        }
+      });
+      if (fulfilledCount === 0) {
+        throw firstError || new Error('Failed to set overlay state');
+      }
+      const errCount = Object.keys(errors).length;
+      return {
+        ...(firstOk || {}),
+        success: errCount === 0,
+        ...(errCount > 0 ? { errors } : {}),
+      };
+    }
+
+    if (action === 'getOverlayState') {
+      const targets = this.getAllTargets();
+      const settled = await Promise.allSettled(
+        targets.map(async (target) => ({
+          profileId: target.profileId,
+          result: await this.invokeOnTarget(target, 'getOverlayState', params),
+        })),
+      );
+      let fulfilledCount = 0;
+      let failedCount = 0;
+      let firstOk: Record<string, unknown> | undefined;
+      const mergedTabIds: number[] = [];
+      const profiles = settled.map((item, idx) => {
+        const pid = targets[idx].profileId;
+        if (item.status === 'fulfilled') {
+          fulfilledCount += 1;
+          const rec = isPlainRecord(item.value.result) ? item.value.result : {};
+          if (!firstOk) firstOk = rec;
+          if (Array.isArray(rec.controlledTabIds)) {
+            for (const tid of rec.controlledTabIds) {
+              if (typeof tid === 'number') mergedTabIds.push(tid);
+            }
+          }
+          return { profileId: pid, ...rec };
+        }
+        failedCount += 1;
+        return { profileId: pid, success: false, error: (item.reason as Error)?.message || String(item.reason) };
+      });
+      if (fulfilledCount === 0) {
+        throw new Error(String((profiles[0] as { error?: string })?.error || 'Failed to read overlay state'));
+      }
+      return {
+        success: failedCount === 0,
+        overlayHidden: firstOk?.overlayHidden === true,
+        controlledTabId: firstOk?.controlledTabId ?? null,
+        controlledTabIds: mergedTabIds,
+        profiles,
+      };
+    }
+
+    const tabId = extractTabId(params);
+    if (tabId !== null || TAB_TARGETED_ACTIONS.has(action)) {
+      return this.routeTabAction(action, params, tabId ?? -1);
+    }
+
+    return this.handleLocalIpcAction(action, stripProfileRoutingParam(params));
+  }
+
+  private closePeer(peer: PeerConnection, reason: string): void {
+    if (!this.peers.delete(peer.connId)) return;
+    for (const { reject, timer } of peer.pending.values()) {
+      clearTimeout(timer);
+      reject(new Error(reason));
+    }
+    peer.pending.clear();
+    if (!peer.socket.destroyed) {
+      peer.socket.destroy();
+    }
+  }
+
+  private acceptPeerRegistration(client: net.Socket, req: Record<string, unknown>): PeerConnection | null {
+    const writeLine = (payload: Record<string, unknown>) => {
+      if (!client.destroyed && client.writable) {
+        client.write(JSON.stringify(payload) + '\n');
+      }
+    };
+    const requestedProfileId = typeof req.profileId === 'string' && PROFILE_ID_PATTERN.test(req.profileId)
+      ? req.profileId
+      : null;
+    if (!requestedProfileId) {
+      writeLine({ type: 'peerRejected', success: false, error: 'Invalid peer profileId' });
+      client.end();
+      client.destroy();
+      return null;
+    }
+    if (requestedProfileId === this.profileId) {
+      writeLine({ type: 'peerRejected', success: false, error: 'Peer profileId conflicts with leader profileId' });
+      client.end();
+      client.destroy();
+      return null;
+    }
+
+    for (const existing of Array.from(this.peers.values())) {
+      if (existing.profileId === requestedProfileId) {
+        this.closePeer(existing, `Peer ${requestedProfileId} replaced by a newer connection`);
+      }
+    }
+
+    const pid = typeof req.pid === 'number' && Number.isSafeInteger(req.pid) && req.pid > 0
+      ? req.pid
+      : 0;
+    const extensionId = typeof req.extensionId === 'string' && req.extensionId.length > 0
+      ? req.extensionId
+      : null;
+    const startedAt = typeof req.startedAt === 'number' && Number.isFinite(req.startedAt)
+      ? req.startedAt
+      : Date.now();
+
+    const peer: PeerConnection = {
+      connId: this.peerConnIdCounter++,
+      profileId: requestedProfileId,
+      pid,
+      extensionId,
+      startedAt,
+      socket: client,
+      pending: new Map(),
+    };
+    this.peers.set(peer.connId, peer);
+
+    const cleanup = () => {
+      this.closePeer(peer, `Peer profile ${peer.profileId} disconnected`);
+    };
+    client.once('close', cleanup);
+
+    writeLine({
+      type: 'peerRegistered',
+      profileId: peer.profileId,
+      leaderProfileId: this.profileId,
+    });
+    return peer;
+  }
+
+  private handlePeerControlFrame(peer: PeerConnection, frame: Record<string, unknown>): void {
+    if (frame.type === 'peerUpdate') {
+      if (typeof frame.profileId === 'string' && PROFILE_ID_PATTERN.test(frame.profileId)) {
+        if (frame.profileId === this.profileId) {
+          if (!peer.socket.destroyed && peer.socket.writable) {
+            peer.socket.write(JSON.stringify({
+              type: 'peerRejected',
+              success: false,
+              error: 'Peer profileId conflicts with leader profileId',
+            }) + '\n');
+          }
+          this.closePeer(peer, `Peer ${frame.profileId} conflicts with leader profileId`);
+          return;
+        }
+        for (const existing of Array.from(this.peers.values())) {
+          if (existing.connId !== peer.connId && existing.profileId === frame.profileId) {
+            this.closePeer(existing, `Peer ${frame.profileId} replaced by updated connection`);
+          }
+        }
+        peer.profileId = frame.profileId;
+      }
+      if (typeof frame.extensionId === 'string' && frame.extensionId.length > 0) {
+        peer.extensionId = frame.extensionId;
+      }
+      return;
+    }
+    if (frame.type === 'peerResponse') {
+      const requestId = Number(frame.requestId);
+      const entry = peer.pending.get(requestId);
+      if (!entry) return;
+      peer.pending.delete(requestId);
+      if (frame.success === true) {
+        entry.resolve(frame.result);
+      } else {
+        entry.reject(new Error(typeof frame.error === 'string' ? frame.error : 'Peer request failed'));
+      }
+    }
+  }
+
+  private async handleExternalIpcRequest(client: net.Socket, req: Record<string, unknown>): Promise<void> {
+    const writeLine = (payload: Record<string, unknown>) => {
+      if (!client.destroyed && client.writable) {
+        client.write(JSON.stringify(payload) + '\n');
+      }
+    };
+    const { action, id, ...params } = req;
+    if (typeof action !== 'string' || !action.trim()) {
+      writeLine({ id, success: false, error: 'IPC request requires a non-empty string action' });
+      return;
+    }
+    try {
+      const result = await this.routeIpcAction(action, params);
+      writeLine({
+        id,
+        success: true,
+        result,
+      });
+    } catch (err) {
+      writeLine({
+        id,
+        success: false,
+        error: this.sanitizeSensitiveOutput((err as Error).message),
+      });
+    }
+  }
+
+  private async executePeerRequest(
+    socket: net.Socket,
+    requestId: unknown,
+    action: unknown,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const writeReply = (payload: Record<string, unknown>) => {
+      if (!socket.destroyed && socket.writable) {
+        socket.write(JSON.stringify({ type: 'peerResponse', requestId, ...payload }) + '\n');
+      }
+    };
+    if (typeof action !== 'string' || !action.trim()) {
+      writeReply({ success: false, error: 'Peer request requires a non-empty string action' });
+      return;
+    }
+    try {
+      const result = await this.handleLocalIpcAction(action, params);
+      writeReply({ success: true, result });
+    } catch (err) {
+      writeReply({
+        success: false,
+        error: this.sanitizeSensitiveOutput((err as Error).message),
+      });
+    }
+  }
+
+  private scheduleLeaderReelection(): void {
+    if (this.closed || this.reconnectTimer) return;
+    this.role = 'starting';
+    const base = Math.min(2000, 20 * 2 ** this.reconnectAttempt);
+    const delayMs = base + Math.floor(Math.random() * 100);
+    this.reconnectAttempt = Math.min(this.reconnectAttempt + 1, 8);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      void this.setupIpcOrJoinLeader().catch(() => {
+        if (!this.closed) {
+          this.scheduleLeaderReelection();
+        }
+      });
+    }, delayMs);
+    if (typeof this.reconnectTimer.unref === 'function') {
+      this.reconnectTimer.unref();
+    }
+  }
+
+  private joinLeader(): Promise<void> {
+    if (this.closed) {
+      return Promise.reject(new Error('Native Host IPC startup was cancelled before joining leader'));
+    }
+    const socketPath = this.socketPath;
+
+    return new Promise<void>((resolve, reject) => {
+      let registered = false;
+      let settled = false;
+      const sock = net.connect({ path: socketPath });
+      this.connectingLeaderSocket = sock;
+      const sentProfileId = this.profileId;
+      const sentExtensionId = this.extensionId;
+
+      const clearHandshake = () => {
+        if (this.handshakeTimer) {
+          clearTimeout(this.handshakeTimer);
+          this.handshakeTimer = null;
+        }
+        if (this.connectingLeaderSocket === sock) {
+          this.connectingLeaderSocket = null;
+        }
+      };
+
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        clearHandshake();
+        if (!sock.destroyed) sock.destroy();
+        reject(error);
+      };
+
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearHandshake();
+        resolve();
+      };
+
+      const handshakeTimer = setTimeout(() => {
+        finishReject(new Error(`Native Host socket is already active and did not answer peer registration: ${socketPath}`));
+      }, HOST_LOCAL_WAIT_MS);
+      if (typeof handshakeTimer.unref === 'function') {
+        handshakeTimer.unref();
+      }
+      this.handshakeTimer = handshakeTimer;
+
+      sock.once('connect', () => {
+        if (this.closed) {
+          finishReject(new Error('Native Host IPC startup was cancelled before peer registration'));
+          return;
+        }
+        sock.write(JSON.stringify({
+          action: '__registerPeer',
+          profileId: this.profileId,
+          pid: process.pid,
+          extensionId: this.extensionId,
+          startedAt: this.startedAt,
+        }) + '\n');
+      });
+
+      attachLineReader(
+        sock,
+        (parsed) => {
+          if (!registered) {
+            if (parsed.type === 'peerRegistered') {
+              registered = true;
+              this.role = 'peer';
+              this.leaderSocket = sock;
+              this.reconnectAttempt = 0;
+              if (this.profileId !== sentProfileId || this.extensionId !== sentExtensionId) {
+                sock.write(JSON.stringify({
+                  type: 'peerUpdate',
+                  profileId: this.profileId,
+                  extensionId: this.extensionId,
+                }) + '\n');
+              }
+              finishResolve();
+              return;
+            }
+            const errMsg = typeof parsed.error === 'string' ? parsed.error : 'unexpected registration response';
+            finishReject(new Error(`Native Host socket is already active (${errMsg}): ${socketPath}`));
+            return;
+          }
+
+          if (parsed.type === 'peerRequest') {
+            const params = isPlainRecord(parsed.params) ? parsed.params : {};
+            void this.executePeerRequest(sock, parsed.requestId, parsed.action, params);
+          }
+        },
+        () => {
+          if (!registered) {
+            finishReject(new Error(`Native Host socket is already active and returned invalid registration JSON: ${socketPath}`));
+          }
+        },
+      );
+
+      sock.on('error', (err) => {
+        if (!registered) {
+          finishReject(new Error(`Native Host socket is already active (${err.message}): ${socketPath}`));
+        }
+      });
+
+      sock.on('close', () => {
+        if (!registered) {
+          finishReject(new Error(`Native Host socket is already active and closed peer registration: ${socketPath}`));
+          return;
+        }
+        if (this.leaderSocket === sock) {
+          this.leaderSocket = null;
+        }
+        if (!this.closed) {
+          this.scheduleLeaderReelection();
+        }
+      });
+    });
+  }
+
+  private async setupIpcOrJoinLeader(retryOnGoneLeader = true): Promise<void> {
     const socketPath = this.socketPath;
     ensureSocketDir(socketPath);
-    await prepareSocketPath(socketPath);
+    const mode = await prepareSocketPath(socketPath);
     if (this.closed) throw new Error('Native Host IPC startup was cancelled before binding');
 
-    const MAX_LINE_BYTES = 10 * 1024 * 1024; // 10MB line buffer cap
+    if (mode === 'join') {
+      try {
+        await this.joinLeader();
+        return;
+      } catch (error) {
+        const msg = (error as Error).message || '';
+        if (retryOnGoneLeader && !this.closed && /\b(?:ECONNREFUSED|ENOENT)\b/.test(msg)) {
+          return this.setupIpcOrJoinLeader(false);
+        }
+        throw error;
+      }
+    }
 
-    this.ipcServer = net.createServer((client) => {
-      // Incomplete tail of the current line, held as unmerged chunks. Kernel
-      // reads arrive in ~8KB pieces, so concatenating the accumulated buffer on
-      // every chunk copied O(n^2) bytes: feeding a 10MB line copied ~6.4GB and
-      // blocked the event loop for seconds -- itself a wedge, reachable by any
-      // local process that can open the socket. Chunks are joined once, when
-      // the line is complete.
-      let pending: Buffer[] = [];
-      let pendingLen = 0;
+    try {
+      await this.bindLeaderIpcServer();
+    } catch (error) {
+      const errno = (error as NodeJS.ErrnoException & { code?: string }).code;
+      if (errno === 'EADDRINUSE' && !this.closed) {
+        try {
+          await this.joinLeader();
+          return;
+        } catch (joinError) {
+          const msg = (joinError as Error).message || '';
+          if (retryOnGoneLeader && !this.closed && /\b(?:ECONNREFUSED|ENOENT)\b/.test(msg)) {
+            return this.setupIpcOrJoinLeader(false);
+          }
+          throw joinError;
+        }
+      }
+      throw error;
+    }
+  }
 
-      const resetPending = () => { pending = []; pendingLen = 0; };
+  private bindLeaderIpcServer(): Promise<void> {
+    const socketPath = this.socketPath;
+    if (this.closed) {
+      return Promise.reject(new Error('Native Host IPC startup was cancelled before binding'));
+    }
+
+    const server = net.createServer((client) => {
+      let peerConn: PeerConnection | null = null;
+      let rejectedPeer = false;
+      const writeLine = (payload: Record<string, unknown>) => {
+        if (!client.destroyed && client.writable) {
+          client.write(JSON.stringify(payload) + '\n');
+        }
+      };
 
       client.on('error', (err) => {
         console.error('IPC client error:', err);
       });
 
-      client.on('data', async (chunk) => {
-        const chunkBuffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        const lines: Buffer[] = [];
-        let offset = 0;
-        let newlineIndex: number;
-
-        while ((newlineIndex = chunkBuffer.indexOf(0x0a, offset)) >= 0) {
-          const segment = chunkBuffer.subarray(offset, newlineIndex);
-          if (pendingLen + segment.length > MAX_LINE_BYTES) {
-            resetPending();
-            client.destroy(new Error('IPC line exceeds maximum size limit (10MB)'));
+      attachLineReader(
+        client,
+        (parsed) => {
+          if (rejectedPeer) return;
+          if (peerConn) {
+            this.handlePeerControlFrame(peerConn, parsed);
             return;
           }
-          lines.push(pendingLen === 0 ? segment : Buffer.concat([...pending, segment]));
-          resetPending();
-          offset = newlineIndex + 1;
-        }
-
-        const tail = chunkBuffer.subarray(offset);
-        if (pendingLen + tail.length > MAX_LINE_BYTES) {
-          resetPending();
-          client.destroy(new Error('IPC line exceeds maximum size limit (10MB)'));
-          return;
-        }
-        if (tail.length > 0) {
-          pending.push(tail);
-          pendingLen += tail.length;
-        }
-
-        const writeLine = (payload: Record<string, unknown>) => {
-          if (!client.destroyed && client.writable) {
-            client.write(JSON.stringify(payload) + '\n');
+          if (parsed.action === '__registerPeer') {
+            peerConn = this.acceptPeerRegistration(client, parsed);
+            if (!peerConn) rejectedPeer = true;
+            return;
           }
-        };
-
-        for (const lineBytes of lines) {
-          const line = lineBytes.toString('utf8');
-          if (!line.trim()) continue;
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(line);
-          } catch {
-            writeLine({ success: false, error: 'Invalid IPC JSON payload' });
-            continue;
-          }
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            writeLine({ success: false, error: 'Invalid IPC JSON payload' });
-            continue;
-          }
-          const req = parsed as { id?: number; action?: unknown; [key: string]: unknown };
-          const { action, id, ...params } = req;
-          if (typeof action !== 'string' || !action.trim()) {
-            writeLine({ id, success: false, error: 'IPC request requires a non-empty string action' });
-            continue;
-          }
-          try {
-            if (action === 'hostPing') {
-              writeLine({ id, success: true, result: this.livenessSnapshot() });
-              continue;
-            }
-            if (this.browserOutputQuarantined) {
-              throw new Error('Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host');
-            }
-            if (this.sensitiveExtractionInProgress) {
-              throw new Error('Browser output is locked during guarded extraction');
-            }
-            if (action === 'extractSecretGuarded') {
-              const result = await this.extractSecretGuarded(params);
-              writeLine({ id, success: true, result });
-              continue;
-            }
-            if (action === 'injectSecretGuarded') {
-              const result = await this.injectSecretGuarded(params);
-              writeLine({ id, success: true, result });
-              continue;
-            }
-            const result = await this.requestFromChrome(action, stripInternalSensitiveParams(params));
-            writeLine({
-              id,
-              success: true,
-              result: this.sanitizeSensitiveOutput(result),
-            });
-          } catch (err) {
-            writeLine({
-              id,
-              success: false,
-              error: this.sanitizeSensitiveOutput((err as Error).message),
-            });
-          }
-        }
-      });
+          void this.handleExternalIpcRequest(client, parsed);
+        },
+        () => {
+          writeLine({ success: false, error: 'Invalid IPC JSON payload' });
+        },
+      );
     });
+    this.ipcServer = server;
 
-    this.ipcServer.on('error', (err) => {
+    server.on('error', (err) => {
       console.error('Native Host IPC server error:', err);
     });
 
@@ -820,13 +2046,18 @@ export class NativeMessagingHost {
         reject(error);
       };
       this.rejectIpcStartup = rejectStartup;
-      const handleStartupError = (error: Error) => {
-        try { this.ipcServer!.close(); } catch { /* ignore cleanup error */ }
-        rejectStartup(new Error(`Native Host IPC listener failed: ${error.message}`));
+      const handleStartupError = (error: NodeJS.ErrnoException) => {
+        try { server.close(); } catch { /* ignore cleanup error */ }
+        if (this.ipcServer === server) {
+          this.ipcServer = null;
+        }
+        const wrapped = new Error(`Native Host IPC listener failed: ${error.message}`) as NodeJS.ErrnoException;
+        wrapped.code = error.code;
+        rejectStartup(wrapped);
       };
-      this.ipcServer!.once('error', handleStartupError);
-      this.ipcServer!.listen(socketPath, () => {
-        this.ipcServer!.removeListener('error', handleStartupError);
+      server.once('error', handleStartupError);
+      server.listen(socketPath, () => {
+        server.removeListener('error', handleStartupError);
         try {
           if (process.platform !== 'win32') {
             fs.chmodSync(socketPath, 0o600);
@@ -835,12 +2066,14 @@ export class NativeMessagingHost {
             this.ipcSocketIdentity = { dev: stats.dev, ino: stats.ino };
           }
         } catch (error) {
-          try { this.ipcServer!.close(); } catch { /* ignore cleanup error */ }
+          try { server.close(); } catch { /* ignore cleanup error */ }
+          if (this.ipcServer === server) this.ipcServer = null;
           rejectStartup(new Error(`Native Host IPC permission setup failed: ${(error as Error).message}`));
           return;
         }
         if (this.closed) {
-          try { this.ipcServer!.close(); } catch { /* ignore cleanup error */ }
+          try { server.close(); } catch { /* ignore cleanup error */ }
+          if (this.ipcServer === server) this.ipcServer = null;
           if (this.ipcSocketIdentity) {
             removeSocketIfOwned(socketPath, this.ipcSocketIdentity);
             this.ipcSocketIdentity = null;
@@ -851,7 +2084,8 @@ export class NativeMessagingHost {
         try {
           this.writePidFile();
         } catch (error) {
-          try { this.ipcServer!.close(); } catch { /* ignore cleanup error */ }
+          try { server.close(); } catch { /* ignore cleanup error */ }
+          if (this.ipcServer === server) this.ipcServer = null;
           if (this.ipcSocketIdentity) {
             removeSocketIfOwned(socketPath, this.ipcSocketIdentity);
             this.ipcSocketIdentity = null;
@@ -859,6 +2093,8 @@ export class NativeMessagingHost {
           rejectStartup(new Error(`Native Host PID file write failed: ${(error as Error).message}`));
           return;
         }
+        this.role = 'leader';
+        this.reconnectAttempt = 0;
         console.error(`Native Host IPC listening on ${socketPath}`);
         resolveStartup();
       });
@@ -867,11 +2103,36 @@ export class NativeMessagingHost {
 
   public close() {
     this.closed = true;
+    this.role = 'closed';
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+    if (this.connectingLeaderSocket) {
+      if (!this.connectingLeaderSocket.destroyed) {
+        this.connectingLeaderSocket.destroy();
+      }
+      this.connectingLeaderSocket = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.rejectIpcStartup?.(new Error('Native Host IPC startup was cancelled by close'));
     for (const { reject } of this.pendingRequests.values()) {
       reject(new Error('Native Messaging host is closing'));
     }
     this.pendingRequests.clear();
+    if (this.leaderSocket) {
+      if (!this.leaderSocket.destroyed) {
+        this.leaderSocket.destroy();
+      }
+      this.leaderSocket = null;
+    }
+    for (const peer of Array.from(this.peers.values())) {
+      this.closePeer(peer, 'Native Messaging leader is closing');
+    }
+    this.peers.clear();
     for (const guard of this.sensitiveOutputGuards) {
       guard.value = '';
       guard.patterns.fill('');
@@ -882,6 +2143,7 @@ export class NativeMessagingHost {
         (this.ipcServer as any).closeAllConnections();
       }
       try { this.ipcServer.close(); } catch { /* listener may not have finished binding */ }
+      this.ipcServer = null;
       if (this.ipcSocketIdentity) {
         removeSocketIfOwned(this.socketPath, this.ipcSocketIdentity);
         this.ipcSocketIdentity = null;

@@ -217,15 +217,24 @@ async function chromeHealth(signal: AbortSignal | undefined, ipcTimeoutMs: numbe
   return data;
 }
 
-function debuggerBatch(tabId: number, actions: ChromeAction[]) {
+function debuggerBatch(tabId: number, actions: ChromeAction[], profileId?: string) {
   return {
     action: 'batch',
     mode: 'sequential',
+    ...(profileId !== undefined ? { profileId } : {}),
     actions: [
       { action: 'ensureDebugger', tabId },
       ...actions,
     ],
   };
+}
+
+const PROFILE_ID_PARAM = Type.Optional(
+  Type.String({ description: 'Optional Chrome profile id when targeting a specific Chrome account/profile.' }),
+);
+
+function withProfile(payload: ChromeAction | Record<string, unknown>, profileId: unknown): Record<string, unknown> {
+  return profileId !== undefined ? { ...payload, profileId } : payload;
 }
 
 export default function chromeControllerPiExtension(pi: ExtensionAPI, options: ChromeControllerPiOptions = {}): void {
@@ -266,9 +275,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
           description: "Response format mode. Defaults to 'short'.",
         })
       ),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      const data = await request({ action: 'queryTabs', queryInfo: params.queryInfo ?? {} }, signal);
+      const data = await request(withProfile({ action: 'queryTabs', queryInfo: params.queryInfo ?? {} }, params.profileId), signal);
       if (params.mode !== 'full' && Array.isArray(data.result)) {
         data.result = (data.result as Record<string, unknown>[]).map((tab) => ({
           id: tab['id'],
@@ -276,6 +286,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
           url: tab['url'],
           active: tab['active'],
           windowId: tab['windowId'],
+          ...(tab['profileId'] !== undefined ? { profileId: tab['profileId'] } : {}),
         }));
       }
       return textResult(data);
@@ -292,9 +303,16 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     parameters: Type.Object({
       url: Type.String({ description: 'URL to open.' }),
       active: Type.Optional(Type.Boolean({ description: 'Whether the new tab should become active. Defaults to true.' })),
+      windowId: Type.Optional(Type.Number({ description: 'Target Chrome window id.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'createTab', url: params.url, active: params.active }, signal));
+      return textResult(await request(withProfile({
+        action: 'createTab',
+        url: params.url,
+        active: params.active,
+        ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      }, params.profileId), signal));
     },
   });
 
@@ -310,9 +328,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
       activate: Type.Optional(Type.Boolean({ description: 'Whether Chrome should activate the tab. Defaults to true.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'selectTab', tabId: params.tabId, activate: params.activate }, signal));
+      return textResult(await request(withProfile({ action: 'selectTab', tabId: params.tabId, activate: params.activate }, params.profileId), signal));
     },
   });
 
@@ -326,9 +345,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
       reason: Type.Optional(Type.String({ description: 'Short reason shown in the page overlay action feed.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'releaseTab', tabId: params.tabId, reason: params.reason }, signal));
+      return textResult(await request(withProfile({ action: 'releaseTab', tabId: params.tabId, reason: params.reason }, params.profileId), signal));
     },
   });
 
@@ -344,15 +364,19 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     parameters: Type.Object({
       closeTabs: Type.Optional(Type.Boolean({ description: 'When true, close all tabs in the AI Tool group. Defaults to false.' })),
       windowId: Type.Optional(Type.Number({ description: 'Target window id.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       return textResult(
         await request(
-          {
-            action: 'cleanupManagedTabs',
-            closeTabs: params.closeTabs === true,
-            ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
-          },
+          withProfile(
+            {
+              action: 'cleanupManagedTabs',
+              closeTabs: params.closeTabs === true,
+              ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+            },
+            params.profileId,
+          ),
           signal
         )
       );
@@ -370,9 +394,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       tabId: Type.Number({ description: 'Chrome tab id.' }),
       selector: Type.Optional(Type.String({ description: 'CSS selector of the element to click.' })),
       elementId: Type.Optional(Type.Number({ description: 'Numerical element ID tag from chrome_snapshot_elements.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'clickSelector', tabId: params.tabId, selector: params.selector, elementId: params.elementId }, signal));
+      return textResult(await request(withProfile({ action: 'clickSelector', tabId: params.tabId, selector: params.selector, elementId: params.elementId }, params.profileId), signal));
     },
   });
 
@@ -388,9 +413,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       selector: Type.Optional(Type.String({ description: 'CSS selector of input or textarea.' })),
       elementId: Type.Optional(Type.Number({ description: 'Numerical element ID tag from chrome_snapshot_elements.' })),
       text: Type.String({ description: 'Text content to fill into the input field.' }),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'fillSelector', tabId: params.tabId, selector: params.selector, elementId: params.elementId, text: params.text }, signal));
+      return textResult(await request(withProfile({ action: 'fillSelector', tabId: params.tabId, selector: params.selector, elementId: params.elementId, text: params.text }, params.profileId), signal));
     },
   });
 
@@ -406,9 +432,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       selector: Type.Optional(Type.String({ description: 'CSS selector of select dropdown.' })),
       elementId: Type.Optional(Type.Number({ description: 'Numerical element ID tag from chrome_snapshot_elements.' })),
       value: Type.String({ description: 'Option value to select.' }),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'selectOption', tabId: params.tabId, selector: params.selector, elementId: params.elementId, value: params.value }, signal));
+      return textResult(await request(withProfile({ action: 'selectOption', tabId: params.tabId, selector: params.selector, elementId: params.elementId, value: params.value }, params.profileId), signal));
     },
   });
 
@@ -422,9 +449,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
       showOverlay: Type.Optional(Type.Boolean({ description: 'Whether to show visual badge overlays on screen. Defaults to true.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'snapshotElements', tabId: params.tabId, showOverlay: params.showOverlay }, signal));
+      return textResult(await request(withProfile({ action: 'snapshotElements', tabId: params.tabId, showOverlay: params.showOverlay }, params.profileId), signal));
     },
   });
 
@@ -437,9 +465,10 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     promptGuidelines: ['Use chrome_get_page_errors to inspect uncaught exceptions and console.error messages.'],
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      return textResult(await request({ action: 'getPageErrors', tabId: params.tabId }, signal));
+      return textResult(await request(withProfile({ action: 'getPageErrors', tabId: params.tabId }, params.profileId), signal));
     },
   });
 
@@ -468,6 +497,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
           Type.Literal('none'),
         ])
       ),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       const button = params.button ?? 'left';
@@ -496,7 +526,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
         params.type === 'release' ? [release] :
         [move, press, release];
 
-      return textResult(await request(debuggerBatch(params.tabId, actions), signal));
+      return textResult(await request(debuggerBatch(params.tabId, actions, params.profileId), signal));
     },
   });
 
@@ -513,6 +543,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       typingDelayMs: Type.Optional(Type.Number({ description: 'Delay per character in milliseconds. Defaults to 50.' })),
       sound: Type.Optional(Type.Boolean({ description: 'Whether to request typing sounds. Defaults to true.' })),
       instant: Type.Optional(Type.Boolean({ description: 'Whether to insert text instantly without delay. Defaults to false.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       return textResult(
@@ -529,7 +560,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
                 sound: params.sound !== false,
               },
             },
-          ]),
+          ], params.profileId),
           signal
         )
       );
@@ -550,16 +581,20 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       mode: Type.Optional(Type.Union([Type.Literal('parallel'), Type.Literal('sequential')])),
       stopOnError: Type.Optional(Type.Boolean()),
       actions: Type.Array(Type.Any({ description: 'Action payloads, each with action and its own required parameters, including tabId for tab actions.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       return textResult(
         await request(
-          {
-            action: 'batch',
-            mode: params.mode ?? 'parallel',
-            stopOnError: params.stopOnError,
-            actions: params.actions,
-          },
+          withProfile(
+            {
+              action: 'batch',
+              mode: params.mode ?? 'parallel',
+              stopOnError: params.stopOnError,
+              actions: params.actions,
+            },
+            params.profileId,
+          ),
           signal
         )
       );
@@ -579,6 +614,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
         Type.Union([Type.Literal('png'), Type.Literal('jpeg'), Type.Literal('webp')])
       ),
       quality: Type.Optional(Type.Number({ description: 'Compression quality 0-100.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       const format = params.format ?? 'png';
@@ -586,7 +622,7 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       if (params.quality !== undefined) screenshotOptions['quality'] = params.quality;
 
       const data = await request(
-        { action: 'captureScreenshot', tabId: params.tabId, screenshotOptions },
+        withProfile({ action: 'captureScreenshot', tabId: params.tabId, screenshotOptions }, params.profileId),
         signal
       );
 
@@ -615,18 +651,22 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       duration: Type.Optional(Type.Number({ description: 'Duration in seconds. Defaults to 3.' })),
       format: Type.Optional(Type.Union([Type.Literal('jpeg'), Type.Literal('png')])),
       quality: Type.Optional(Type.Number({ description: 'Quality 0-100. Defaults to 80.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       return textResult(
         await request(
-          {
-            action: 'captureVideo',
-            tabId: params.tabId,
-            fps: params.fps ?? 5,
-            duration: params.duration ?? 3,
-            format: params.format ?? 'jpeg',
-            quality: params.quality ?? 80,
-          },
+          withProfile(
+            {
+              action: 'captureVideo',
+              tabId: params.tabId,
+              fps: params.fps ?? 5,
+              duration: params.duration ?? 3,
+              format: params.format ?? 'jpeg',
+              quality: params.quality ?? 80,
+            },
+            params.profileId,
+          ),
           signal
         )
       );
@@ -646,16 +686,20 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       returnByValue: Type.Optional(Type.Boolean({ description: 'Return result by value. Defaults to true.' })),
       awaitPromise: Type.Optional(Type.Boolean({ description: 'Await promises. Defaults to true.' })),
       untruncated: Type.Optional(Type.Boolean({ description: 'Return full result without truncation.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       const data = await request(
-        {
-          action: 'evaluateOnPage',
-          tabId: params.tabId,
-          expression: params.expression,
-          returnByValue: params.returnByValue !== false,
-          awaitPromise: params.awaitPromise !== false,
-        },
+        withProfile(
+          {
+            action: 'evaluateOnPage',
+            tabId: params.tabId,
+            expression: params.expression,
+            returnByValue: params.returnByValue !== false,
+            awaitPromise: params.awaitPromise !== false,
+          },
+          params.profileId,
+        ),
         signal
       );
 
@@ -688,16 +732,20 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       includeLinks: Type.Optional(Type.Boolean({ description: 'Include extracted links. Defaults to true.' })),
       includeTables: Type.Optional(Type.Boolean({ description: 'Include table data. Defaults to true.' })),
       untruncated: Type.Optional(Type.Boolean({ description: 'Return full result without truncation.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       const data = await request(
-        {
-          action: 'evaluateOnPage',
-          tabId: params.tabId,
-          expression: buildExtractContentExpression(params),
-          returnByValue: true,
-          awaitPromise: true,
-        },
+        withProfile(
+          {
+            action: 'evaluateOnPage',
+            tabId: params.tabId,
+            expression: buildExtractContentExpression(params),
+            returnByValue: true,
+            awaitPromise: true,
+          },
+          params.profileId,
+        ),
         signal
       );
 
@@ -717,16 +765,20 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       minTextLength: Type.Optional(Type.Number({ description: 'Min text length. Defaults to 30.' })),
       maxResults: Type.Optional(Type.Number({ description: 'Max results. Defaults to 50.' })),
       untruncated: Type.Optional(Type.Boolean({ description: 'Return full text without truncation.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       const data = await request(
-        {
-          action: 'evaluateOnPage',
-          tabId: params.tabId,
-          expression: buildExtractRegionsExpression(params),
-          returnByValue: true,
-          awaitPromise: true,
-        },
+        withProfile(
+          {
+            action: 'evaluateOnPage',
+            tabId: params.tabId,
+            expression: buildExtractRegionsExpression(params),
+            returnByValue: true,
+            awaitPromise: true,
+          },
+          params.profileId,
+        ),
         signal
       );
 
@@ -744,15 +796,19 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
       timeoutMs: Type.Optional(Type.Number({ description: 'How long to collect console events.' })),
+      profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
       return textResult(
         await request(
-          {
-            action: 'getConsoleLogs',
-            tabId: params.tabId,
-            timeoutMs: params.timeoutMs ?? 2000,
-          },
+          withProfile(
+            {
+              action: 'getConsoleLogs',
+              tabId: params.tabId,
+              timeoutMs: params.timeoutMs ?? 2000,
+            },
+            params.profileId,
+          ),
           signal
         )
       );

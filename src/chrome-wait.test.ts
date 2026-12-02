@@ -14,9 +14,12 @@ import {
   IPC_CLIENT_MARGIN_MS,
   KEYSTROKE_ALLOWANCE_MS,
   MAX_CHROME_WAIT_MS,
+  PEER_FORWARD_MARGIN_MS,
+  PROFILE_PROBE_WAIT_MS,
   chromeWaitMs,
   chromeWorkMs,
   ipcClientTimeoutMs,
+  peerForwardTimeoutMs,
   withChromeWait,
 } from './chrome-wait.js';
 
@@ -298,4 +301,24 @@ test('a batch of ordinary items gets a concrete per-item allowance', () => {
   // more than one ordinary 15 s round trip.
   const screenshots = Array.from({ length: 40 }, () => ({ action: 'captureScreenshot', tabId: 1 }));
   assert.equal(chromeWaitMs('batch', { mode: 'sequential', actions: screenshots }), 55000);
+});
+
+test('peerForwardTimeoutMs stays strictly between host Chrome wait and IPC client timeout', () => {
+  assert.ok(PEER_FORWARD_MARGIN_MS > 0 && PEER_FORWARD_MARGIN_MS < IPC_CLIENT_MARGIN_MS);
+  assert.ok(PROFILE_PROBE_WAIT_MS > 0 && PROFILE_PROBE_WAIT_MS <= HOST_LOCAL_WAIT_MS);
+  for (const [action, params] of REQUESTS) {
+    const label = `${action} ${JSON.stringify(params).slice(0, 80)}`;
+    const wait = chromeWaitMs(action, params);
+    const peerWait = peerForwardTimeoutMs(action, params);
+    const clientWait = ipcClientTimeoutMs(action, params);
+    assert.ok(wait < peerWait, `${label}: peerWait ${peerWait} must outlast chromeWait ${wait}`);
+    assert.ok(peerWait < clientWait, `${label}: clientWait ${clientWait} must outlast peerWait ${peerWait}`);
+  }
+  for (const action of ['extractSecretGuarded', 'injectSecretGuarded']) {
+    const peerWait = peerForwardTimeoutMs(action, { tabId: 1 });
+    const clientWait = ipcClientTimeoutMs(action, { tabId: 1 });
+    assert.equal(peerWait, 3 * DEFAULT_CHROME_WAIT_MS + PEER_FORWARD_MARGIN_MS);
+    assert.ok(peerWait < clientWait);
+  }
+  assert.equal(peerForwardTimeoutMs('hostPing', {}), HOST_LOCAL_WAIT_MS);
 });

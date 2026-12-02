@@ -76,9 +76,16 @@ export { HEALTH_CHROME_WAIT_MS };
  * host is known to be responsive -- otherwise this tool hangs and still cannot
  * say which side failed.
  */
+function extractProfilesFromHostInfo(info: unknown): unknown[] | undefined {
+  if (!info || typeof info !== 'object' || Array.isArray(info)) return undefined;
+  const profiles = (info as { profiles?: unknown }).profiles;
+  return Array.isArray(profiles) ? profiles : undefined;
+}
+
 export async function buildHealthReport(
   probe: () => Promise<ProbeResult>,
   queryTabs: () => Promise<unknown>,
+  fetchHostStatus?: () => Promise<unknown>,
 ): Promise<Record<string, unknown>> {
   let host: ProbeResult;
   try {
@@ -104,17 +111,36 @@ export async function buildHealthReport(
   }
 
   try {
+    const result = await queryTabs();
+    let profiles = extractProfilesFromHostInfo(host.liveness);
+    if (!profiles && fetchHostStatus) {
+      try {
+        profiles = extractProfilesFromHostInfo(await fetchHostStatus());
+      } catch {
+        // Older hosts may not implement hostStatus; ignore safely.
+      }
+    }
     return {
       success: true,
       hostState: 'alive',
       extensionConnected: true,
-      result: await queryTabs(),
+      ...(profiles ? { profiles } : {}),
+      result,
     };
   } catch (error) {
+    let profiles = extractProfilesFromHostInfo(host.liveness);
+    if (!profiles && fetchHostStatus) {
+      try {
+        profiles = extractProfilesFromHostInfo(await fetchHostStatus());
+      } catch {
+        // Older hosts may not implement hostStatus; ignore safely.
+      }
+    }
     return {
       success: false,
       hostState: 'alive',
       extensionConnected: false,
+      ...(profiles ? { profiles } : {}),
       detail: `Native host is healthy but Chrome did not answer: ${(error as Error).message}`,
       remediation: HOST_STATE_REMEDIATION.extensionSilent,
     };
@@ -262,6 +288,7 @@ export async function sendCommand(
 export function buildTypeTextBatch(args: Record<string, unknown>): Record<string, unknown> {
   return {
     mode: 'sequential',
+    ...(args.profileId !== undefined ? { profileId: args.profileId } : {}),
     actions: [
       { action: 'ensureDebugger', tabId: args.tabId },
       {
@@ -300,6 +327,7 @@ export function buildMouseBatch(args: Record<string, unknown>): Record<string, u
     [move, press, release];
   return {
     mode: 'sequential',
+    ...(args.profileId !== undefined ? { profileId: args.profileId } : {}),
     actions: [{ action: 'ensureDebugger', tabId: args.tabId }, ...actions],
   };
 }
@@ -309,76 +337,87 @@ export async function handleMcpToolCall(
   args: Record<string, unknown> = {},
   runCommand: (action: string, params?: Record<string, unknown>) => Promise<unknown> = sendCommand,
 ) {
+  const withProfile = (params: Record<string, unknown>): Record<string, unknown> =>
+    args.profileId !== undefined ? { ...params, profileId: args.profileId } : params;
+
   if (toolName === 'chrome_controller_health') {
     const report = await buildHealthReport(
       () => probeHost(getSocketPath(), HEALTH_PROBE_TIMEOUT_MS),
       () => runCommand('queryTabs', { timeoutMs: HEALTH_CHROME_WAIT_MS }),
+      () => runCommand('hostStatus'),
     );
     return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
   }
 
   if (toolName === 'chrome_query_tabs') {
-    const result = await runCommand('queryTabs', { queryInfo: args.queryInfo ?? {} });
+    const result = await runCommand('queryTabs', withProfile({ queryInfo: args.queryInfo ?? {} }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_create_tab') {
-    const result = await runCommand('createTab', { url: args.url, active: args.active });
+    const result = await runCommand(
+      'createTab',
+      withProfile({
+        url: args.url,
+        active: args.active,
+        ...(args.windowId !== undefined ? { windowId: args.windowId } : {}),
+      }),
+    );
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_select_tab') {
-    const result = await runCommand('selectTab', { tabId: args.tabId, activate: args.activate });
+    const result = await runCommand('selectTab', withProfile({ tabId: args.tabId, activate: args.activate }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_release_tab') {
-    const result = await runCommand('releaseTab', { tabId: args.tabId, reason: args.reason });
+    const result = await runCommand('releaseTab', withProfile({ tabId: args.tabId, reason: args.reason }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_click') {
-    const result = await runCommand('clickSelector', { tabId: args.tabId, selector: args.selector, elementId: args.elementId });
+    const result = await runCommand('clickSelector', withProfile({ tabId: args.tabId, selector: args.selector, elementId: args.elementId }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_fill') {
-    const result = await runCommand('fillSelector', { tabId: args.tabId, selector: args.selector, elementId: args.elementId, text: args.text });
+    const result = await runCommand('fillSelector', withProfile({ tabId: args.tabId, selector: args.selector, elementId: args.elementId, text: args.text }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_select_option') {
-    const result = await runCommand('selectOption', { tabId: args.tabId, selector: args.selector, elementId: args.elementId, value: args.value });
+    const result = await runCommand('selectOption', withProfile({ tabId: args.tabId, selector: args.selector, elementId: args.elementId, value: args.value }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_snapshot_elements') {
-    const result = await runCommand('snapshotElements', { tabId: args.tabId, showOverlay: args.showOverlay });
+    const result = await runCommand('snapshotElements', withProfile({ tabId: args.tabId, showOverlay: args.showOverlay }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_get_page_errors') {
-    const result = await runCommand('getPageErrors', { tabId: args.tabId });
+    const result = await runCommand('getPageErrors', withProfile({ tabId: args.tabId }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_screenshot') {
-    const data = await runCommand('captureScreenshot', { tabId: args.tabId, screenshotOptions: { format: args.format ?? 'png', quality: args.quality } });
+    const data = await runCommand('captureScreenshot', withProfile({ tabId: args.tabId, screenshotOptions: { format: args.format ?? 'png', quality: args.quality } }));
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
   }
 
   if (toolName === 'chrome_capture_video') {
-    const data = await runCommand('captureVideo', { tabId: args.tabId, fps: args.fps, duration: args.duration, format: args.format, quality: args.quality });
+    const data = await runCommand('captureVideo', withProfile({ tabId: args.tabId, fps: args.fps, duration: args.duration, format: args.format, quality: args.quality }));
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
   }
 
   if (toolName === 'chrome_evaluate') {
-    const data = await runCommand('evaluateOnPage', { tabId: args.tabId, expression: args.expression, returnByValue: args.returnByValue !== false, awaitPromise: args.awaitPromise !== false });
+    const data = await runCommand('evaluateOnPage', withProfile({ tabId: args.tabId, expression: args.expression, returnByValue: args.returnByValue !== false, awaitPromise: args.awaitPromise !== false }));
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
   }
 
   if (toolName === 'chrome_batch') {
-    const result = await runCommand('batch', { mode: args.mode, stopOnError: args.stopOnError, actions: args.actions });
+    const result = await runCommand('batch', withProfile({ mode: args.mode, stopOnError: args.stopOnError, actions: args.actions }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
@@ -394,28 +433,33 @@ export async function handleMcpToolCall(
 
   if (toolName === 'chrome_extract_content') {
     const expression = buildExtractContentExpression(args);
-    const data = await runCommand('evaluateOnPage', { tabId: args.tabId, expression, returnByValue: true, awaitPromise: true });
+    const data = await runCommand('evaluateOnPage', withProfile({ tabId: args.tabId, expression, returnByValue: true, awaitPromise: true }));
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
   }
 
   if (toolName === 'chrome_extract_regions') {
     const expression = buildExtractRegionsExpression(args);
-    const data = await runCommand('evaluateOnPage', { tabId: args.tabId, expression, returnByValue: true, awaitPromise: true });
+    const data = await runCommand('evaluateOnPage', withProfile({ tabId: args.tabId, expression, returnByValue: true, awaitPromise: true }));
     return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
   }
 
   if (toolName === 'chrome_console_logs') {
-    const result = await runCommand('getConsoleLogs', { tabId: args.tabId, timeoutMs: args.timeoutMs ?? 2000 });
+    const result = await runCommand('getConsoleLogs', withProfile({ tabId: args.tabId, timeoutMs: args.timeoutMs ?? 2000 }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   if (toolName === 'chrome_cleanup_ai_tabs') {
-    const result = await runCommand('cleanupManagedTabs', { closeTabs: args.closeTabs === true, windowId: args.windowId });
+    const result = await runCommand('cleanupManagedTabs', withProfile({ closeTabs: args.closeTabs === true, windowId: args.windowId }));
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
   }
 
   throw new Error(`Unknown MCP tool: ${toolName}`);
 }
+
+const PROFILE_ID_SCHEMA = {
+  type: 'string',
+  description: 'Optional Chrome profile id (from chrome_query_tabs or chrome_controller_health) when targeting a specific Chrome account/profile.',
+};
 
 const QUERY_INFO_SCHEMA = {
   type: 'object',
@@ -450,6 +494,7 @@ const BATCH_ACTION_ITEM_SCHEMA = {
       enum: Array.from(ALLOWED_BATCH_ACTIONS),
       description: 'Allowed Chrome Controller batch action name.',
     },
+    profileId: PROFILE_ID_SCHEMA,
     tabId: { type: 'number', description: 'Target Chrome tab id.' },
     url: { type: 'string', description: 'URL for createTab or updateTab.' },
     active: {
@@ -538,7 +583,7 @@ async function main(): Promise<void> {
   const { CallToolRequestSchema, ListToolsRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
 
   const server = new Server(
-    { name: 'chrome-controller', version: '1.3.2' },
+    { name: 'chrome-controller', version: '1.3.3' },
     { capabilities: { tools: {} } }
   );
 
@@ -551,11 +596,12 @@ async function main(): Promise<void> {
       },
       {
         name: 'chrome_query_tabs',
-        description: 'List visible Chrome tabs.',
+        description: 'List visible Chrome tabs across connected profiles.',
         inputSchema: {
           type: 'object',
           properties: {
             queryInfo: QUERY_INFO_SCHEMA,
+            profileId: PROFILE_ID_SCHEMA,
           },
         },
       },
@@ -567,6 +613,8 @@ async function main(): Promise<void> {
           properties: {
             url: { type: 'string', description: 'URL to open.' },
             active: { type: 'boolean', description: 'Make active.' },
+            windowId: { type: 'number', description: 'Target Chrome window id.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['url'],
         },
@@ -579,6 +627,7 @@ async function main(): Promise<void> {
           properties: {
             tabId: { type: 'number' },
             activate: { type: 'boolean' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -591,6 +640,7 @@ async function main(): Promise<void> {
           properties: {
             tabId: { type: 'number' },
             reason: { type: 'string' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -604,6 +654,7 @@ async function main(): Promise<void> {
             tabId: { type: 'number' },
             selector: { type: 'string' },
             elementId: { type: 'number' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -618,6 +669,7 @@ async function main(): Promise<void> {
             selector: { type: 'string' },
             elementId: { type: 'number' },
             text: { type: 'string' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId', 'text'],
         },
@@ -632,6 +684,7 @@ async function main(): Promise<void> {
             selector: { type: 'string' },
             elementId: { type: 'number' },
             value: { type: 'string' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId', 'value'],
         },
@@ -644,6 +697,7 @@ async function main(): Promise<void> {
           properties: {
             tabId: { type: 'number' },
             showOverlay: { type: 'boolean' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -655,6 +709,7 @@ async function main(): Promise<void> {
           type: 'object',
           properties: {
             tabId: { type: 'number' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -668,6 +723,7 @@ async function main(): Promise<void> {
             tabId: { type: 'number' },
             format: { type: 'string', enum: ['png', 'jpeg', 'webp'] },
             quality: { type: 'number' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -683,6 +739,7 @@ async function main(): Promise<void> {
             duration: { type: 'number' },
             format: { type: 'string', enum: ['jpeg', 'png'] },
             quality: { type: 'number' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -697,6 +754,7 @@ async function main(): Promise<void> {
             expression: { type: 'string' },
             returnByValue: { type: 'boolean' },
             awaitPromise: { type: 'boolean' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId', 'expression'],
         },
@@ -715,6 +773,7 @@ async function main(): Promise<void> {
               minItems: 1,
               items: BATCH_ACTION_ITEM_SCHEMA,
             },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['actions'],
         },
@@ -730,6 +789,7 @@ async function main(): Promise<void> {
             typingDelayMs: { type: 'number', description: 'Delay per character in ms. Default 50.' },
             sound: { type: 'boolean', description: 'Enable typing sounds. Default true.' },
             instant: { type: 'boolean', description: 'Insert instantly without delay. Default false.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId', 'text'],
         },
@@ -746,6 +806,7 @@ async function main(): Promise<void> {
             y: { type: 'number', description: 'Y coordinate in pixels.' },
             button: { type: 'string', enum: ['none', 'left', 'middle', 'right'], description: 'Mouse button.' },
             clickCount: { type: 'number', description: 'Click count. Default 1.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId', 'action', 'x', 'y'],
         },
@@ -762,6 +823,7 @@ async function main(): Promise<void> {
             includeLinks: { type: 'boolean', description: 'Include extracted links. Default true.' },
             includeTables: { type: 'boolean', description: 'Include table data. Default true.' },
             untruncated: { type: 'boolean', description: 'Bypass truncation. Default false.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -776,6 +838,7 @@ async function main(): Promise<void> {
             minTextLength: { type: 'number', description: 'Min text length. Default 30.' },
             maxResults: { type: 'number', description: 'Max results. Default 50.' },
             untruncated: { type: 'boolean', description: 'Return full text without truncation.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -788,6 +851,7 @@ async function main(): Promise<void> {
           properties: {
             tabId: { type: 'number', description: 'Chrome tab id.' },
             timeoutMs: { type: 'number', description: 'Collection window in ms. Default 2000.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
           required: ['tabId'],
         },
@@ -800,6 +864,7 @@ async function main(): Promise<void> {
           properties: {
             closeTabs: { type: 'boolean', description: 'Close tabs instead of releasing. Default false.' },
             windowId: { type: 'number', description: 'Target window id.' },
+            profileId: PROFILE_ID_SCHEMA,
           },
         },
       },
