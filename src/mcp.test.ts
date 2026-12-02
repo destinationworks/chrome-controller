@@ -11,6 +11,7 @@ import * as net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   readDiscovery,
   getConfig,
@@ -27,7 +28,9 @@ import {
 } from './mcp.js';
 import { removeDiscovery, writeDiscovery } from './discovery.js';
 import { spawn } from 'node:child_process';
-import { createChromeControllerServer } from './server.js';
+import { createChromeControllerServer, ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WebSocket } from 'ws';
 import { setEnv, startLargeAnswerHost, startScriptedChrome } from '../test/scripted-chrome.ts';
 
@@ -1579,4 +1582,498 @@ test('handleMcpToolCall forwards profileId and windowId when provided and buildH
     action: 'cleanupManagedTabs',
     params: { closeTabs: false, windowId: undefined, profileId: 'prof_abc' },
   });
+});
+
+// ── MCP tools/list Gemini schema compatibility tests ──────────────────────────
+
+const GEMINI_ALLOWED_SCHEMA_KEYWORDS = new Set([
+  'type',
+  'description',
+  'properties',
+  'required',
+  'items',
+  'enum',
+  'nullable',
+  'format',
+  'minimum',
+  'maximum',
+  'minItems',
+  'maxItems',
+  'minLength',
+  'maxLength',
+  'pattern',
+  'propertyOrdering',
+  'default',
+  'example',
+]);
+
+const GEMINI_ALLOWED_TYPES = new Set([
+  'object',
+  'array',
+  'string',
+  'number',
+  'integer',
+  'boolean',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Recursively asserts that a JSON Schema conforms to Google Gemini's
+ * FunctionDeclaration.parameters (OpenAPI 3.0 Schema proto) subset:
+ * - Root schema must be `type: 'object'` (MCP zero-arg tools like
+ *   `chrome_controller_health` may keep root `properties: {}`; nested objects must not)
+ * - Only Gemini-supported keywords, each valid for the node's `type`
+ * - Single valid `type` string
+ * - Every `type: 'array'` defines a valid `items` schema
+ * - Every nested `type: 'object'` defines non-empty `properties` with non-empty names
+ * - `required` and `propertyOrdering` entries exist in `properties`
+ * - `enum` is only used on `type: 'string'` with unique non-empty strings
+ */
+function assertGeminiCompatibleSchema(
+  schema: unknown,
+  schemaPath: string,
+  options: { isRoot: boolean },
+): void {
+  assert.ok(isPlainObject(schema), `${schemaPath}: schema must be a plain object`);
+
+  for (const key of Object.keys(schema)) {
+    assert.ok(
+      GEMINI_ALLOWED_SCHEMA_KEYWORDS.has(key),
+      `${schemaPath}: unsupported JSON Schema keyword "${key}" for Gemini`,
+    );
+  }
+
+  assert.equal(
+    typeof schema.type,
+    'string',
+    `${schemaPath}: "type" must be a single string`,
+  );
+  assert.ok(
+    GEMINI_ALLOWED_TYPES.has(schema.type as string),
+    `${schemaPath}: unsupported type "${String(schema.type)}"`,
+  );
+  if (options.isRoot) {
+    assert.equal(schema.type, 'object', `${schemaPath}: root tool inputSchema must have type "object"`);
+  }
+
+  if (schema.description !== undefined) {
+    assert.equal(typeof schema.description, 'string', `${schemaPath}.description must be a string`);
+    assert.ok((schema.description as string).trim().length > 0, `${schemaPath}.description must be non-empty`);
+  }
+
+  if (schema.nullable !== undefined) {
+    assert.equal(typeof schema.nullable, 'boolean', `${schemaPath}.nullable must be a boolean`);
+  }
+
+  if (schema.format !== undefined) {
+    assert.ok(
+      schema.type === 'string' || schema.type === 'number' || schema.type === 'integer',
+      `${schemaPath}.format is only valid on string, number, or integer schemas`,
+    );
+    assert.equal(typeof schema.format, 'string', `${schemaPath}.format must be a string`);
+    assert.ok((schema.format as string).trim().length > 0, `${schemaPath}.format must be non-empty`);
+  }
+
+  if (schema.enum !== undefined) {
+    assert.equal(schema.type, 'string', `${schemaPath}: "enum" is only allowed when type is "string"`);
+    assert.ok(Array.isArray(schema.enum) && schema.enum.length > 0, `${schemaPath}.enum must be a non-empty array`);
+    const seen = new Set<string>();
+    for (const entry of schema.enum) {
+      assert.equal(typeof entry, 'string', `${schemaPath}.enum entries must be strings`);
+      assert.ok(entry.trim().length > 0, `${schemaPath}.enum entries must be non-empty`);
+      assert.ok(!seen.has(entry), `${schemaPath}.enum contains duplicate value "${entry}"`);
+      seen.add(entry);
+    }
+  }
+
+  if (schema.minimum !== undefined || schema.maximum !== undefined) {
+    assert.ok(
+      schema.type === 'number' || schema.type === 'integer',
+      `${schemaPath}: minimum/maximum are only allowed on number or integer schemas`,
+    );
+    if (schema.minimum !== undefined) {
+      assert.ok(typeof schema.minimum === 'number' && Number.isFinite(schema.minimum), `${schemaPath}.minimum must be a finite number`);
+    }
+    if (schema.maximum !== undefined) {
+      assert.ok(typeof schema.maximum === 'number' && Number.isFinite(schema.maximum), `${schemaPath}.maximum must be a finite number`);
+    }
+    if (typeof schema.minimum === 'number' && typeof schema.maximum === 'number') {
+      assert.ok(schema.minimum <= schema.maximum, `${schemaPath}: minimum must be <= maximum`);
+    }
+  }
+
+  if (schema.minLength !== undefined || schema.maxLength !== undefined || schema.pattern !== undefined) {
+    assert.equal(schema.type, 'string', `${schemaPath}: minLength/maxLength/pattern are only allowed on string schemas`);
+    if (schema.minLength !== undefined) {
+      assert.ok(
+        typeof schema.minLength === 'number' && Number.isSafeInteger(schema.minLength) && schema.minLength >= 0,
+        `${schemaPath}.minLength must be a non-negative integer`,
+      );
+    }
+    if (schema.maxLength !== undefined) {
+      assert.ok(
+        typeof schema.maxLength === 'number' && Number.isSafeInteger(schema.maxLength) && schema.maxLength >= 0,
+        `${schemaPath}.maxLength must be a non-negative integer`,
+      );
+    }
+    if (typeof schema.minLength === 'number' && typeof schema.maxLength === 'number') {
+      assert.ok(schema.minLength <= schema.maxLength, `${schemaPath}: minLength must be <= maxLength`);
+    }
+    if (schema.pattern !== undefined) {
+      assert.equal(typeof schema.pattern, 'string', `${schemaPath}.pattern must be a string`);
+      assert.doesNotThrow(() => new RegExp(schema.pattern as string), `${schemaPath}.pattern must be a valid regex`);
+    }
+  }
+
+  if (schema.minItems !== undefined || schema.maxItems !== undefined) {
+    assert.equal(schema.type, 'array', `${schemaPath}: minItems/maxItems are only allowed on array schemas`);
+    if (schema.minItems !== undefined) {
+      assert.ok(
+        typeof schema.minItems === 'number' && Number.isSafeInteger(schema.minItems) && schema.minItems >= 0,
+        `${schemaPath}.minItems must be a non-negative integer`,
+      );
+    }
+    if (schema.maxItems !== undefined) {
+      assert.ok(
+        typeof schema.maxItems === 'number' && Number.isSafeInteger(schema.maxItems) && schema.maxItems >= 0,
+        `${schemaPath}.maxItems must be a non-negative integer`,
+      );
+    }
+    if (typeof schema.minItems === 'number' && typeof schema.maxItems === 'number') {
+      assert.ok(schema.minItems <= schema.maxItems, `${schemaPath}: minItems must be <= maxItems`);
+    }
+  }
+
+  if (schema.propertyOrdering !== undefined) {
+    assert.equal(schema.type, 'object', `${schemaPath}.propertyOrdering is only allowed on object schemas`);
+  }
+
+  if (schema.type === 'array') {
+    assert.ok(
+      isPlainObject(schema.items),
+      `${schemaPath}.items: missing or non-object field on array schema`,
+    );
+    assertGeminiCompatibleSchema(schema.items, `${schemaPath}.items`, { isRoot: false });
+  }
+
+  if (schema.type === 'object') {
+    assert.ok(
+      isPlainObject(schema.properties),
+      `${schemaPath}.properties: missing or non-object field on object schema`,
+    );
+    const propEntries = Object.entries(schema.properties);
+    // MCP requires zero-argument tools to expose root `{ type: 'object', properties: {} }`.
+    // Nested objects must always carry non-empty properties because Gemini rejects empty OBJECT nodes.
+    if (!options.isRoot) {
+      assert.ok(
+        propEntries.length > 0,
+        `${schemaPath}.properties: nested OBJECT schema must have non-empty properties for Gemini`,
+      );
+    }
+    for (const [propName, propSchema] of propEntries) {
+      assert.ok(propName.trim().length > 0, `${schemaPath}.properties contains an empty property name`);
+      assertGeminiCompatibleSchema(propSchema, `${schemaPath}.properties[${propName}]`, { isRoot: false });
+    }
+    if (schema.required !== undefined) {
+      assert.ok(Array.isArray(schema.required), `${schemaPath}.required must be an array`);
+      const seenRequired = new Set<string>();
+      for (const reqName of schema.required) {
+        assert.equal(typeof reqName, 'string', `${schemaPath}.required entries must be strings`);
+        assert.ok(!seenRequired.has(reqName), `${schemaPath}.required contains duplicate "${reqName}"`);
+        seenRequired.add(reqName);
+        assert.ok(
+          Object.prototype.hasOwnProperty.call(schema.properties, reqName),
+          `${schemaPath}.required references unknown property "${reqName}"`,
+        );
+      }
+    }
+    if (schema.propertyOrdering !== undefined) {
+      assert.ok(Array.isArray(schema.propertyOrdering), `${schemaPath}.propertyOrdering must be an array`);
+      const seenOrder = new Set<string>();
+      for (const propName of schema.propertyOrdering) {
+        assert.equal(typeof propName, 'string', `${schemaPath}.propertyOrdering entries must be strings`);
+        assert.ok(!seenOrder.has(propName), `${schemaPath}.propertyOrdering contains duplicate "${propName}"`);
+        seenOrder.add(propName);
+        assert.ok(
+          Object.prototype.hasOwnProperty.call(schema.properties, propName),
+          `${schemaPath}.propertyOrdering references unknown property "${propName}"`,
+        );
+      }
+    }
+  }
+
+  if (schema.default !== undefined) {
+    assertValueMatchesSchema(schema.default, schema, `${schemaPath}.default`);
+  }
+  if (schema.example !== undefined) {
+    assertValueMatchesSchema(schema.example, schema, `${schemaPath}.example`);
+  }
+}
+
+function assertValueMatchesSchema(value: unknown, schema: Record<string, unknown>, valuePath: string): void {
+  const expectedType = schema.type as string;
+  if (expectedType === 'string') {
+    assert.equal(typeof value, 'string', `${valuePath} must be a string`);
+    if (Array.isArray(schema.enum)) {
+      assert.ok(schema.enum.includes(value), `${valuePath} value "${value}" not in enum ${JSON.stringify(schema.enum)}`);
+    }
+    return;
+  }
+  if (expectedType === 'number') {
+    assert.equal(typeof value, 'number', `${valuePath} must be a number`);
+    assert.ok(Number.isFinite(value), `${valuePath} must be finite`);
+    return;
+  }
+  if (expectedType === 'integer') {
+    assert.ok(typeof value === 'number' && Number.isSafeInteger(value), `${valuePath} must be an integer`);
+    return;
+  }
+  if (expectedType === 'boolean') {
+    assert.equal(typeof value, 'boolean', `${valuePath} must be a boolean`);
+    return;
+  }
+  if (expectedType === 'array') {
+    assert.ok(Array.isArray(value), `${valuePath} must be an array`);
+    if (typeof schema.minItems === 'number') {
+      assert.ok(value.length >= schema.minItems, `${valuePath} must have at least ${schema.minItems} items`);
+    }
+    if (typeof schema.maxItems === 'number') {
+      assert.ok(value.length <= schema.maxItems, `${valuePath} must have at most ${schema.maxItems} items`);
+    }
+    const itemsSchema = schema.items as Record<string, unknown>;
+    value.forEach((item, idx) => assertValueMatchesSchema(item, itemsSchema, `${valuePath}[${idx}]`));
+    return;
+  }
+  if (expectedType === 'object') {
+    assert.ok(isPlainObject(value), `${valuePath} must be a plain object`);
+    const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required as string[]) {
+        assert.ok(
+          value[reqKey] !== undefined,
+          `${valuePath} is missing required key "${reqKey}"`,
+        );
+      }
+    }
+    for (const [key, entryVal] of Object.entries(value)) {
+      if (entryVal === undefined) continue;
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(props, key),
+        `${valuePath} has undocumented property "${key}"`,
+      );
+      assertValueMatchesSchema(entryVal, props[key], `${valuePath}.${key}`);
+    }
+  }
+}
+
+const MCP_ENTRY_PATH = fileURLToPath(new URL('./mcp.ts', import.meta.url));
+const MCP_LIST_TOOLS_TIMEOUT_MS = 15_000;
+
+async function listMcpTools() {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', MCP_ENTRY_PATH],
+    stderr: 'pipe',
+  });
+  let stderrTail = '';
+  transport.stderr?.on('data', (chunk: Buffer | string) => {
+    stderrTail = (stderrTail + chunk.toString()).slice(-4096);
+  });
+  const client = new Client(
+    { name: 'mcp-schema-test-client', version: '1.0.0' },
+    { capabilities: {} },
+  );
+  try {
+    await client.connect(transport, { timeout: MCP_LIST_TOOLS_TIMEOUT_MS });
+    return await client.listTools(undefined, { timeout: MCP_LIST_TOOLS_TIMEOUT_MS });
+  } catch (error) {
+    const detail = stderrTail.trim();
+    if (detail) {
+      throw new Error(`${(error as Error).message}\nMCP server stderr:\n${detail}`);
+    }
+    throw error;
+  } finally {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+  }
+}
+
+test('assertGeminiCompatibleSchema rejects invalid Gemini schema constructs', () => {
+  const invalidSchemas: Array<{ label: string; schema: unknown; isRoot: boolean; match: RegExp }> = [
+    { label: 'non-object root schema', schema: { type: 'string' }, isRoot: true, match: /root tool inputSchema must have type "object"/ },
+    { label: 'array without items', schema: { type: 'array' }, isRoot: false, match: /\.items: missing/ },
+    { label: 'array with empty items', schema: { type: 'array', items: {} }, isRoot: false, match: /"type" must be a single string/ },
+    { label: 'array with tuple items', schema: { type: 'array', items: [{ type: 'string' }] }, isRoot: false, match: /\.items: missing or non-object/ },
+    { label: 'minItems on non-array', schema: { type: 'string', minItems: 1 }, isRoot: false, match: /minItems\/maxItems are only allowed on array/ },
+    { label: 'minItems greater than maxItems', schema: { type: 'array', items: { type: 'string' }, minItems: 3, maxItems: 1 }, isRoot: false, match: /minItems must be <= maxItems/ },
+    { label: 'nested object without properties', schema: { type: 'object' }, isRoot: false, match: /\.properties: missing/ },
+    { label: 'nested object with empty properties', schema: { type: 'object', properties: {} }, isRoot: false, match: /non-empty properties/ },
+    { label: 'empty property name', schema: { type: 'object', properties: { '': { type: 'string' } } }, isRoot: true, match: /empty property name/ },
+    { label: 'additionalProperties keyword', schema: { type: 'object', properties: { a: { type: 'string' } }, additionalProperties: false }, isRoot: true, match: /unsupported JSON Schema keyword "additionalProperties"/ },
+    { label: 'anyOf keyword', schema: { anyOf: [{ type: 'string' }] }, isRoot: false, match: /unsupported JSON Schema keyword "anyOf"/ },
+    { label: 'oneOf keyword', schema: { oneOf: [{ type: 'string' }] }, isRoot: false, match: /unsupported JSON Schema keyword "oneOf"/ },
+    { label: '$ref keyword', schema: { $ref: '#/defs/x' }, isRoot: false, match: /unsupported JSON Schema keyword "\$ref"/ },
+    { label: 'const keyword', schema: { type: 'string', const: 'x' }, isRoot: false, match: /unsupported JSON Schema keyword "const"/ },
+    { label: 'type array', schema: { type: ['string', 'null'] }, isRoot: false, match: /"type" must be a single string/ },
+    { label: 'required references unknown property', schema: { type: 'object', properties: { a: { type: 'string' } }, required: ['missing'] }, isRoot: true, match: /unknown property "missing"/ },
+    { label: 'enum on non-string', schema: { type: 'number', enum: [1, 2] }, isRoot: false, match: /"enum" is only allowed when type is "string"/ },
+    { label: 'empty enum array', schema: { type: 'string', enum: [] }, isRoot: false, match: /enum must be a non-empty array/ },
+    { label: 'empty enum string entry', schema: { type: 'string', enum: [''] }, isRoot: false, match: /enum entries must be non-empty/ },
+    { label: 'duplicate enum entry', schema: { type: 'string', enum: ['a', 'a'] }, isRoot: false, match: /duplicate value "a"/ },
+    { label: 'minimum on string', schema: { type: 'string', minimum: 1 }, isRoot: false, match: /minimum\/maximum are only allowed on number or integer/ },
+    { label: 'minimum greater than maximum', schema: { type: 'number', minimum: 10, maximum: 5 }, isRoot: false, match: /minimum must be <= maximum/ },
+    { label: 'minLength on number', schema: { type: 'number', minLength: 1 }, isRoot: false, match: /minLength\/maxLength\/pattern are only allowed on string/ },
+    { label: 'invalid regex pattern', schema: { type: 'string', pattern: '[' }, isRoot: false, match: /valid regex/ },
+    { label: 'propertyOrdering on non-object', schema: { type: 'string', propertyOrdering: ['a'] }, isRoot: false, match: /only allowed on object/ },
+    { label: 'propertyOrdering unknown key', schema: { type: 'object', properties: { a: { type: 'string' } }, propertyOrdering: ['b'] }, isRoot: true, match: /propertyOrdering references unknown property "b"/ },
+    { label: 'default value type mismatch', schema: { type: 'number', default: 'nope' }, isRoot: false, match: /must be a number/ },
+  ];
+
+  for (const { label, schema, isRoot, match } of invalidSchemas) {
+    assert.throws(
+      () => assertGeminiCompatibleSchema(schema, label, { isRoot }),
+      match,
+      `Expected validator to reject: ${label}`,
+    );
+  }
+});
+
+test('every MCP tool inputSchema from tools/list satisfies Gemini schema constraints', { timeout: MCP_LIST_TOOLS_TIMEOUT_MS }, async () => {
+  const { tools } = await listMcpTools();
+  assert.equal(tools.length, 20, `Expected 20 MCP tools, got ${tools.length}`);
+
+  const errors: string[] = [];
+  for (const tool of tools) {
+    try {
+      assert.ok(typeof tool.name === 'string' && tool.name.length > 0, 'tool must have a non-empty name');
+      assert.ok(typeof tool.description === 'string' && tool.description.length > 0, `${tool.name} must have a description`);
+      assertGeminiCompatibleSchema(tool.inputSchema, `${tool.name}.inputSchema`, { isRoot: true });
+    } catch (err) {
+      errors.push((err as Error).message);
+    }
+  }
+  assert.deepEqual(errors, [], `Gemini-incompatible MCP tool schemas:\n${errors.join('\n')}`);
+});
+
+test('chrome_batch and chrome_query_tabs schemas accurately cover all batch actions, CDP helpers, and query filters', { timeout: MCP_LIST_TOOLS_TIMEOUT_MS }, async () => {
+  const { tools } = await listMcpTools();
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+
+  const batchTool = byName.get('chrome_batch');
+  assert.ok(batchTool, 'chrome_batch tool must exist');
+  const batchSchema = batchTool.inputSchema as Record<string, unknown>;
+  const batchProps = batchSchema.properties as Record<string, Record<string, unknown>>;
+  const actionsSchema = batchProps.actions;
+  assert.equal(actionsSchema.type, 'array');
+  const itemSchema = actionsSchema.items as Record<string, unknown>;
+  assert.equal(itemSchema.type, 'object');
+  assert.deepEqual(itemSchema.required, ['action']);
+
+  const itemProps = itemSchema.properties as Record<string, Record<string, unknown>>;
+  assert.deepEqual(
+    new Set(itemProps.action.enum as string[]),
+    ALLOWED_BATCH_ACTIONS,
+    'chrome_batch action enum must stay in lockstep with ALLOWED_BATCH_ACTIONS',
+  );
+  assert.deepEqual(
+    new Set(itemProps.method.enum as string[]),
+    BATCH_CDP_METHODS,
+    'chrome_batch method enum must stay in lockstep with BATCH_CDP_METHODS',
+  );
+
+  // Representative payloads for every ALLOWED_BATCH_ACTIONS entry plus handleMcpToolCall batch outputs.
+  const dispatchedBatches: Array<{ action: string; params?: Record<string, unknown> }> = [];
+  const captureRun = async (action: string, params?: Record<string, unknown>) => {
+    dispatchedBatches.push({ action, params });
+    return { mode: 'sequential', results: [], success: true };
+  };
+  await handleMcpToolCall('chrome_type_text', { tabId: 7, text: 'hello' }, captureRun);
+  for (const mouseAction of ['move', 'press', 'release', 'click'] as const) {
+    await handleMcpToolCall('chrome_mouse', { tabId: 7, action: mouseAction, x: 10, y: 20 }, captureRun);
+  }
+  const helperBatchItems = dispatchedBatches.flatMap((call) => {
+    assert.equal(call.action, 'batch');
+    return (call.params?.actions ?? []) as Record<string, unknown>[];
+  });
+
+  const perActionPayloads: Record<string, unknown>[] = [
+    { action: 'createTab', url: 'https://example.com', active: true },
+    { action: 'queryTabs', queryInfo: { active: true, currentWindow: true, url: 'https://example.com/*' } },
+    { action: 'selectTab', tabId: 1, activate: true },
+    { action: 'removeTab', tabId: 1 },
+    { action: 'updateTab', tabId: 1, url: 'https://example.com', active: false },
+    { action: 'executeScript', tabId: 1, funcBody: 'return document.title;', requiredVersion: '1.3' },
+    { action: 'clickSelector', tabId: 1, selector: '#btn', elementId: 2 },
+    { action: 'fillSelector', tabId: 1, selector: '#in', elementId: 3, text: 'hi' },
+    { action: 'selectOption', tabId: 1, selector: '#sel', elementId: 4, value: 'opt1' },
+    { action: 'snapshotElements', tabId: 1, showOverlay: true },
+    { action: 'getPageErrors', tabId: 1 },
+    { action: 'captureScreenshot', tabId: 1, screenshotOptions: { format: 'png', quality: 90, fromSurface: true, captureBeyondViewport: false } },
+    { action: 'captureVideo', tabId: 1, fps: 5, duration: 2, format: 'jpeg', quality: 80 },
+    { action: 'releaseTab', tabId: 1, reason: 'done' },
+    { action: 'ensureDebugger', tabId: 1, requiredVersion: '1.3' },
+    { action: 'attachDebugger', tabId: 1, requiredVersion: '1.3' },
+    { action: 'detachDebugger', tabId: 1 },
+    { action: 'visualizeAction', tabId: 1, type: 'click', x: 10, y: 20, active: true, detail: 'Click', button: 'left' },
+    { action: 'evaluateOnPage', tabId: 1, expression: '1+1', returnByValue: true, awaitPromise: true },
+    { action: 'getConsoleLogs', tabId: 1, timeoutMs: 2000 },
+    { action: 'cleanupManagedTabs', closeTabs: false, windowId: 1 },
+    { action: 'setOverlayHidden', hidden: true },
+    { action: 'getOverlayState' },
+    { action: 'sendCommand', tabId: 1, method: 'Input.insertText', commandParams: { text: 'a', animateTyping: false, typingDelayMs: 50, typingJitterMs: 0, sound: false } },
+    { action: 'sendCommand', tabId: 1, method: 'Input.dispatchMouseEvent', commandParams: { type: 'mousePressed', x: 1, y: 2, button: 'left', clickCount: 1, modifiers: 0, buttons: 1, deltaX: 0, deltaY: 0 } },
+    { action: 'queryTabs', requestTimeoutMs: 5000 },
+  ];
+
+  const coveredActions = new Set(perActionPayloads.map((p) => p.action as string));
+  assert.deepEqual(coveredActions, ALLOWED_BATCH_ACTIONS, 'test must cover every allowed batch action');
+
+  const batchArgs = { mode: 'sequential', stopOnError: true, actions: [...helperBatchItems, ...perActionPayloads] };
+  assertValueMatchesSchema(batchArgs, batchSchema, 'chrome_batch.args');
+  await handleMcpToolCall('chrome_batch', batchArgs, captureRun);
+  assert.deepEqual(dispatchedBatches.at(-1), { action: 'batch', params: batchArgs });
+
+  // Negative schema checks on chrome_batch: rejects empty actions, missing required fields, disallowed actions/methods, and undocumented keys.
+  assert.throws(() => assertValueMatchesSchema({}, batchSchema, 'missing-actions'), /missing required key "actions"/);
+  assert.throws(() => assertValueMatchesSchema({ actions: [] }, batchSchema, 'empty-actions'), /at least 1 items/);
+  assert.throws(() => assertValueMatchesSchema({ actions: [{}] }, batchSchema, 'missing-action-key'), /missing required key "action"/);
+  assert.throws(() => assertValueMatchesSchema({ actions: [{ action: 'createWindow' }] }, batchSchema, 'disallowed-action'), /not in enum/);
+  assert.throws(() => assertValueMatchesSchema({ actions: [{ action: 'sendCommand', tabId: 1, method: 'Network.enable' }] }, batchSchema, 'disallowed-method'), /not in enum/);
+  assert.throws(() => assertValueMatchesSchema({ actions: [{ action: 'queryTabs', unknownParam: 1 }] }, batchSchema, 'unknown-param'), /undocumented property "unknownParam"/);
+
+  const queryTabsTool = byName.get('chrome_query_tabs');
+  assert.ok(queryTabsTool, 'chrome_query_tabs tool must exist');
+  const queryTabsSchema = queryTabsTool.inputSchema as Record<string, unknown>;
+  assertValueMatchesSchema(
+    {
+      queryInfo: {
+        active: true,
+        currentWindow: true,
+        lastFocusedWindow: false,
+        pinned: false,
+        audible: false,
+        muted: false,
+        highlighted: false,
+        discarded: false,
+        autoDiscardable: true,
+        status: 'complete',
+        title: 'Example',
+        url: 'https://example.com/*',
+        groupId: 1,
+        windowId: 2,
+        windowType: 'normal',
+        index: 0,
+      },
+    },
+    queryTabsSchema,
+    'chrome_query_tabs.args',
+  );
+
+  // Negative schema checks on chrome_query_tabs.
+  assert.throws(() => assertValueMatchesSchema({ queryInfo: { status: 'bogus' } }, queryTabsSchema, 'bad-status'), /not in enum/);
+  assert.throws(() => assertValueMatchesSchema({ queryInfo: { windowType: 'sidepanel' } }, queryTabsSchema, 'bad-windowType'), /not in enum/);
+  assert.throws(() => assertValueMatchesSchema({ queryInfo: { unexpected: true } }, queryTabsSchema, 'bad-query-key'), /undocumented property "unexpected"/);
 });
