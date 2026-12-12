@@ -44,7 +44,7 @@
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.2.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^22.0.0",
     "@types/ws": "^8.5.0",
     "@typescript-eslint/eslint-plugin": "^8.63.0",
@@ -62,6 +62,9 @@
   "overrides": {
     "@modelcontextprotocol/sdk": {
       "cross-spawn": "^7.1.2"
+    },
+    "@earendil-works/pi-coding-agent": {
+      "minimatch": "^11.0.12"
     }
   }
 }

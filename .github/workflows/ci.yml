@@ -53,5 +53,5 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Audit production dependencies
-        run: npm audit --omit=dev
+      - name: Audit dependencies (including dev, all severities)
+        run: npm audit --audit-level=low
