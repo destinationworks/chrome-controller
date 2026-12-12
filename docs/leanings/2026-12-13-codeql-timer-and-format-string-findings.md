@@ -15,7 +15,7 @@
     - **Outcome:** Worked after change
     - **Why:** Passing the path as `process.argv[1]` removes code construction from a value.
 - **Root cause:** Caller input reached timers and a format string without bounds or a constant format.
-- **Resolution:** `MAX_TIMER_MS` in the worker mirrors `MAX_CHROME_WAIT_MS`; `chromeWorkMs` caps the console window the same way; log calls use constant formats.
+- **Resolution:** `MAX_TIMER_MS` in the worker mirrors `MAX_CHROME_WAIT_MS`, log calls use constant formats.
 - **Verification:** `npm test`, `npm run typecheck`, `npm run lint`; the new tests are red without the change.
 - **Prevention/follow-up:** A test asserts the two caps are equal.
 - **Reusable learning:** Clamp any timer sized by a request, keep `console.*` first arguments constant, and pass data to child programs as arguments.
