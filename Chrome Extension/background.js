@@ -1117,7 +1117,8 @@ async function executeAction(action, params = {}) {
     await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.enable');
     const logs = [];
-    const timeout = Math.min(Number(params.timeoutMs || 2000), MAX_TIMER_MS);
+    const requested = Number(params.timeoutMs || 2000);
+    const timeout = requested > MAX_TIMER_MS ? MAX_TIMER_MS : requested;
     const collected = await new Promise((resolve) => {
       const handler = (source, method, eventParams) => {
         if (source.tabId === params.tabId && method === 'Runtime.consoleAPICalled') {
