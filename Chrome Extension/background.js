@@ -736,7 +736,9 @@ async function visualizeCdpCommand(tabId, method, commandParams = {}) {
 }
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, Math.min(ms, MAX_TIMER_MS)));
+  // NaN and negative delays fire at once in browsers; larger ones are capped.
+  const delayMs = ms > 0 ? (ms > MAX_TIMER_MS ? MAX_TIMER_MS : ms) : 0;
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
 async function sendAnimatedInsertText(tabId, commandParams = {}) {
