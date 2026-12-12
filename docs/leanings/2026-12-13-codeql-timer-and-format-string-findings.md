@@ -1,0 +1,22 @@
+# 2026-12-13 — CodeQL findings: caller-sized timers, action names as console format strings
+
+- **Status:** Resolved
+- **Task/context:** Six open CodeQL alerts on the public repository (resource-exhaustion x2, tainted-format-string, incomplete-url-substring-sanitization, bad-code-sanitization x2).
+- **Unexpected observation or failure:** `getConsoleLogs` armed a `setTimeout` of `Number(params.timeoutMs)` with no upper bound, `captureVideo` slept `1000 / fps` between frames unbounded, and the worker logged `Error executing action ${action}` as the first `console.error` argument, so `%s`/`%o` in an action name were interpreted as format directives.
+- **Evidence:** New tests in `src/extension-background.test.ts` failed before the fix: a `timeoutMs` of 1e12 and `fps: 0.001` waited past 120000 virtual ms, and the format string contained the action name.
+- **Approaches tried:**
+  - **Attempt:** Clamp every caller-sized timer to the host's longest Chrome wait and pass names as `%s` arguments.
+    - **Outcome:** Worked
+    - **Why:** The host already rejects work beyond `MAX_CHROME_WAIT_MS`, so a longer extension timer could never be answered anyway.
+  - **Attempt:** Treat the scope check in `scripts/store-oauth.js` as a finding.
+    - **Outcome:** Did not apply
+    - **Why:** It compares whole space-separated scope tokens for equality (`split(' ').includes`), not a substring of a URL; `SCOPE.readonly` is already covered by a test. Dismissed as a false positive.
+  - **Attempt:** Test helpers built a `node -e` program by interpolating a socket path.
+    - **Outcome:** Worked after change
+    - **Why:** Passing the path as `process.argv[1]` removes code construction from a value.
+- **Root cause:** Caller input reached timers and a format string without bounds or a constant format.
+- **Resolution:** `MAX_TIMER_MS` in the worker mirrors `MAX_CHROME_WAIT_MS`; `chromeWorkMs` caps the console window the same way; log calls use constant formats.
+- **Verification:** `npm test`, `npm run typecheck`, `npm run lint`; the new tests are red without the change.
+- **Prevention/follow-up:** A test asserts the two caps are equal.
+- **Reusable learning:** Clamp any timer sized by a request, keep `console.*` first arguments constant, and pass data to child programs as arguments.
+- **References:** `src/extension-background.test.ts`, `Chrome Extension/background.js`.

@@ -503,7 +503,9 @@ async function makeStaleSocket(): Promise<{ socket: string; cleanup: () => void 
   const { dir, socket } = tmpSocketDir('mcp-stale-');
   const child = spawn(process.execPath, [
     '-e',
-    `require('net').createServer(()=>{}).listen(${JSON.stringify(socket)}, () => console.log('up'))`,
+    // The path travels as an argument, never spliced into the program text.
+    "require('net').createServer(()=>{}).listen(process.argv[1], () => console.log('up'))",
+    socket,
   ]);
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()));
   await new Promise<void>((resolve, reject) => {
