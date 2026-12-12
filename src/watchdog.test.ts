@@ -104,7 +104,9 @@ test('probeHost reports stale-socket for a socket file left by a killed host', a
   // A SIGKILLed process cannot unlink its socket, so bind in a child and kill it.
   const child = spawn(process.execPath, [
     '-e',
-    `require('net').createServer(()=>{}).listen(${JSON.stringify(socket)}, () => console.log('up'))`,
+    // The path travels as an argument, never spliced into the program text.
+    "require('net').createServer(()=>{}).listen(process.argv[1], () => console.log('up'))",
+    socket,
   ]);
   try {
     await new Promise<void>((resolve, reject) => {

@@ -11,6 +11,9 @@ const PROTECTED_TAB_ALARM_PREFIX = 'protected-tab:';
 const PROFILE_ID_STORAGE_KEY = 'chromeControllerProfileId';
 const MAX_GUARD_TTL_SECONDS = 24 * 60 * 60;
 const MIN_RELAY_KEY_BYTES = 32;
+// No timer started on a caller's input may outlast the host's longest wait for Chrome
+// (MAX_CHROME_WAIT_MS in src/chrome-wait.ts, which must stay equal).
+const MAX_TIMER_MS = 120000;
 
 let socket = null;
 let sensitiveActionDepth = 0;
@@ -365,10 +368,10 @@ async function handleNativeMessage(message) {
       }
     }
     if (sensitive) {
-      console.error(`Sensitive native action ${action} failed; details suppressed`);
+      console.error('Sensitive native action %s failed; details suppressed', action);
       sendNativeResponse(id, { error: 'Sensitive browser action failed; details suppressed' });
     } else {
-      console.error(`Error executing native action ${action}:`, err);
+      console.error('Error executing native action %s:', action, err);
       sendNativeResponse(id, { error: browserOutputLock(epoch) ?? err.toString() });
     }
   } finally {
@@ -733,7 +736,9 @@ async function visualizeCdpCommand(tabId, method, commandParams = {}) {
 }
 
 function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  // NaN and negative delays fire at once in browsers; larger ones are capped.
+  const delayMs = ms > 0 ? (ms > MAX_TIMER_MS ? MAX_TIMER_MS : ms) : 0;
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
 
 async function sendAnimatedInsertText(tabId, commandParams = {}) {
@@ -1112,7 +1117,7 @@ async function executeAction(action, params = {}) {
     await ensureDebuggerAttached(params.tabId, params.requiredVersion || '1.3');
     await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.enable');
     const logs = [];
-    const timeout = Number(params.timeoutMs || 2000);
+    const timeout = Math.min(Number(params.timeoutMs || 2000), MAX_TIMER_MS);
     const collected = await new Promise((resolve) => {
       const handler = (source, method, eventParams) => {
         if (source.tabId === params.tabId && method === 'Runtime.consoleAPICalled') {
@@ -1174,7 +1179,7 @@ async function handleWsMessage(message, targetSocket = socket, generation = rela
   try {
     payload = { result: await executeAction(action, params) };
   } catch (err) {
-    console.error(`Error executing action ${action}:`, err);
+    console.error('Error executing action %s:', action, err);
     payload = { error: err.toString() };
   }
   const lock = browserOutputLock(epoch);

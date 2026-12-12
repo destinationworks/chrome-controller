@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_CHROME_WAIT_MS,
+  MAX_CHROME_WAIT_MS,
   FRAME_CAPTURE_ALLOWANCE_MS,
   KEYSTROKE_ALLOWANCE_MS,
   chromeWaitMs,
@@ -76,6 +77,7 @@ function createWorker(
   const chromeTouches: string[] = [];
   let nativeConnects = 0;
   let storageWritesFailing = false;
+  const consoleErrors: unknown[][] = [];
 
   const nativePort = {
     onMessage: nativeOnMessage,
@@ -221,7 +223,7 @@ function createWorker(
     WebSocket: WebSocketMock,
     TextEncoder,
     URL,
-    console: { log() {}, warn() {}, error() {} },
+    console: { log() {}, warn() {}, error(...args: unknown[]) { consoleErrors.push(args); } },
     setTimeout: options.timers?.setTimeout ?? setTimeout,
     clearTimeout: options.timers?.clearTimeout ?? clearTimeout,
     queueMicrotask,
@@ -237,6 +239,7 @@ function createWorker(
     debuggerOnEvent,
     debuggerSendCalls: () => debuggerSendCalls,
     chromeTouches: () => [...chromeTouches],
+    consoleErrors,
     nativeConnects: () => nativeConnects,
     nativeMessages,
     nativeOnDisconnect,
@@ -1888,4 +1891,45 @@ test('releaseTab during pending tab grouping prevents stale selected state', asy
     (entry) => entry.message.action === 'setControllerState' && entry.message.selected === true,
   );
   assert.equal(selectedStates.length, 0, 'released tab must not be re-marked selected after group await');
+});
+
+test('getConsoleLogs and captureVideo cap their timers at the extension work limit', async () => {
+  const cases: Record<string, unknown>[] = [
+    { id: 1, action: 'getConsoleLogs', tabId: 42, timeoutMs: 1e12 },
+    { id: 2, action: 'captureVideo', tabId: 42, fps: 0.001, duration: 2000 },
+  ];
+  for (const request of cases) {
+    const clock = virtualClock();
+    const worker = createWorker(new Map(), { timers: clock });
+    const { elapsed, response } = await timeNativeAction(clock, worker, request);
+    assert.equal(response?.error, undefined, String(request.action));
+    assert.ok(elapsed <= MAX_CHROME_WAIT_MS, `${request.action}: waited ${elapsed}ms, limit ${MAX_CHROME_WAIT_MS}ms`);
+  }
+});
+
+test('an action name is never used as a console format string', async () => {
+  const action = 'evil%s%d%o%c';
+  const worker = createWorker(new Map());
+  await flushWorkerTasks();
+  await worker.nativeOnMessage.emit({ id: 1, action });
+  await worker.nativeOnMessage.emit({
+    event: 'relayConfig',
+    relay: { instance: 'default', wsPort: 43112, apiKey: TEST_API_KEY, pid: 1234, startedAt: new Date().toISOString() },
+  });
+  await worker.nativeOnDisconnect.emit();
+  await flushWorkerTasks();
+  const relay = worker.sockets[0];
+  relay.open();
+  await relay.onmessage?.({ data: JSON.stringify({ id: 2, action }) });
+  assert.ok(worker.consoleErrors.length >= 2, 'both transports log the failure');
+  for (const [format, ...rest] of worker.consoleErrors) {
+    assert.equal(typeof format, 'string');
+    assert.ok(!String(format).includes(action), `format string must be constant, got ${String(format)}`);
+    assert.ok(rest.some((arg) => arg === action), 'the action travels as an argument');
+  }
+});
+
+test('the extension timer cap equals the host wait cap', () => {
+  const declared = /const MAX_TIMER_MS = (\d+);/.exec(backgroundSource);
+  assert.equal(Number(declared?.[1]), MAX_CHROME_WAIT_MS);
 });
