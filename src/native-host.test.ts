@@ -22,25 +22,35 @@ import {
 } from './native-host.js';
 import { removeDiscovery, writeDiscovery } from './discovery.js';
 import { startScriptedChrome } from '../test/scripted-chrome.ts';
+import {
+  createTestPqcEnv,
+  pqcIpcRequest,
+  warmupTestPqc,
+  type TestPqcEnv,
+} from '../test/pqc-test-helper.ts';
+import { loadPqcClientConfig, PqcIpcClientSession } from './pqc-ipc.js';
 
 const TEST_API_KEY = 'test-key-0123456789abcdef01234567';
 
+let testPqcEnv: TestPqcEnv | null = null;
+let prevPqcDirEnv: string | undefined;
+
+test.before(() => {
+  prevPqcDirEnv = process.env.CHROME_CONTROLLER_PQC_DIR;
+  testPqcEnv = createTestPqcEnv('nmh-pqc-');
+  process.env.CHROME_CONTROLLER_PQC_DIR = testPqcEnv.pqcDir;
+  warmupTestPqc(testPqcEnv.pqcDir);
+});
+
+test.after(() => {
+  if (prevPqcDirEnv === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+  else process.env.CHROME_CONTROLLER_PQC_DIR = prevPqcDirEnv;
+  testPqcEnv?.cleanup();
+  testPqcEnv = null;
+});
+
 async function ipcRequest(socketPath: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const client = net.connect(socketPath);
-  try {
-    const responsePromise = new Promise<string>((resolve, reject) => {
-      let buffer = '';
-      client.on('data', (chunk) => {
-        buffer += chunk.toString('utf8');
-        if (buffer.includes('\n')) resolve(buffer.slice(0, buffer.indexOf('\n')));
-      });
-      client.on('error', reject);
-    });
-    client.write(JSON.stringify(payload) + '\n');
-    return JSON.parse(await responsePromise) as Record<string, unknown>;
-  } finally {
-    client.destroy();
-  }
+  return pqcIpcRequest(socketPath, payload);
 }
 
 test('getSocketPath returns per-user private path', () => {
@@ -133,8 +143,11 @@ test('NativeMessagingHost joins a live leader as a peer without disrupting it, a
   const incompatibleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-incompat-socket-test-'));
   const incompatibleSocket = path.join(incompatibleDir, 'incompat.sock');
   const legacyServer = net.createServer((c) => {
-    c.on('data', () => {
-      c.write(JSON.stringify({ success: false, error: 'Unknown action: __registerPeer' }) + '\n');
+    c.on('error', () => { /* blocked peer drops socket once handshake fails */ });
+    c.once('data', () => {
+      if (!c.destroyed && c.writable) {
+        c.write(JSON.stringify({ success: false, error: 'Unknown action: __registerPeer' }) + '\n');
+      }
     });
   });
   await new Promise<void>((resolve) => legacyServer.listen(incompatibleSocket, resolve));
@@ -296,29 +309,14 @@ test('NativeMessagingHost IPC server handles requests and enforces 0600 socket p
       return { action, params, echo: 'ipc-works' };
     };
 
-    const client = net.connect(testSocket);
-    try {
-      const responsePromise = new Promise<string>((resolve) => {
-        let buffer = '';
-        client.on('data', (chunk) => {
-          buffer += chunk.toString('utf8');
-          if (buffer.includes('\n')) {
-            client.end();
-            resolve(buffer);
-          }
-        });
-      });
+    const res = await ipcRequest(testSocket, { action: 'queryTabs', testParam: 123 }) as {
+      success: boolean;
+      result: { action: string; echo: string };
+    };
 
-      client.write(JSON.stringify({ action: 'queryTabs', testParam: 123 }) + '\n');
-      const rawRes = await responsePromise;
-      const res = JSON.parse(rawRes.trim());
-
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.result.action, 'queryTabs');
-      assert.strictEqual(res.result.echo, 'ipc-works');
-    } finally {
-      client.destroy();
-    }
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.result.action, 'queryTabs');
+    assert.strictEqual(res.result.echo, 'ipc-works');
   } finally {
     host.close();
     fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -615,8 +613,14 @@ test('NativeMessagingHost IPC preserves UTF-8 split across socket chunks', async
   if (process.platform === 'win32') return;
 
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-utf8-test-'));
+  const compatDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-utf8-compat-'));
+  fs.chmodSync(compatDir, 0o700);
   const testSocket = path.join(tmpBase, 'test.sock');
-  const host = new NativeMessagingHost(testSocket);
+  const prevPolicy = process.env.CHROME_CONTROLLER_IPC_POLICY;
+  const prevPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  process.env.CHROME_CONTROLLER_IPC_POLICY = 'compatibility-local-unix';
+  process.env.CHROME_CONTROLLER_PQC_DIR = compatDir;
+  const host = new NativeMessagingHost(testSocket, { pqcDir: compatDir });
   await host.ready;
   const unicode = '密碼🔐';
 
@@ -644,7 +648,27 @@ test('NativeMessagingHost IPC preserves UTF-8 split across socket chunks', async
     client.destroy();
   } finally {
     host.close();
+    if (prevPolicy === undefined) delete process.env.CHROME_CONTROLLER_IPC_POLICY;
+    else process.env.CHROME_CONTROLLER_IPC_POLICY = prevPolicy;
+    if (prevPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+    else process.env.CHROME_CONTROLLER_PQC_DIR = prevPqcDir;
     fs.rmSync(tmpBase, { recursive: true, force: true });
+    fs.rmSync(compatDir, { recursive: true, force: true });
+  }
+
+  // Also verify UTF-8 preservation end-to-end across encrypted Cnsa2Strict transport.
+  const pqcBase = fs.mkdtempSync(path.join(os.tmpdir(), 'nmh-utf8-pqc-'));
+  const pqcSocket = path.join(pqcBase, 'test.sock');
+  const pqcHost = new NativeMessagingHost(pqcSocket);
+  await pqcHost.ready;
+  try {
+    // @ts-expect-error Access private method for transport testing
+    pqcHost.requestFromChrome = async (_action: string, params: Record<string, unknown>) => params;
+    const response = await ipcRequest(pqcSocket, { action: 'echo', unicode }) as { result: { unicode: string } };
+    assert.equal(response.result.unicode, unicode);
+  } finally {
+    pqcHost.close();
+    fs.rmSync(pqcBase, { recursive: true, force: true });
   }
 });
 
@@ -1371,7 +1395,7 @@ test('IPC server rejects non-object JSON payloads and missing or non-string acti
           client.write(rawLine + '\n');
         });
         assert.equal(reply.success, false, `non-object payload ${rawLine} must be rejected`);
-        assert.match(String(reply.error), /Invalid IPC JSON payload/);
+        assert.match(String(reply.error), /Invalid IPC JSON payload|handshake|Expected/i);
       } finally {
         client.destroy();
       }
@@ -1969,6 +1993,8 @@ test('guarded action fails closed on indeterminate peer probe and peerUpdate col
     assert.match(String(unqualified.error), /Cannot verify unique tabId 11.*pass profileId explicitly/);
 
     // Now test peerUpdate colliding with leader.profileId: leader must reject and close that peer.
+    const spoofedCfg = loadPqcClientConfig(process.env.CHROME_CONTROLLER_PQC_DIR);
+    const spoofedSession = new PqcIpcClientSession(spoofedCfg);
     const spoofedPeer = net.connect({ path: socket });
     const rejectedFrame = await new Promise<Record<string, unknown>>((resolve, reject) => {
       let buf = '';
@@ -1979,18 +2005,31 @@ test('guarded action fails closed on indeterminate peer probe and peerUpdate col
         buf = lines.pop() ?? '';
         for (const line of lines) {
           if (!line.trim()) continue;
-          const msg = JSON.parse(line) as Record<string, unknown>;
+          const rawMsg = JSON.parse(line) as unknown;
+          if (!spoofedSession.isAuthenticated) {
+            const finish = spoofedSession.processServerHello(rawMsg);
+            spoofedPeer.write(JSON.stringify(finish) + '\n');
+            spoofedPeer.write(
+              spoofedSession.encryptOutgoingFrameLine({ action: '__registerPeer', profileId: 'prof_temp', pid: 99999 }),
+            );
+            continue;
+          }
+          const msg = spoofedSession.decryptIncomingFrame(rawMsg);
           if (msg.type === 'peerRegistered') {
-            spoofedPeer.write(JSON.stringify({ type: 'peerUpdate', profileId: 'prof_leader' }) + '\n');
+            spoofedPeer.write(
+              spoofedSession.encryptOutgoingFrameLine({ type: 'peerUpdate', profileId: 'prof_leader' }),
+            );
           } else if (msg.type === 'peerRejected') {
             resolve(msg);
           }
         }
       });
-      spoofedPeer.write(JSON.stringify({ action: '__registerPeer', profileId: 'prof_temp', pid: 99999 }) + '\n');
+      spoofedPeer.write(JSON.stringify(spoofedSession.startHandshake()) + '\n');
     });
     assert.strictEqual(rejectedFrame.type, 'peerRejected');
     spoofedPeer.destroy();
+    spoofedSession.destroy();
+    spoofedCfg.clientAuthKp?.destroy();
 
     const status = await ipcRequest(socket, { id: 2, action: 'hostStatus' });
     const profiles = (status.result as { profiles: Array<{ profileId: string }> }).profiles;

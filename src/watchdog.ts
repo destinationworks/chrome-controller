@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { sendIpcRequest } from './ipc-client.js';
 import { getSocketPath, readHostPid, pidFilePathForSocket } from './native-host.js';
+import { loadPqcClientConfig, PqcIpcClientSession, type PqcClientConfig } from './pqc-ipc.js';
 
 export type HostState = 'alive' | 'wedged' | 'stale-socket' | 'down';
 
@@ -55,12 +56,28 @@ export function probeHost(
     });
   }
 
+  let pqcCfg: PqcClientConfig;
+  try {
+    pqcCfg = loadPqcClientConfig();
+  } catch (err) {
+    return Promise.resolve({
+      state: 'wedged',
+      socketPath,
+      pid,
+      detail: `PQC IPC configuration failed: ${(err as Error).message}`,
+    });
+  }
+
   return new Promise<ProbeResult>((resolve) => {
     let settled = false;
+    let session: PqcIpcClientSession | null = null;
     const finish = (result: ProbeResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      session?.destroy();
+      session = null;
+      pqcCfg.clientAuthKp?.destroy();
       client.destroy();
       resolve(result);
     };
@@ -74,62 +91,141 @@ export function probeHost(
       });
     }, timeoutMs);
 
+    const pingPayload = { id: 1, action: 'hostPing' };
     const client = net.connect({ path: socketPath }, () => {
-      client.write(JSON.stringify({ id: 1, action: 'hostPing' }) + '\n');
+      if (pqcCfg.policy === 'compatibility_local_unix') {
+        client.write(JSON.stringify(pingPayload) + '\n');
+        return;
+      }
+      try {
+        session = new PqcIpcClientSession(pqcCfg);
+        client.write(JSON.stringify(session.startHandshake()) + '\n');
+      } catch (err) {
+        finish({
+          state: 'wedged',
+          socketPath,
+          pid,
+          detail: `Host probe failed to start CNSA 2.0 handshake: ${(err as Error).message}`,
+        });
+      }
     });
+    client.setEncoding('utf8');
 
     // A response can arrive split across reads, so it is reassembled here.
     // The buffer is capped: a host that streams bytes without ever sending a
     // newline must not be able to grow this unboundedly for the whole timeout.
     const MAX_RESPONSE_BYTES = 1024 * 1024;
-    let buffer = '';
-    client.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      if (buffer.length > MAX_RESPONSE_BYTES) {
-        finish({
-          state: 'wedged',
-          socketPath,
-          pid,
-          detail: `Host sent more than ${MAX_RESPONSE_BYTES} bytes without completing a hostPing response.`,
-        });
-        return;
-      }
-      if (!buffer.includes('\n')) return;
-      try {
-        const parsed = JSON.parse(buffer.slice(0, buffer.indexOf('\n'))) as {
-          success?: boolean;
-          result?: Record<string, unknown>;
-          error?: string;
-        };
-        if (parsed.success && parsed.result) {
-          finish({
-            state: 'alive',
-            socketPath,
-            pid: (parsed.result.pid as number | undefined) ?? pid,
-            detail: 'Host answered hostPing.',
-            liveness: parsed.result,
-          });
-          return;
-        }
-        // A parseable response — even an error — proves the event loop is
-        // turning, so this host is responsive, not wedged. A host predating
-        // hostPing answers "Unknown action" and is simply out of date.
-        const error = parsed.error ?? 'unknown error';
+    let chunks: string[] = [];
+    let bufferBytes = 0;
+
+    const handlePingResponse = (parsed: {
+      success?: boolean;
+      result?: Record<string, unknown>;
+      error?: string;
+    }) => {
+      if (parsed.success && parsed.result) {
         finish({
           state: 'alive',
           socketPath,
-          pid,
-          detail: /unknown action/i.test(error)
-            ? 'Host is responsive but predates the hostPing liveness probe; restart it (re-enable the extension) to get full liveness detail.'
-            : `Host is responsive but rejected hostPing: ${error}`,
+          pid: (parsed.result.pid as number | undefined) ?? pid,
+          detail: 'Host answered hostPing.',
+          liveness: parsed.result,
         });
-      } catch {
-        finish({
-          state: 'wedged',
-          socketPath,
-          pid,
-          detail: 'Host returned an unparseable hostPing response.',
-        });
+        return;
+      }
+      // A parseable response — even an error — proves the event loop is
+      // turning, so this host is responsive, not wedged. A host predating
+      // hostPing answers "Unknown action" and is simply out of date.
+      const error = parsed.error ?? 'unknown error';
+      finish({
+        state: 'alive',
+        socketPath,
+        pid,
+        detail: /unknown action/i.test(error)
+          ? 'Host is responsive but predates the hostPing liveness probe; restart it (re-enable the extension) to get full liveness detail.'
+          : `Host is responsive but rejected hostPing: ${error}`,
+      });
+    };
+
+    client.on('data', (chunk: string) => {
+      let offset = 0;
+      while (!settled) {
+        const newline = chunk.indexOf('\n', offset);
+        if (newline < 0) {
+          const tail = offset === 0 ? chunk : chunk.slice(offset);
+          bufferBytes += Buffer.byteLength(tail, 'utf8');
+          if (bufferBytes > MAX_RESPONSE_BYTES) {
+            finish({
+              state: 'wedged',
+              socketPath,
+              pid,
+              detail: `Host sent more than ${MAX_RESPONSE_BYTES} bytes without completing a hostPing response.`,
+            });
+            return;
+          }
+          if (tail.length > 0) chunks.push(tail);
+          return;
+        }
+        const segment = chunk.slice(offset, newline);
+        if (bufferBytes + Buffer.byteLength(segment, 'utf8') > MAX_RESPONSE_BYTES) {
+          finish({
+            state: 'wedged',
+            socketPath,
+            pid,
+            detail: `Host sent more than ${MAX_RESPONSE_BYTES} bytes without completing a hostPing response.`,
+          });
+          return;
+        }
+        chunks.push(segment);
+        const line = chunks.join('');
+        chunks = [];
+        bufferBytes = 0;
+        offset = newline + 1;
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          finish({
+            state: 'wedged',
+            socketPath,
+            pid,
+            detail: 'Host returned an unparseable hostPing response.',
+          });
+          return;
+        }
+        if (!session) {
+          handlePingResponse(parsed as { success?: boolean; result?: Record<string, unknown>; error?: string });
+          return;
+        }
+        if (!session.isAuthenticated) {
+          try {
+            const finishMsg = session.processServerHello(parsed);
+            client.write(JSON.stringify(finishMsg) + '\n');
+            client.write(session.encryptOutgoingFrameLine(pingPayload));
+          } catch (err) {
+            finish({
+              state: 'wedged',
+              socketPath,
+              pid,
+              detail: `Host failed CNSA 2.0 handshake: ${(err as Error).message}`,
+            });
+            return;
+          }
+          continue;
+        }
+        try {
+          const decrypted = session.decryptIncomingFrame(parsed);
+          handlePingResponse(decrypted as { success?: boolean; result?: Record<string, unknown>; error?: string });
+        } catch (err) {
+          finish({
+            state: 'wedged',
+            socketPath,
+            pid,
+            detail: `Host returned invalid encrypted hostPing response: ${(err as Error).message}`,
+          });
+        }
+        return;
       }
     });
 

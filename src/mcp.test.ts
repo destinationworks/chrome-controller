@@ -33,8 +33,37 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { WebSocket } from 'ws';
 import { setEnv, startLargeAnswerHost, startScriptedChrome } from '../test/scripted-chrome.ts';
+import { loadPqcServerConfig, PqcIpcServerSession, type PqcServerConfig } from './pqc-ipc.js';
+import {
+  attachPqcFakeServer,
+  createTestPqcEnv,
+  warmupTestPqc,
+  type PqcFakeResponder,
+  type TestPqcEnv,
+} from '../test/pqc-test-helper.ts';
 
 const TEST_API_KEY = 'test-key-0123456789abcdef01234567';
+
+let mcpPqcEnv: TestPqcEnv | null = null;
+let mcpPqcCfg: PqcServerConfig | null = null;
+let prevMcpPqcDir: string | undefined;
+
+test.before(() => {
+  prevMcpPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  mcpPqcEnv = createTestPqcEnv('mcp-pqc-');
+  process.env.CHROME_CONTROLLER_PQC_DIR = mcpPqcEnv.pqcDir;
+  warmupTestPqc(mcpPqcEnv.pqcDir);
+  mcpPqcCfg = loadPqcServerConfig(mcpPqcEnv.pqcDir, false);
+});
+
+test.after(() => {
+  mcpPqcCfg?.serverAuthKp?.destroy();
+  mcpPqcCfg = null;
+  if (prevMcpPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+  else process.env.CHROME_CONTROLLER_PQC_DIR = prevMcpPqcDir;
+  mcpPqcEnv?.cleanup();
+  mcpPqcEnv = null;
+});
 
 function testDiscovery(httpPort: number, apiKey = TEST_API_KEY) {
   return {
@@ -306,14 +335,9 @@ test('sendCommand executes successfully over Native Messaging IPC socket', async
   process.env.CHROME_CONTROLLER_SOCKET = testSocket;
 
   const server = net.createServer((client) => {
-    let buf = '';
-    client.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      if (buf.includes('\n')) {
-        const parsed = JSON.parse(buf.trim());
-        client.write(JSON.stringify({ success: true, result: { echo: parsed.action, tabs: [{ id: 42 }] } }) + '\n');
-        client.end();
-      }
+    client.on('error', () => {});
+    attachPqcFakeServer(client, mcpPqcCfg!, (parsed, res) => {
+      client.end(res.rawEncode({ success: true, result: { echo: parsed.action, tabs: [{ id: 42 }] } }));
     });
   });
 
@@ -342,16 +366,11 @@ test('sendCommand dispatches getConsoleLogs and cleanupManagedTabs over IPC', as
   let lastParams: any = null;
 
   const server = net.createServer((client) => {
-    let buf = '';
-    client.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
-      if (buf.includes('\n')) {
-        const parsed = JSON.parse(buf.trim());
-        lastAction = parsed.action;
-        lastParams = parsed;
-        client.write(JSON.stringify({ success: true, result: { handled: parsed.action } }) + '\n');
-        client.end();
-      }
+    client.on('error', () => {});
+    attachPqcFakeServer(client, mcpPqcCfg!, (parsed, res) => {
+      lastAction = String(parsed.action);
+      lastParams = parsed;
+      client.end(res.rawEncode({ success: true, result: { handled: parsed.action } }));
     });
   });
 
@@ -426,7 +445,7 @@ async function settlesWithin(closed: Promise<void> | undefined, ms: number): Pro
  * a connection itself, so a client that forgets to would leak one per call).
  */
 async function startFakeHost(
-  onRequest: (client: net.Socket, request: Record<string, unknown>) => void,
+  onRequest: (client: net.Socket, request: Record<string, unknown>, responder: PqcFakeResponder) => void,
 ): Promise<{ socket: string; requests: Record<string, unknown>[]; disconnects: Promise<void>[]; close: () => Promise<void> }> {
   const { dir, socket } = tmpSocketDir('mcp-host-');
   const requests: Record<string, unknown>[] = [];
@@ -437,15 +456,9 @@ async function startFakeHost(
     disconnects.push(new Promise<void>((resolve) => client.once('close', () => resolve())));
     client.on('close', () => clients.delete(client));
     client.on('error', () => {});
-    let buffer = '';
-    client.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      const newline = buffer.indexOf('\n');
-      if (newline < 0) return;
-      const request = JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>;
-      buffer = buffer.slice(newline + 1);
+    attachPqcFakeServer(client, mcpPqcCfg!, (request, responder) => {
       requests.push(request);
-      onRequest(client, request);
+      onRequest(client, request, responder);
     });
   });
   await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
@@ -530,8 +543,8 @@ test('sendCommand surfaces an application error from the host verbatim instead o
     'Native Messaging request timed out after 15000ms',
   ];
   for (const hostError of hostErrors) {
-    const host = await startFakeHost((client) => {
-      client.write(JSON.stringify({ success: false, error: hostError }) + '\n');
+    const host = await startFakeHost((_client, _req, res) => {
+      res.sendEncrypted({ success: false, error: hostError });
     });
     const relay = await startFakeRelay();
     try {
@@ -588,8 +601,8 @@ test('sendCommand labels a client-side timeout NATIVE_IPC_TIMEOUT, points at the
 test('sendCommand closes its connection after a successful answer', IPC_TEST, async () => {
   if (process.platform === 'win32') return;
   // The real host answers and keeps the connection open, so the client must close it.
-  const host = await startFakeHost((client) => {
-    client.write(JSON.stringify({ success: true, result: { ok: 1 } }) + '\n');
+  const host = await startFakeHost((_client, _req, res) => {
+    res.sendEncrypted({ success: true, result: { ok: 1 } });
   });
   try {
     await withEnv({ CHROME_CONTROLLER_SOCKET: host.socket, HTTP_PORT: undefined }, async () => {
@@ -689,7 +702,7 @@ test('sendCommand reports valid JSON that is not a host answer as a protocol err
           () => sendCommand('queryTabs', {}, 2000),
           (err: IpcError) => {
             assert.strictEqual(err.kind, 'protocol', `${line} is not an answer`);
-            assert.match(err.message, /returned a malformed response/);
+            assert.match(err.message, /returned a malformed response|Invalid frame\.seq/i);
             return true;
           },
         );
@@ -703,7 +716,7 @@ test('sendCommand reports valid JSON that is not a host answer as a protocol err
 test('sendCommand gives a host rejection without an error string a generic message', IPC_TEST, async () => {
   if (process.platform === 'win32') return;
   for (const answer of [{ success: false }, { success: false, error: { code: 1 } }]) {
-    const host = await startFakeHost((client) => client.write(JSON.stringify(answer) + '\n'));
+    const host = await startFakeHost((_client, _req, res) => res.sendEncrypted(answer));
     try {
       await withEnv({ CHROME_CONTROLLER_SOCKET: host.socket, HTTP_PORT: undefined }, async () => {
         await assert.rejects(
@@ -729,8 +742,31 @@ test('sendCommand treats a socket error after connecting as a protocol error, no
   // the connection was established. The host may have read part of it, so
   // this must not be mistaken for "never reached the host" and relayed.
   const { dir, socket } = tmpSocketDir('mcp-epipe-');
-  const server = net.createServer({ pauseOnConnect: true }, (client) => {
-    setTimeout(() => client.destroy(), 30);
+  const server = net.createServer((client) => {
+    client.on('error', () => {});
+    const session = new PqcIpcServerSession(
+      mcpPqcCfg!.serverAuthKp!,
+      mcpPqcCfg!.floor,
+      mcpPqcCfg!.pinnedClientVks,
+      mcpPqcCfg!.policyManifest,
+    );
+    let buf = '';
+    client.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      const msg = JSON.parse(buf.slice(0, nl)) as unknown;
+      buf = buf.slice(nl + 1);
+      const reply = session.handleHandshakeObject(msg);
+      if (reply) {
+        client.write(JSON.stringify(reply) + '\n');
+        client.pause();
+        setTimeout(() => {
+          session.destroy();
+          client.destroy();
+        }, 30);
+      }
+    });
   });
   await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
   const relay = await startFakeRelay();
@@ -835,8 +871,8 @@ test('sendCommand never relays a native-only action, even when IPC is unavailabl
 // and failed over.
 test('sendCommand goes straight to the HTTP relay when HTTP_PORT is set', IPC_TEST, async () => {
   if (process.platform === 'win32') return;
-  const host = await startFakeHost((client) => {
-    client.write(JSON.stringify({ success: true, result: { via: 'ipc' } }) + '\n');
+  const host = await startFakeHost((_client, _req, res) => {
+    res.sendEncrypted({ success: true, result: { via: 'ipc' } });
   });
   const relay = await startFakeRelay();
   try {
@@ -859,9 +895,9 @@ test('sendCommand goes straight to the HTTP relay when HTTP_PORT is set', IPC_TE
 test('sendCommand decodes a multi-byte character split across IPC reads', IPC_TEST, async () => {
   if (process.platform === 'win32') return;
   const text = 'Привіт, café ☕ done';
-  const host = await startFakeHost((client) => {
-    const bytes = Buffer.from(JSON.stringify({ success: true, result: { text } }) + '\n', 'utf8');
-    const cut = bytes.indexOf(Buffer.from('☕', 'utf8')) + 1; // inside the 3-byte sequence
+  const host = await startFakeHost((client, _req, res) => {
+    const bytes = res.rawEncode({ success: true, result: { text } });
+    const cut = Math.floor(bytes.length / 2);
     client.write(bytes.subarray(0, cut));
     setTimeout(() => client.end(bytes.subarray(cut)), 25);
   });
@@ -890,8 +926,8 @@ test('sendCommand reads a multi-megabyte answer well within the IPC timeout', IP
   // paced 8 KB slices so the client sees many small reads on every platform
   // (Linux would otherwise deliver fewer, larger reads and hide the cost).
   const frame = 'A'.repeat(16 * 1024 * 1024);
-  const answer = Buffer.from(JSON.stringify({ success: true, result: { data: frame } }) + '\n');
-  const host = await startFakeHost((client) => {
+  const host = await startFakeHost((client, _req, res) => {
+    const answer = res.rawEncode({ success: true, result: { data: frame } });
     let offset = 0;
     const writeNext = () => {
       if (offset >= answer.length || client.destroyed) return;
@@ -947,8 +983,8 @@ test('sendCommand rejects an unserializable payload without connecting to the ho
   if (process.platform === 'win32') return;
   // Serializing inside the connect callback threw there, outside the promise,
   // instead of failing the one tool call.
-  const host = await startFakeHost((client) => {
-    client.write(JSON.stringify({ success: true, result: 'should not be reached' }) + '\n');
+  const host = await startFakeHost((_client, _req, res) => {
+    res.sendEncrypted({ success: true, result: 'should not be reached' });
   });
   try {
     await withEnv(ipcOnlyEnv(host.socket), async () => {
@@ -982,7 +1018,7 @@ test('sendCommand reports an object answer without a boolean success as malforme
   const relay = await startFakeRelay();
   try {
     for (const answer of [{ result: 1 }, { success: 'false', error: 'x' }, { success: 1, result: 1 }]) {
-      const host = await startFakeHost((client) => client.write(JSON.stringify(answer) + '\n'));
+      const host = await startFakeHost((_client, _req, res) => res.sendEncrypted(answer));
       try {
         await withEnv(relayAllowedEnv(host.socket, relay.instance), async () => {
           await assert.rejects(
@@ -1012,7 +1048,7 @@ test('sendCommand resolves the host result as-is, including falsy results', IPC_
   const relay = await startFakeRelay();
   try {
     for (const result of [0, '', null, false, [], { nested: { ok: true } }]) {
-      const host = await startFakeHost((client) => client.write(JSON.stringify({ success: true, result }) + '\n'));
+      const host = await startFakeHost((_client, _req, res) => res.sendEncrypted({ success: true, result }));
       try {
         await withEnv(relayAllowedEnv(host.socket, relay.instance), async () => {
           assert.deepStrictEqual(await sendCommand('evaluateOnPage', { tabId: 1 }), result);
@@ -1030,7 +1066,7 @@ test('sendCommand resolves the host result as-is, including falsy results', IPC_
 
 test('sendCommand reports a host rejection as a HostRejectedError', IPC_TEST, async () => {
   if (process.platform === 'win32') return;
-  const host = await startFakeHost((client) => client.write(JSON.stringify({ success: false, error: 'nope' }) + '\n'));
+  const host = await startFakeHost((_client, _req, res) => res.sendEncrypted({ success: false, error: 'nope' }));
   try {
     await withEnv(ipcOnlyEnv(host.socket), async () => {
       await assert.rejects(() => sendCommand('queryTabs', {}, 2000), (err: Error) => {
@@ -1067,7 +1103,7 @@ const NATIVE_ONLY_CASES = [
 
 test('sendCommand keeps native-only actions on IPC even when HTTP_PORT routes everything else to the relay', IPC_TEST, async () => {
   if (process.platform === 'win32') return;
-  const host = await startFakeHost((client) => client.write(JSON.stringify({ success: true, result: { via: 'ipc' } }) + '\n'));
+  const host = await startFakeHost((_client, _req, res) => res.sendEncrypted({ success: true, result: { via: 'ipc' } }));
   const relay = await startFakeRelay();
   const missing = path.join(os.tmpdir(), `mcp-missing-${process.pid}-${Date.now()}.sock`);
   const httpEnv = (socket: string) => ({

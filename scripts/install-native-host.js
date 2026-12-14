@@ -41,3 +41,14 @@ fs.writeFileSync(targetPath, JSON.stringify(manifestContent, null, 2), 'utf8');
 console.log(`Native Messaging Host manifest installed to:\n  ${targetPath}`);
 console.log(`Allowed extension origin:\n  chrome-extension://${extensionId}/`);
 console.log(`Points to launcher:\n  ${launcherPath}`);
+
+const distPqcPath = path.join(rootDir, 'dist/pqc-ipc.js');
+if (fs.existsSync(distPqcPath)) {
+  const { ensureProvisionedPqcStore, encodeHex, slhDsaRootFingerprint } = await import(distPqcPath);
+  const store = ensureProvisionedPqcStore();
+  const fp = encodeHex(slhDsaRootFingerprint(store.rootVk)).slice(0, 24);
+  console.log(`CNSA 2.0 PQC store (${store.created ? 'initialized' : 'verified'}) at:\n  ${store.pqcDir}`);
+  console.log(`SLH-DSA root fingerprint prefix:\n  ${fp}`);
+} else {
+  console.log('Note: run `npm run build && npm run pqc-setup init` to pre-provision CNSA 2.0 PQC keys.');
+}

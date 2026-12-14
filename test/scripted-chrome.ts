@@ -8,9 +8,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { NativeMessagingHost, type NativeMessage } from '../src/native-host.ts';
+import { loadPqcServerConfig } from '../src/pqc-ipc.ts';
+import { attachPqcFakeServer, createTestPqcEnv } from './pqc-test-helper.ts';
 
 export interface ScriptedChrome {
   socketPath: string;
+  pqcDir: string;
   host: NativeMessagingHost;
   /** Resolves with the next request the host forwards to Chrome. */
   nextRequest(): Promise<NativeMessage>;
@@ -22,7 +25,10 @@ export interface ScriptedChrome {
 export async function startScriptedChrome(prefix: string): Promise<ScriptedChrome> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const socketPath = path.join(dir, 'run.sock');
-  const host = new NativeMessagingHost(socketPath);
+  const pqcEnv = createTestPqcEnv(`${prefix}pqc-`, { withManifest: false });
+  const prevPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  process.env.CHROME_CONTROLLER_PQC_DIR = pqcEnv.pqcDir;
+  const host = new NativeMessagingHost(socketPath, { pqcDir: pqcEnv.pqcDir });
   await host.ready;
 
   const queued: NativeMessage[] = [];
@@ -37,6 +43,7 @@ export async function startScriptedChrome(prefix: string): Promise<ScriptedChrom
 
   return {
     socketPath,
+    pqcDir: pqcEnv.pqcDir,
     host,
     nextRequest: () => {
       const request = queued.shift();
@@ -45,6 +52,9 @@ export async function startScriptedChrome(prefix: string): Promise<ScriptedChrom
     answer: (id, result) => receive({ id, result }),
     close: () => {
       host.close();
+      if (prevPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+      else process.env.CHROME_CONTROLLER_PQC_DIR = prevPqcDir;
+      pqcEnv.cleanup();
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -68,20 +78,34 @@ export function setEnv(values: Record<string, string | undefined>): () => void {
  * carrying `resultBytes` of payload: a large answer, as a png capture of a real
  * page produces. Returns the socket path and a cleanup.
  */
-export async function startLargeAnswerHost(prefix: string, resultBytes: number): Promise<{ socketPath: string; close(): void }> {
+export async function startLargeAnswerHost(
+  prefix: string,
+  resultBytes: number,
+): Promise<{ socketPath: string; pqcDir: string; close(): void }> {
   const net = await import('node:net');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const socketPath = path.join(dir, 'run.sock');
-  const line = JSON.stringify({ success: true, result: { data: 'x'.repeat(resultBytes) } }) + '\n';
+  const pqcEnv = createTestPqcEnv(`${prefix}pqc-`, { withManifest: false });
+  const prevPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  process.env.CHROME_CONTROLLER_PQC_DIR = pqcEnv.pqcDir;
+  const serverCfg = loadPqcServerConfig(pqcEnv.pqcDir, false);
+  const payload = { success: true, result: { data: 'x'.repeat(resultBytes) } };
   const server = net.createServer((client) => {
-    client.once('data', () => client.end(line));
+    attachPqcFakeServer(client, serverCfg, (_req, responder) => {
+      client.end(responder.rawEncode(payload));
+    });
     client.on('error', () => {});
   });
   await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
   return {
     socketPath,
+    pqcDir: pqcEnv.pqcDir,
     close: () => {
       server.close();
+      serverCfg.serverAuthKp?.destroy();
+      if (prevPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+      else process.env.CHROME_CONTROLLER_PQC_DIR = prevPqcDir;
+      pqcEnv.cleanup();
       fs.rmSync(dir, { recursive: true, force: true });
     },
   };

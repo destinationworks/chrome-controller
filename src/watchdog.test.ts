@@ -12,6 +12,13 @@ import os from 'node:os';
 import net from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { NativeMessagingHost, pidFilePathForSocket, readHostPid } from './native-host.js';
+import { loadPqcServerConfig, type PqcServerConfig } from './pqc-ipc.js';
+import {
+  attachPqcFakeServer,
+  createTestPqcEnv,
+  warmupTestPqc,
+  type TestPqcEnv,
+} from '../test/pqc-test-helper.ts';
 import {
   probeHost,
   recoverHost,
@@ -22,6 +29,27 @@ import {
   formatReport,
   runCli,
 } from './watchdog.js';
+
+let wdPqcEnv: TestPqcEnv | null = null;
+let wdPqcCfg: PqcServerConfig | null = null;
+let prevWdPqcDir: string | undefined;
+
+test.before(() => {
+  prevWdPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  wdPqcEnv = createTestPqcEnv('wd-pqc-');
+  process.env.CHROME_CONTROLLER_PQC_DIR = wdPqcEnv.pqcDir;
+  warmupTestPqc(wdPqcEnv.pqcDir);
+  wdPqcCfg = loadPqcServerConfig(wdPqcEnv.pqcDir, false);
+});
+
+test.after(() => {
+  wdPqcCfg?.serverAuthKp?.destroy();
+  wdPqcCfg = null;
+  if (prevWdPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+  else process.env.CHROME_CONTROLLER_PQC_DIR = prevWdPqcDir;
+  wdPqcEnv?.cleanup();
+  wdPqcEnv = null;
+});
 
 function tmpSocket(prefix: string): { dir: string; socket: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -237,11 +265,14 @@ test('probeHost treats an error response as alive, not wedged', async () => {
   // SIGKILL a perfectly healthy host.
   const { dir, socket } = tmpSocket('wd-legacy-');
   const server = net.createServer((c) => {
-    c.on('data', () => c.write(JSON.stringify({ id: 1, success: false, error: 'Error: Unknown action: hostPing' }) + '\n'));
+    c.on('error', () => {});
+    attachPqcFakeServer(c, wdPqcCfg!, (req, res) => {
+      res.sendEncrypted({ id: req.id, success: false, error: 'Error: Unknown action: hostPing' });
+    });
   });
   await new Promise<void>((resolve) => server.listen(socket, resolve));
   try {
-    const result = await probeHost(socket, 1000);
+    const result = await probeHost(socket, 2000);
     assert.strictEqual(result.state, 'alive');
     assert.match(result.detail, /predates the hostPing/);
   } finally {
@@ -253,11 +284,14 @@ test('probeHost treats an error response as alive, not wedged', async () => {
 test('probeHost reports a responsive host that rejects hostPing for another reason', async () => {
   const { dir, socket } = tmpSocket('wd-refuse-');
   const server = net.createServer((c) => {
-    c.on('data', () => c.write(JSON.stringify({ id: 1, success: false, error: 'locked during guarded extraction' }) + '\n'));
+    c.on('error', () => {});
+    attachPqcFakeServer(c, wdPqcCfg!, (req, res) => {
+      res.sendEncrypted({ id: req.id, success: false, error: 'locked during guarded extraction' });
+    });
   });
   await new Promise<void>((resolve) => server.listen(socket, resolve));
   try {
-    const result = await probeHost(socket, 1000);
+    const result = await probeHost(socket, 2000);
     assert.strictEqual(result.state, 'alive');
     assert.match(result.detail, /responsive but rejected/);
   } finally {
@@ -269,7 +303,10 @@ test('probeHost reports a responsive host that rejects hostPing for another reas
 test('probeHost still reports wedged for an unparseable response', async () => {
   const { dir, socket } = tmpSocket('wd-garbage-');
   const server = net.createServer((c) => {
-    c.on('data', () => c.write('not json at all\n'));
+    c.on('error', () => {});
+    c.once('data', () => {
+      if (!c.destroyed && c.writable) c.write('not json at all\n');
+    });
   });
   await new Promise<void>((resolve) => server.listen(socket, resolve));
   try {
@@ -395,14 +432,16 @@ test('probeHost reassembles a response split across reads', async () => {
   const { dir, socket } = tmpSocket('wd-split-');
   const server = net.createServer((c) => {
     c.on('error', () => { /* the probe may hang up first */ });
-    c.on('data', () => {
-      c.write('{"id":1,"success":true,"result":{"pong":tr');
-      setTimeout(() => { if (!c.destroyed) c.write('ue,"pid":4321,"uptimeMs":5}}\n'); }, 50);
+    attachPqcFakeServer(c, wdPqcCfg!, (req, res) => {
+      const frame = res.rawEncode({ id: req.id, success: true, result: { pong: true, pid: 4321, uptimeMs: 5 } });
+      const mid = Math.floor(frame.length / 2);
+      c.write(frame.subarray(0, mid));
+      setTimeout(() => { if (!c.destroyed) c.write(frame.subarray(mid)); }, 50);
     });
   });
   await new Promise<void>((resolve) => server.listen(socket, resolve));
   try {
-    const result = await probeHost(socket, 2000);
+    const result = await probeHost(socket, 3000);
     assert.strictEqual(result.state, 'alive');
     assert.strictEqual(result.liveness?.pong, true);
     assert.strictEqual(result.pid, 4321);
@@ -414,21 +453,22 @@ test('probeHost reassembles a response split across reads', async () => {
 
 test('probeHost reassembles a response delivered one byte at a time', async () => {
   const { dir, socket } = tmpSocket('wd-drip-');
-  const payload = JSON.stringify({ id: 1, success: true, result: { pong: true, pid: 77 } }) + '\n';
   const server = net.createServer((c) => {
     c.on('error', () => { /* the probe may hang up first */ });
-    c.on('data', () => {
+    attachPqcFakeServer(c, wdPqcCfg!, (req, res) => {
+      const payload = res.rawEncode({ id: req.id, success: true, result: { pong: true, pid: 77 } });
       let i = 0;
       const timer = setInterval(() => {
         if (i >= payload.length || c.destroyed) { clearInterval(timer); return; }
-        c.write(payload[i++]);
+        c.write(payload.subarray(i, i + 1));
+        i += 1;
       }, 1);
       c.on('close', () => clearInterval(timer));
     });
   });
   await new Promise<void>((resolve) => server.listen(socket, resolve));
   try {
-    const result = await probeHost(socket, 5000);
+    const result = await probeHost(socket, 10000);
     assert.strictEqual(result.state, 'alive');
     assert.strictEqual(result.pid, 77);
   } finally {
@@ -445,7 +485,7 @@ test('probeHost bounds the response buffer instead of growing it for the whole t
     const stop = () => { if (timer) clearInterval(timer); c.destroy(); };
     c.on('error', stop);   // the probe hangs up mid-write; that is the point
     c.on('close', stop);
-    c.on('data', () => {
+    c.once('data', () => {
       timer = setInterval(() => { if (c.destroyed) { stop(); return; } c.write(blob); }, 1);
     });
   });
@@ -582,15 +622,12 @@ test('formatReport and runCli surface connected multi-profile topology', async (
   const original = process.env.CHROME_CONTROLLER_SOCKET;
   const { dir, socket } = tmpSocket('wd-cli-profiles-');
   const server = net.createServer((c) => {
-    c.on('data', (chunk) => {
-      for (const line of chunk.toString('utf8').split('\n')) {
-        if (!line.trim()) continue;
-        const req = JSON.parse(line) as { id: number; action: string };
-        if (req.action === 'hostPing') {
-          c.write(JSON.stringify({ id: req.id, success: true, result: { pong: true, pid: 111, uptimeMs: 1000, chromeConnected: true, lastChromeMessageAt: null, pendingRequests: 0 } }) + '\n');
-        } else if (req.action === 'hostStatus') {
-          c.write(JSON.stringify({ id: req.id, success: true, result: { profiles: [{ profileId: 'prof_a', role: 'leader', pid: 111 }, { profileId: 'prof_b', role: 'peer', pid: 222 }] } }) + '\n');
-        }
+    c.on('error', () => {});
+    attachPqcFakeServer(c, wdPqcCfg!, (req, res) => {
+      if (req.action === 'hostPing') {
+        res.sendEncrypted({ id: req.id, success: true, result: { pong: true, pid: 111, uptimeMs: 1000, chromeConnected: true, lastChromeMessageAt: null, pendingRequests: 0 } });
+      } else if (req.action === 'hostStatus') {
+        res.sendEncrypted({ id: req.id, success: true, result: { profiles: [{ profileId: 'prof_a', role: 'leader', pid: 111 }, { profileId: 'prof_b', role: 'peer', pid: 222 }] } });
       }
     });
   });
@@ -627,6 +664,51 @@ test('formatReport and runCli surface connected multi-profile topology', async (
     server.close();
     if (original === undefined) delete process.env.CHROME_CONTROLLER_SOCKET;
     else process.env.CHROME_CONTROLLER_SOCKET = original;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('probeHost fails closed on plaintext response under Cnsa2Strict and blocks compat downgrade when pinned', async () => {
+  const { dir, socket } = tmpSocket('wd-plaintext-reject-');
+  const server = net.createServer((c) => {
+    c.on('error', () => {});
+    c.once('data', () => {
+      if (!c.destroyed && c.writable) {
+        c.write(JSON.stringify({ id: 1, success: true, result: { pong: true, pid: 999 } }) + '\n');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socket, resolve));
+  const prevPolicy = process.env.CHROME_CONTROLLER_IPC_POLICY;
+  const prevPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  try {
+    const strictRes = await probeHost(socket, 1000);
+    assert.strictEqual(strictRes.state, 'wedged');
+    assert.match(strictRes.detail, /CNSA 2\.0 handshake/);
+
+    // Attempting explicit compat downgrade while pinned must still fail closed.
+    process.env.CHROME_CONTROLLER_IPC_POLICY = 'compatibility-local-unix';
+    const downgradedRes = await probeHost(socket, 1000);
+    assert.strictEqual(downgradedRes.state, 'wedged');
+    assert.match(downgradedRes.detail, /PQC IPC configuration failed/);
+
+    // Explicit compat works only on an unpinned PQC dir.
+    const compatDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wd-compat-dir-'));
+    fs.chmodSync(compatDir, 0o700);
+    try {
+      process.env.CHROME_CONTROLLER_PQC_DIR = compatDir;
+      const compatRes = await probeHost(socket, 1000);
+      assert.strictEqual(compatRes.state, 'alive');
+      assert.strictEqual(compatRes.pid, 999);
+    } finally {
+      fs.rmSync(compatDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevPolicy === undefined) delete process.env.CHROME_CONTROLLER_IPC_POLICY;
+    else process.env.CHROME_CONTROLLER_IPC_POLICY = prevPolicy;
+    if (prevPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+    else process.env.CHROME_CONTROLLER_PQC_DIR = prevPqcDir;
+    server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
