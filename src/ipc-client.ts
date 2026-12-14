@@ -5,7 +5,14 @@
  * relay. Used by the Pi extension (index.ts) and the MCP server (mcp.ts).
  */
 
+import fs from 'node:fs';
 import net from 'node:net';
+import {
+  loadPqcClientConfig,
+  PqcError,
+  PqcIpcClientSession,
+  type PqcClientConfig,
+} from './pqc-ipc.js';
 
 /**
  * Why an IPC round-trip failed. Only `unavailable` means the request never
@@ -64,16 +71,44 @@ export function sendIpcRequest(
   signal?.throwIfAborted();
   // Serialize before connecting so a bad payload rejects instead of throwing
   // from inside the connect callback.
-  const line = JSON.stringify(payload) + '\n';
+  const serializedPayload = JSON.stringify(payload);
+  const pqcCfg: PqcClientConfig = loadPqcClientConfig();
+
+  if (process.platform !== 'win32') {
+    try {
+      const stats = fs.lstatSync(socketPath);
+      if (stats.isSymbolicLink()) {
+        pqcCfg.clientAuthKp?.destroy();
+        return Promise.reject(
+          new IpcError('protocol', `refused symlinked IPC socket at ${socketPath}`),
+        );
+      }
+      if (typeof process.getuid === 'function' && stats.uid !== process.getuid()) {
+        pqcCfg.clientAuthKp?.destroy();
+        return Promise.reject(
+          new IpcError('protocol', `refused IPC socket owned by another user at ${socketPath}`),
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        pqcCfg.clientAuthKp?.destroy();
+        return Promise.reject(new IpcError('unavailable', (err as Error).message));
+      }
+    }
+  }
 
   return new Promise((resolve, reject) => {
     let connected = false;
     let settled = false;
+    let session: PqcIpcClientSession | null = null;
     const settle = (outcome: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      session?.destroy();
+      session = null;
+      pqcCfg.clientAuthKp?.destroy();
       outcome();
     };
     const fail = (error: Error) => settle(() => {
@@ -86,7 +121,21 @@ export function sendIpcRequest(
     // string as a TCP port.
     const client = net.connect({ path: socketPath }, () => {
       connected = true;
-      client.write(line);
+      if (pqcCfg.policy === 'compatibility_local_unix') {
+        client.write(serializedPayload + '\n');
+        return;
+      }
+      try {
+        session = new PqcIpcClientSession(pqcCfg);
+        const clientHello = session.startHandshake();
+        client.write(JSON.stringify(clientHello) + '\n');
+      } catch (err) {
+        fail(
+          err instanceof PqcError
+            ? new IpcError('protocol', `CNSA 2.0 handshake initialization failed (${err.message})`)
+            : new IpcError('protocol', `IPC client initialization failed (${(err as Error).message})`),
+        );
+      }
     });
     // Decode as a stream: a multi-byte character split across two reads
     // would otherwise be turned into replacement characters.
@@ -98,17 +147,11 @@ export function sendIpcRequest(
     // Look for the newline only in each new chunk: rescanning the whole
     // buffer is quadratic, and a multi-megabyte answer (video frames) would
     // then take long enough to be reported as a wedged host.
-    const chunks: string[] = [];
-    client.on('data', (chunk: string) => {
-      const newline = chunk.indexOf('\n');
-      if (newline < 0) {
-        chunks.push(chunk);
-        return;
-      }
-      chunks.push(chunk.slice(0, newline));
+    let chunks: string[] = [];
+    const handleLine = (line: string) => {
       let parsed: unknown;
       try {
-        parsed = JSON.parse(chunks.join(''));
+        parsed = JSON.parse(line);
       } catch {
         fail(new IpcError('protocol', 'returned an unparseable response'));
         return;
@@ -117,10 +160,62 @@ export function sendIpcRequest(
         fail(new IpcError('protocol', 'returned a malformed response that is not a JSON object'));
         return;
       }
-      settle(() => {
-        client.end();
-        resolve(parsed as IpcResponse);
-      });
+      if (!session) {
+        settle(() => {
+          client.end();
+          resolve(parsed as IpcResponse);
+        });
+        return;
+      }
+      if (!session.isAuthenticated) {
+        try {
+          const finish = session.processServerHello(parsed);
+          client.write(JSON.stringify(finish) + '\n');
+          client.write(session.encryptOutgoingFrameLine(payload));
+        } catch (err) {
+          fail(
+            new IpcError(
+              'protocol',
+              err instanceof PqcError
+                ? err.message
+                : `CNSA 2.0 handshake failed (${(err as Error).message})`,
+            ),
+          );
+        }
+        return;
+      }
+      try {
+        const decrypted = session.decryptIncomingFrame(parsed);
+        settle(() => {
+          client.end();
+          resolve(decrypted as IpcResponse);
+        });
+      } catch (err) {
+        fail(
+          new IpcError(
+            'protocol',
+            err instanceof PqcError
+              ? err.message
+              : `CNSA 2.0 frame decryption failed (${(err as Error).message})`,
+          ),
+        );
+      }
+    };
+
+    client.on('data', (chunk: string) => {
+      let offset = 0;
+      while (!settled) {
+        const newline = chunk.indexOf('\n', offset);
+        if (newline < 0) {
+          if (offset < chunk.length) chunks.push(offset === 0 ? chunk : chunk.slice(offset));
+          return;
+        }
+        chunks.push(chunk.slice(offset, newline));
+        const line = chunks.join('');
+        chunks = [];
+        offset = newline + 1;
+        handleLine(line);
+      }
     });
 
     client.on('error', (err) => {

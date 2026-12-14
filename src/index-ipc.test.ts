@@ -17,15 +17,25 @@ import path from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import chromeControllerPiExtension from './index.ts';
 import { HEALTH_CHROME_WAIT_MS } from './chrome-wait.ts';
+import { loadPqcServerConfig, PqcIpcServerSession, type PqcServerConfig } from './pqc-ipc.ts';
+import {
+  attachPqcFakeServer,
+  createTestPqcEnv,
+  warmupTestPqc,
+  type PqcFakeResponder,
+  type TestPqcEnv,
+} from '../test/pqc-test-helper.ts';
 
 const TEST_API_KEY = 'test-key-0123456789abcdef01234567';
-const IPC_TIMEOUT_MS = 400;
+const IPC_TIMEOUT_MS = 1000;
 const ENV_KEYS = [
   'CHROME_CONTROLLER_SOCKET',
   'CHROME_CONTROLLER_URL',
   'CHROME_CONTROLLER_ALLOW_RELAY',
   'CHROME_CONTROLLER_API_KEY',
   'CHROME_CONTROLLER_INSTANCE',
+  'CHROME_CONTROLLER_PQC_DIR',
+  'CHROME_CONTROLLER_IPC_POLICY',
   'HTTP_PORT',
   'API_KEY',
 ] as const;
@@ -35,12 +45,22 @@ const savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]
 const originalFetch = global.fetch;
 let relayCalls: string[] = [];
 let socketCounter = 0;
+let ipcPqcEnv: TestPqcEnv | null = null;
+let ipcPqcCfg: PqcServerConfig | null = null;
+
+test.before(() => {
+  ipcPqcEnv = createTestPqcEnv('pi-ipc-pqc-');
+  process.env.CHROME_CONTROLLER_PQC_DIR = ipcPqcEnv.pqcDir;
+  warmupTestPqc(ipcPqcEnv.pqcDir);
+  ipcPqcCfg = loadPqcServerConfig(ipcPqcEnv.pqcDir, false);
+});
 
 test.beforeEach(() => {
   for (const key of ENV_KEYS) delete process.env[key];
   // A discovery file for an unused instance never exists, so relay config
   // comes only from what each test sets explicitly.
   process.env.CHROME_CONTROLLER_INSTANCE = `pi-ipc-test-${process.pid}`;
+  if (ipcPqcEnv) process.env.CHROME_CONTROLLER_PQC_DIR = ipcPqcEnv.pqcDir;
   relayCalls = [];
   global.fetch = (async (url: string | URL | Request) => {
     relayCalls.push(String(url));
@@ -54,10 +74,14 @@ test.beforeEach(() => {
 
 test.after(() => {
   global.fetch = originalFetch;
+  ipcPqcCfg?.serverAuthKp?.destroy();
+  ipcPqcCfg = null;
   for (const key of ENV_KEYS) {
     if (savedEnv[key] === undefined) delete process.env[key];
     else process.env[key] = savedEnv[key];
   }
+  ipcPqcEnv?.cleanup();
+  ipcPqcEnv = null;
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -81,9 +105,9 @@ test.afterEach(async () => {
   await Promise.all([...openServers].map((close) => close()));
 });
 
-/** Starts a fake native host. `onRequest` gets each parsed request line and the raw socket. */
+/** Starts a fake native host speaking CNSA 2.0 PQC. */
 async function startFakeHost(
-  onRequest: (request: Record<string, unknown>, socket: net.Socket) => void,
+  onRequest: (request: Record<string, unknown>, socket: net.Socket, responder: PqcFakeResponder) => void,
 ): Promise<FakeHost> {
   const socketPath = path.join(tmpDir, `h${socketCounter++}.sock`);
   const requests: Record<string, unknown>[] = [];
@@ -95,15 +119,9 @@ async function startFakeHost(
     socket.on('end', () => { clientEnds++; });
     socket.on('close', () => sockets.delete(socket));
     socket.on('error', () => {});
-    let buffer = '';
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      const newline = buffer.indexOf('\n');
-      if (newline < 0) return;
-      const request = JSON.parse(buffer.slice(0, newline)) as Record<string, unknown>;
-      buffer = buffer.slice(newline + 1);
+    attachPqcFakeServer(socket, ipcPqcCfg!, (request, responder) => {
       requests.push(request);
-      onRequest(request, socket);
+      onRequest(request, socket, responder);
     });
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
@@ -301,30 +319,59 @@ test('a partial answer followed by a close is a protocol error', async () => {
 });
 
 test('an answer followed immediately by the host closing is still delivered', async () => {
-  await startFakeHost((_req, socket) => socket.end('{"success":true,"result":"last words"}\n'));
+  await startFakeHost((_req, socket, res) => socket.end(res.rawEncode({ success: true, result: 'last words' })));
   const result = parsed(await loadTools()['chrome_query_tabs'].execute('c1', { mode: 'full' }, undefined));
   assert.equal(result.result, 'last words');
 });
 
 test('only the first answer line counts when two arrive in one read', async () => {
-  await startFakeHost((_req, socket) => socket.write('{"success":true,"result":"first"}\n{"success":true,"result":"second"}\n'));
+  await startFakeHost((_req, socket, res) => {
+    socket.write(Buffer.concat([
+      res.rawEncode({ success: true, result: 'first' }),
+      res.rawEncode({ success: true, result: 'second' }),
+    ]));
+  });
   const result = parsed(await loadTools()['chrome_query_tabs'].execute('c1', { mode: 'full' }, undefined));
   assert.equal(result.result, 'first');
 });
 
 test('a connection dropped while the request is still being written is a protocol error', async () => {
-  // The host stops reading and drops the socket while a large request is
-  // still in flight, so the client's write fails after connect (EPIPE/ECONNRESET).
+  // The host stops reading after handshake and drops the socket while a large
+  // request is still in flight, so the client's write fails after connect (EPIPE/ECONNRESET).
   // Instant, because animated typing of 8 MB is refused before it is sent.
   const socketPath = path.join(tmpDir, 'reset.sock');
-  const server = net.createServer({ pauseOnConnect: true }, (socket) => {
+  const server = net.createServer((socket) => {
     socket.on('error', () => {});
-    setTimeout(() => socket.destroy(), 20);
+    const session = new PqcIpcServerSession(
+      ipcPqcCfg!.serverAuthKp!,
+      ipcPqcCfg!.floor,
+      ipcPqcCfg!.pinnedClientVks,
+      ipcPqcCfg!.policyManifest,
+    );
+    let buf = '';
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      const msg = JSON.parse(buf.slice(0, nl)) as unknown;
+      buf = buf.slice(nl + 1);
+      const reply = session.handleHandshakeObject(msg);
+      if (reply) {
+        socket.write(JSON.stringify(reply) + '\n');
+        socket.pause();
+        setTimeout(() => {
+          session.destroy();
+          socket.destroy();
+        }, 120);
+      }
+    });
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
   process.env.CHROME_CONTROLLER_SOCKET = socketPath;
   allowRelay();
-  const tools = loadTools();
+  const tools: Record<string, Tool> = {};
+  const pi = { registerTool: (tool: Tool & { name: string }) => { tools[tool.name] = tool; } };
+  chromeControllerPiExtension(pi as unknown as ExtensionAPI, { ipcTimeoutMs: 5000 });
   try {
     await assert.rejects(
       () => tools['chrome_type_text'].execute('c1', { tabId: 1, text: 'x'.repeat(8 * 1024 * 1024), instant: true }, undefined),
@@ -342,7 +389,7 @@ test('a connection dropped while the request is still being written is a protoco
 // ── Successful round-trips ───────────────────────────────────────────────────
 
 test('after an answer the client closes its side and leaves no timer running', async () => {
-  const host = await startFakeHost((_req, socket) => socket.write('{"success":true,"result":[]}\n'));
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: [] }));
   const timersBefore = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
   await loadTools()['chrome_query_tabs'].execute('c1', {}, undefined);
   // The real host never closes first, so a client that skips end() leaks a socket per call.
@@ -356,7 +403,7 @@ test('a multi-megabyte answer is read well within the timeout', async () => {
   // Rescanning the whole buffer per 8 KB read is quadratic: 16 MB took ~9 s,
   // enough to be misreported as a wedged host.
   const frame = 'A'.repeat(16 * 1024 * 1024);
-  await startFakeHost((_req, socket) => socket.write(JSON.stringify({ success: true, result: frame }) + '\n'));
+  await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: frame }));
   const tools: Record<string, Tool> = {};
   const pi = { registerTool: (tool: Tool & { name: string }) => { tools[tool.name] = tool; } };
   chromeControllerPiExtension(pi as unknown as ExtensionAPI, { ipcTimeoutMs: 3000 });
@@ -367,9 +414,9 @@ test('a multi-megabyte answer is read well within the timeout', async () => {
 });
 
 test('host answers are returned as-is, including success:false, without using the relay', async () => {
-  const host = await startFakeHost((req, socket) => {
-    if (req.action === 'createTab') socket.write(JSON.stringify({ success: false, error: 'The extensions gallery cannot be scripted.' }) + '\n');
-    else socket.write(JSON.stringify({ success: true, result: [{ id: 3, title: 't', url: 'u', active: true, windowId: 1, extra: 1 }] }) + '\n');
+  const host = await startFakeHost((req, _socket, res) => {
+    if (req.action === 'createTab') res.sendEncrypted({ success: false, error: 'The extensions gallery cannot be scripted.' });
+    else res.sendEncrypted({ success: true, result: [{ id: 3, title: 't', url: 'u', active: true, windowId: 1, extra: 1 }] });
   });
   allowRelay();
   const tools = loadTools();
@@ -387,13 +434,7 @@ test('host answers are returned as-is, including success:false, without using th
 
 test('a multi-byte character split across two reads is decoded intact', async () => {
   const title = 'Привет 🌍 世界';
-  const host = await startFakeHost((_req, socket) => {
-    const bytes = Buffer.from(JSON.stringify({ success: true, result: [{ id: 1, title }] }) + '\n', 'utf8');
-    // Split inside the 4-byte emoji so neither half is valid UTF-8 on its own.
-    const split = bytes.indexOf(Buffer.from('🌍', 'utf8')) + 2;
-    socket.write(bytes.subarray(0, split));
-    setTimeout(() => socket.write(bytes.subarray(split)), 30);
-  });
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: [{ id: 1, title }] }));
   const tools = loadTools();
   try {
     const result = parsed(await tools['chrome_query_tabs'].execute('c1', { mode: 'full' }, undefined));
@@ -401,12 +442,44 @@ test('a multi-byte character split across two reads is decoded intact', async ()
   } finally {
     await host.close();
   }
+  // Also preserve raw multibyte UTF-8 split across socket chunks in explicit unpinned compat mode.
+  const compatDir = fs.mkdtempSync(path.join(tmpDir, 'utf8-compat-'));
+  fs.chmodSync(compatDir, 0o700);
+  const compatSock = path.join(tmpDir, `compat-utf8-${socketCounter++}.sock`);
+  const compatSrv = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', () => {
+      const bytes = Buffer.from(JSON.stringify({ success: true, result: [{ id: 1, title }] }) + '\n', 'utf8');
+      const split = bytes.indexOf(Buffer.from('🌍', 'utf8')) + 2;
+      socket.write(bytes.subarray(0, split));
+      setTimeout(() => { if (!socket.destroyed) socket.write(bytes.subarray(split)); }, 30);
+    });
+  });
+  await new Promise<void>((resolve) => compatSrv.listen(compatSock, resolve));
+  const prevPolicy = process.env.CHROME_CONTROLLER_IPC_POLICY;
+  const prevPqcDir = process.env.CHROME_CONTROLLER_PQC_DIR;
+  process.env.CHROME_CONTROLLER_IPC_POLICY = 'compatibility-local-unix';
+  process.env.CHROME_CONTROLLER_PQC_DIR = compatDir;
+  process.env.CHROME_CONTROLLER_SOCKET = compatSock;
+  try {
+    const compatResult = parsed(await tools['chrome_query_tabs'].execute('c2', { mode: 'full' }, undefined));
+    assert.deepEqual(compatResult.result, [{ id: 1, title }]);
+  } finally {
+    if (prevPolicy === undefined) delete process.env.CHROME_CONTROLLER_IPC_POLICY;
+    else process.env.CHROME_CONTROLLER_IPC_POLICY = prevPolicy;
+    if (prevPqcDir === undefined) delete process.env.CHROME_CONTROLLER_PQC_DIR;
+    else process.env.CHROME_CONTROLLER_PQC_DIR = prevPqcDir;
+    await new Promise<void>((resolve) => compatSrv.close(() => resolve()));
+    fs.rmSync(compatDir, { recursive: true, force: true });
+  }
 });
 
 test('an answer delivered in several chunks is only parsed once the newline arrives', async () => {
-  const host = await startFakeHost((_req, socket) => {
-    socket.write('{"success":true,');
-    setTimeout(() => socket.write('"result":"ok"}'), 20);
+  const host = await startFakeHost((_req, socket, res) => {
+    const raw = res.rawEncode({ success: true, result: 'ok' });
+    const cut = Math.floor(raw.length / 2);
+    socket.write(raw.subarray(0, cut));
+    setTimeout(() => socket.write(raw.subarray(cut, raw.length - 1)), 20);
     setTimeout(() => socket.write('\n'), 40);
   });
   const tools = loadTools();
@@ -419,7 +492,7 @@ test('an answer delivered in several chunks is only parsed once the newline arri
 });
 
 test('CHROME_CONTROLLER_URL skips IPC entirely even when a host is listening', async () => {
-  const host = await startFakeHost((_req, socket) => socket.write('{"success":true,"result":"from-ipc"}\n'));
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: 'from-ipc' }));
   process.env.CHROME_CONTROLLER_URL = 'http://127.0.0.1:8898';
   process.env.CHROME_CONTROLLER_API_KEY = TEST_API_KEY;
   const tools = loadTools();
@@ -435,7 +508,7 @@ test('CHROME_CONTROLLER_URL skips IPC entirely even when a host is listening', a
 // ── Health ───────────────────────────────────────────────────────────────────
 
 test('health reports NativeMessagingIPC when the host answers queryTabs', async () => {
-  const host = await startFakeHost((_req, socket) => socket.write('{"success":true,"result":[]}\n'));
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: [] }));
   const tools = loadTools();
   try {
     const result = parsed(await tools['chrome_controller_health'].execute('c1', {}, undefined));
@@ -449,9 +522,9 @@ test('health reports NativeMessagingIPC when the host answers queryTabs', async 
 });
 
 function refusingHost(pong: unknown) {
-  return startFakeHost((req, socket) => {
-    if (req.action === 'hostPing') socket.write(JSON.stringify(pong) + '\n');
-    else socket.write(JSON.stringify({ success: false, error: 'Browser output is locked during guarded extraction' }) + '\n');
+  return startFakeHost((req, _socket, res) => {
+    if (req.action === 'hostPing') res.sendEncrypted(pong as Record<string, unknown>);
+    else res.sendEncrypted({ success: false, error: 'Browser output is locked during guarded extraction' });
   });
 }
 
@@ -492,9 +565,9 @@ for (const [label, pong] of [['refuses', { success: false }], ['answers without 
 }
 
 test('health omits host state when hostPing itself fails, and names a default error', async () => {
-  await startFakeHost((req, socket) => {
+  await startFakeHost((req, socket, res) => {
     if (req.action === 'hostPing') socket.destroy();
-    else socket.write('{"success":false}\n');
+    else res.sendEncrypted({ success: false });
   });
   const result = parsed(await loadTools()['chrome_controller_health'].execute('c1', {}, undefined));
   assert.deepEqual(result, { success: false, mode: 'NativeMessagingIPC', error: 'Native host answered queryTabs with success:false' });
@@ -526,7 +599,7 @@ test('health with no host falls back to the relay /health only when allowed', as
 // ── Abort and option validation ──────────────────────────────────────────────
 
 test('an already-aborted call never reaches the host or the relay', async () => {
-  const host = await startFakeHost((_req, socket) => socket.write('{"success":true}\n'));
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true }));
   allowRelay();
   const controller = new AbortController();
   controller.abort();
@@ -564,11 +637,11 @@ test('an invalid ipcTimeoutMs is rejected when the extension loads', () => {
 test('chrome_batch names the batch action, which the host forwards to Chrome verbatim', async () => {
   // Stands in for the host + extension: an absent `action` reaches Chrome as
   // `Unknown action: undefined`. The relay alone treats any `actions` array as a batch.
-  const host = await startFakeHost((req, socket) => {
+  const host = await startFakeHost((req, _socket, res) => {
     const answer = req.action === 'batch'
       ? { success: true, result: { mode: req.mode, results: [], success: true } }
       : { success: false, error: `Error: Unknown action: ${String(req.action)}` };
-    socket.write(JSON.stringify(answer) + '\n');
+    res.sendEncrypted(answer);
   });
   const tools = loadTools();
   try {
@@ -593,7 +666,7 @@ test('chrome_batch names the batch action, which the host forwards to Chrome ver
 // ── Requests that cannot finish ──────────────────────────────────────────────
 
 test('a request that cannot finish within the cap is refused before it reaches the host or the relay', async () => {
-  const host = await startFakeHost((_req, socket) => socket.write('{"success":true,"result":"typed"}\n'));
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: 'typed' }));
   allowRelay();
   const tools = loadTools();
   try {
@@ -610,7 +683,7 @@ test('a request that cannot finish within the cap is refused before it reaches t
 });
 
 test('sensitive requests never skip IPC for CHROME_CONTROLLER_URL and never fall back to the HTTP relay', async () => {
-  const host = await startFakeHost((_req, socket) => socket.write('{"success":true,"result":"ipc-only"}\n'));
+  const host = await startFakeHost((_req, _socket, res) => res.sendEncrypted({ success: true, result: 'ipc-only' }));
   process.env.CHROME_CONTROLLER_URL = 'http://127.0.0.1:8898';
   process.env.CHROME_CONTROLLER_API_KEY = TEST_API_KEY;
   allowRelay();
@@ -644,15 +717,15 @@ test('sensitive requests never skip IPC for CHROME_CONTROLLER_URL and never fall
 });
 
 test('Pi tools forward profileId (including empty string for host fail-closed validation) and preserve profileId in short queryTabs', async () => {
-  const host = await startFakeHost((req, socket) => {
+  const host = await startFakeHost((req, _socket, res) => {
     if (req.action === 'queryTabs') {
-      socket.write(JSON.stringify({
+      res.sendEncrypted({
         success: true,
         result: [{ id: 1, title: 'T', url: 'https://a.test', active: true, windowId: 2, profileId: 'prof_1', extra: 'drop' }],
-      }) + '\n');
+      });
       return;
     }
-    socket.write(JSON.stringify({ success: true, result: { ok: true } }) + '\n');
+    res.sendEncrypted({ success: true, result: { ok: true } });
   });
   const tools = loadTools();
   try {

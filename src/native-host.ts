@@ -15,6 +15,14 @@ import {
   PROFILE_PROBE_WAIT_MS,
 } from './chrome-wait.js';
 import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
+import {
+  loadPqcClientConfig,
+  loadPqcServerConfig,
+  PqcIpcClientSession,
+  PqcIpcServerSession,
+  type PqcClientConfig,
+  type PqcServerConfig,
+} from './pqc-ipc.js';
 
 export function getSocketPath(): string {
   if (process.platform === 'win32') {
@@ -282,7 +290,21 @@ interface PeerConnection {
   extensionId: string | null;
   startedAt: number;
   socket: net.Socket;
+  pqcSession: PqcIpcServerSession | null;
   pending: Map<number, PendingPeerRequest>;
+}
+
+function writeIpcJson(
+  socket: net.Socket,
+  session: PqcIpcServerSession | PqcIpcClientSession | null,
+  payload: Record<string, unknown>,
+): void {
+  if (socket.destroyed || !socket.writable) return;
+  if (session) {
+    socket.write(session.encryptOutgoingFrameLine(payload));
+  } else {
+    socket.write(JSON.stringify(payload) + '\n');
+  }
 }
 
 type TargetRef =
@@ -474,15 +496,26 @@ export class NativeMessagingHost {
   private peerConnIdCounter = 1;
   private peerRequestIdCounter = 1;
   private leaderSocket: net.Socket | null = null;
+  private leaderPqcSession: PqcIpcClientSession | null = null;
+  private leaderPqcClientCfg: PqcClientConfig | null = null;
   private connectingLeaderSocket: net.Socket | null = null;
   private handshakeTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
+  private readonly pqcDir?: string;
+  private readonly autoProvisionPqc: boolean;
+  private pqcServerConfig: PqcServerConfig | null = null;
   public readonly startedAt = Date.now();
   public readonly ready: Promise<void>;
 
-  constructor(customSocketPath?: string) {
+  constructor(customSocketPath?: string, options?: { pqcDir?: string }) {
     this.socketPath = customSocketPath || getSocketPath();
+    this.pqcDir = options?.pqcDir;
+    this.autoProvisionPqc =
+      customSocketPath === undefined &&
+      !process.env.CHROME_CONTROLLER_SOCKET &&
+      !process.env.CHROME_CONTROLLER_PQC_DIR &&
+      !options?.pqcDir;
     this.setupStdio();
     this.ready = this.setupIpcOrJoinLeader();
   }
@@ -601,11 +634,11 @@ export class NativeMessagingHost {
         this.extensionId = msg.extensionId;
       }
       if (this.role === 'peer' && this.leaderSocket && !this.leaderSocket.destroyed && this.leaderSocket.writable) {
-        this.leaderSocket.write(JSON.stringify({
+        writeIpcJson(this.leaderSocket, this.leaderPqcSession, {
           type: 'peerUpdate',
           profileId: this.profileId,
           extensionId: this.extensionId,
-        }) + '\n');
+        });
       }
       return;
     }
@@ -1023,12 +1056,12 @@ export class NativeMessagingHost {
       });
 
       try {
-        peer.socket.write(JSON.stringify({
+        writeIpcJson(peer.socket, peer.pqcSession, {
           type: 'peerRequest',
           requestId,
           action,
           params,
-        }) + '\n');
+        });
       } catch (err) {
         clearTimeout(timer);
         peer.pending.delete(requestId);
@@ -1650,16 +1683,20 @@ export class NativeMessagingHost {
       reject(new Error(reason));
     }
     peer.pending.clear();
+    peer.pqcSession?.destroy();
+    peer.pqcSession = null;
     if (!peer.socket.destroyed) {
       peer.socket.destroy();
     }
   }
 
-  private acceptPeerRegistration(client: net.Socket, req: Record<string, unknown>): PeerConnection | null {
+  private acceptPeerRegistration(
+    client: net.Socket,
+    req: Record<string, unknown>,
+    pqcSession: PqcIpcServerSession | null = null,
+  ): PeerConnection | null {
     const writeLine = (payload: Record<string, unknown>) => {
-      if (!client.destroyed && client.writable) {
-        client.write(JSON.stringify(payload) + '\n');
-      }
+      writeIpcJson(client, pqcSession, payload);
     };
     const requestedProfileId = typeof req.profileId === 'string' && PROFILE_ID_PATTERN.test(req.profileId)
       ? req.profileId
@@ -1700,6 +1737,7 @@ export class NativeMessagingHost {
       extensionId,
       startedAt,
       socket: client,
+      pqcSession,
       pending: new Map(),
     };
     this.peers.set(peer.connId, peer);
@@ -1721,13 +1759,11 @@ export class NativeMessagingHost {
     if (frame.type === 'peerUpdate') {
       if (typeof frame.profileId === 'string' && PROFILE_ID_PATTERN.test(frame.profileId)) {
         if (frame.profileId === this.profileId) {
-          if (!peer.socket.destroyed && peer.socket.writable) {
-            peer.socket.write(JSON.stringify({
-              type: 'peerRejected',
-              success: false,
-              error: 'Peer profileId conflicts with leader profileId',
-            }) + '\n');
-          }
+          writeIpcJson(peer.socket, peer.pqcSession, {
+            type: 'peerRejected',
+            success: false,
+            error: 'Peer profileId conflicts with leader profileId',
+          });
           this.closePeer(peer, `Peer ${frame.profileId} conflicts with leader profileId`);
           return;
         }
@@ -1756,11 +1792,13 @@ export class NativeMessagingHost {
     }
   }
 
-  private async handleExternalIpcRequest(client: net.Socket, req: Record<string, unknown>): Promise<void> {
+  private async handleExternalIpcRequest(
+    client: net.Socket,
+    req: Record<string, unknown>,
+    pqcSession: PqcIpcServerSession | null = null,
+  ): Promise<void> {
     const writeLine = (payload: Record<string, unknown>) => {
-      if (!client.destroyed && client.writable) {
-        client.write(JSON.stringify(payload) + '\n');
-      }
+      writeIpcJson(client, pqcSession, payload);
     };
     const { action, id, ...params } = req;
     if (typeof action !== 'string' || !action.trim()) {
@@ -1788,11 +1826,10 @@ export class NativeMessagingHost {
     requestId: unknown,
     action: unknown,
     params: Record<string, unknown>,
+    pqcSession: PqcIpcClientSession | null = null,
   ): Promise<void> {
     const writeReply = (payload: Record<string, unknown>) => {
-      if (!socket.destroyed && socket.writable) {
-        socket.write(JSON.stringify({ type: 'peerResponse', requestId, ...payload }) + '\n');
-      }
+      writeIpcJson(socket, pqcSession, { type: 'peerResponse', requestId, ...payload });
     };
     if (typeof action !== 'string' || !action.trim()) {
       writeReply({ success: false, error: 'Peer request requires a non-empty string action' });
@@ -1834,10 +1871,17 @@ export class NativeMessagingHost {
       return Promise.reject(new Error('Native Host IPC startup was cancelled before joining leader'));
     }
     const socketPath = this.socketPath;
+    let pqcClientCfg: PqcClientConfig;
+    try {
+      pqcClientCfg = loadPqcClientConfig(this.pqcDir);
+    } catch (err) {
+      return Promise.reject(err);
+    }
 
     return new Promise<void>((resolve, reject) => {
       let registered = false;
       let settled = false;
+      let pqcSession: PqcIpcClientSession | null = null;
       const sock = net.connect({ path: socketPath });
       this.connectingLeaderSocket = sock;
       const sentProfileId = this.profileId;
@@ -1853,10 +1897,24 @@ export class NativeMessagingHost {
         }
       };
 
+      const cleanupPqc = () => {
+        pqcSession?.destroy();
+        pqcSession = null;
+        if (this.leaderPqcSession) {
+          this.leaderPqcSession.destroy();
+          this.leaderPqcSession = null;
+        }
+        pqcClientCfg.clientAuthKp?.destroy();
+        if (this.leaderPqcClientCfg === pqcClientCfg) {
+          this.leaderPqcClientCfg = null;
+        }
+      };
+
       const finishReject = (error: Error) => {
         if (settled) return;
         settled = true;
         clearHandshake();
+        cleanupPqc();
         if (!sock.destroyed) sock.destroy();
         reject(error);
       };
@@ -1876,47 +1934,86 @@ export class NativeMessagingHost {
       }
       this.handshakeTimer = handshakeTimer;
 
-      sock.once('connect', () => {
-        if (this.closed) {
-          finishReject(new Error('Native Host IPC startup was cancelled before peer registration'));
-          return;
-        }
-        sock.write(JSON.stringify({
+      const sendRegistration = () => {
+        writeIpcJson(sock, pqcSession, {
           action: '__registerPeer',
           profileId: this.profileId,
           pid: process.pid,
           extensionId: this.extensionId,
           startedAt: this.startedAt,
-        }) + '\n');
+        });
+      };
+
+      sock.once('connect', () => {
+        if (this.closed) {
+          finishReject(new Error('Native Host IPC startup was cancelled before peer registration'));
+          return;
+        }
+        if (pqcClientCfg.policy === 'compatibility_local_unix') {
+          sendRegistration();
+          return;
+        }
+        try {
+          pqcSession = new PqcIpcClientSession(pqcClientCfg);
+          sock.write(JSON.stringify(pqcSession.startHandshake()) + '\n');
+        } catch (err) {
+          finishReject(new Error(`Native Host socket is already active (${(err as Error).message}): ${socketPath}`));
+        }
       });
 
       attachLineReader(
         sock,
         (parsed) => {
+          let message = parsed;
+          if (pqcSession) {
+            if (!pqcSession.isAuthenticated) {
+              try {
+                const finishMsg = pqcSession.processServerHello(parsed);
+                sock.write(JSON.stringify(finishMsg) + '\n');
+                sendRegistration();
+              } catch (err) {
+                finishReject(new Error(`Native Host socket is already active (${(err as Error).message}): ${socketPath}`));
+              }
+              return;
+            }
+            try {
+              message = pqcSession.decryptIncomingFrame(parsed);
+            } catch (err) {
+              if (!registered) {
+                finishReject(new Error(`Native Host socket is already active (${(err as Error).message}): ${socketPath}`));
+              } else {
+                sock.destroy(err instanceof Error ? err : new Error(String(err)));
+              }
+              return;
+            }
+          }
+
           if (!registered) {
-            if (parsed.type === 'peerRegistered') {
+            if (message.type === 'peerRegistered') {
               registered = true;
               this.role = 'peer';
               this.leaderSocket = sock;
+              this.leaderPqcSession = pqcSession;
+              this.leaderPqcClientCfg = pqcClientCfg;
               this.reconnectAttempt = 0;
               if (this.profileId !== sentProfileId || this.extensionId !== sentExtensionId) {
-                sock.write(JSON.stringify({
+                writeIpcJson(sock, pqcSession, {
                   type: 'peerUpdate',
                   profileId: this.profileId,
                   extensionId: this.extensionId,
-                }) + '\n');
+                });
               }
               finishResolve();
               return;
             }
-            const errMsg = typeof parsed.error === 'string' ? parsed.error : 'unexpected registration response';
+            const errMsg = typeof message.error === 'string' ? message.error : 'unexpected registration response';
             finishReject(new Error(`Native Host socket is already active (${errMsg}): ${socketPath}`));
             return;
           }
 
-          if (parsed.type === 'peerRequest') {
-            const params = isPlainRecord(parsed.params) ? parsed.params : {};
-            void this.executePeerRequest(sock, parsed.requestId, parsed.action, params);
+          if (message.type === 'peerRequest') {
+            const params = isPlainRecord(message.params) ? message.params : {};
+            void this.executePeerRequest(sock, message.requestId, message.action, params, pqcSession);
           }
         },
         () => {
@@ -1937,6 +2034,7 @@ export class NativeMessagingHost {
           finishReject(new Error(`Native Host socket is already active and closed peer registration: ${socketPath}`));
           return;
         }
+        cleanupPqc();
         if (this.leaderSocket === sock) {
           this.leaderSocket = null;
         }
@@ -1949,6 +2047,9 @@ export class NativeMessagingHost {
 
   private async setupIpcOrJoinLeader(retryOnGoneLeader = true): Promise<void> {
     const socketPath = this.socketPath;
+    if (!this.pqcServerConfig) {
+      this.pqcServerConfig = loadPqcServerConfig(this.pqcDir, this.autoProvisionPqc);
+    }
     ensureSocketDir(socketPath);
     const mode = await prepareSocketPath(socketPath);
     if (this.closed) throw new Error('Native Host IPC startup was cancelled before binding');
@@ -1991,11 +2092,23 @@ export class NativeMessagingHost {
     if (this.closed) {
       return Promise.reject(new Error('Native Host IPC startup was cancelled before binding'));
     }
+    const serverCfg = this.pqcServerConfig ?? loadPqcServerConfig(this.pqcDir, this.autoProvisionPqc);
+    this.pqcServerConfig = serverCfg;
 
     const server = net.createServer((client) => {
       let peerConn: PeerConnection | null = null;
       let rejectedPeer = false;
-      const writeLine = (payload: Record<string, unknown>) => {
+      const pqcSession =
+        serverCfg.policy === 'cnsa2_strict'
+          ? new PqcIpcServerSession(
+              serverCfg.serverAuthKp!,
+              serverCfg.floor,
+              serverCfg.pinnedClientVks,
+              serverCfg.policyManifest,
+            )
+          : null;
+
+      const writePlainLine = (payload: Record<string, unknown>) => {
         if (!client.destroyed && client.writable) {
           client.write(JSON.stringify(payload) + '\n');
         }
@@ -2004,24 +2117,68 @@ export class NativeMessagingHost {
       client.on('error', (err) => {
         console.error('IPC client error:', err);
       });
+      if (pqcSession) {
+        client.once('close', () => {
+          pqcSession.destroy();
+        });
+      }
 
       attachLineReader(
         client,
         (parsed) => {
           if (rejectedPeer) return;
+          let message = parsed;
+          if (pqcSession) {
+            if (!pqcSession.isAuthenticated) {
+              try {
+                const reply = pqcSession.handleHandshakeObject(parsed);
+                if (reply) writePlainLine(reply);
+              } catch (err) {
+                rejectedPeer = true;
+                writePlainLine({ success: false, error: (err as Error).message });
+                client.end();
+                client.destroy();
+                pqcSession.destroy();
+              }
+              return;
+            }
+            try {
+              message = pqcSession.decryptIncomingFrame(parsed);
+            } catch (err) {
+              rejectedPeer = true;
+              client.destroy(err instanceof Error ? err : new Error(String(err)));
+              pqcSession.destroy();
+              return;
+            }
+          }
+
           if (peerConn) {
-            this.handlePeerControlFrame(peerConn, parsed);
+            this.handlePeerControlFrame(peerConn, message);
             return;
           }
-          if (parsed.action === '__registerPeer') {
-            peerConn = this.acceptPeerRegistration(client, parsed);
+          if (message.action === '__registerPeer') {
+            peerConn = this.acceptPeerRegistration(client, message, pqcSession);
             if (!peerConn) rejectedPeer = true;
             return;
           }
-          void this.handleExternalIpcRequest(client, parsed);
+          void this.handleExternalIpcRequest(client, message, pqcSession);
         },
         () => {
-          writeLine({ success: false, error: 'Invalid IPC JSON payload' });
+          if (pqcSession && !pqcSession.isAuthenticated) {
+            rejectedPeer = true;
+            writePlainLine({ success: false, error: 'Invalid IPC JSON payload' });
+            client.end();
+            client.destroy();
+            pqcSession.destroy();
+            return;
+          }
+          if (pqcSession) {
+            rejectedPeer = true;
+            client.destroy(new Error('Invalid encrypted IPC JSON payload'));
+            pqcSession.destroy();
+            return;
+          }
+          writePlainLine({ success: false, error: 'Invalid IPC JSON payload' });
         },
       );
     });
@@ -2129,6 +2286,12 @@ export class NativeMessagingHost {
       }
       this.leaderSocket = null;
     }
+    this.leaderPqcSession?.destroy();
+    this.leaderPqcSession = null;
+    this.leaderPqcClientCfg?.clientAuthKp?.destroy();
+    this.leaderPqcClientCfg = null;
+    this.pqcServerConfig?.serverAuthKp?.destroy();
+    this.pqcServerConfig = null;
     for (const peer of Array.from(this.peers.values())) {
       this.closePeer(peer, 'Native Messaging leader is closing');
     }
