@@ -1,0 +1,28 @@
+# 2026-12-15 — Eager MCP dependency loading caused 30s+ stdio startup timeouts under contention
+
+- **Status:** Resolved
+- **Task/context:** Investigating why `chrome-controller` occasionally took >30s (`CONNECT_TIMEOUT`, e.g. 37.6s on 2026-12-15) to complete its MCP `initialize` handshake when Claude Desktop restarted many sessions simultaneously, even though isolated single/12-way starts on an idle machine took ~0.5–1.3s.
+- **Unexpected observation or failure:** Across 2,314 logged Claude CLI `chrome-controller` MCP starts, `chrome-controller` had 9 `CONNECT_TIMEOUT` failures (>30s), a median (`p50`) connect latency of 1,193 ms, `p90` of 10,759 ms, and `p99` of 38,375 ms. Over the exact same period and burst restarts, the three native-binary stdio MCP servers (`aim`, `computer-controller`, `secure-clipboard`, ~6,355 starts combined) had **0 timeouts**, `p50` of 336–379 ms, and `p90` of 5.4–6.2s.
+- **Evidence:**
+  - Tracing `node dist/mcp.js` module loading with `node:module` `registerHooks` showed **280 JS files** read and V8-compiled before the stdio transport even opened:
+    - 236 files from `@modelcontextprotocol/sdk` + transitive dependencies (`zod` 115, `ajv` 63, `zod-to-json-schema` 39, `ajv-formats`/`fast-uri`/`fast-deep-equal`/`json-schema-traverse` 8, `@modelcontextprotocol/sdk` 11).
+    - 44 files from eager runtime imports in `src/mcp.ts`: `ws` (14 files, pulled in via `src/server.ts` solely for `ALLOWED_BATCH_ACTIONS` and `BATCH_CDP_METHODS`), `@noble/curves` + `@noble/hashes` + `@noble/post-quantum` (20 files, pulled in via `ipc-client.ts`/`native-host.ts`/`watchdog.ts` → `src/pqc-ipc.ts`), plus 10 local compiled JS modules (`native-host.js` 90 KB, `pqc-ipc.js` 86 KB, `server.js` 24 KB, `watchdog.js` 16 KB, etc.).
+  - Idle cold `initialize` took ~205–245 ms (~118 ms CPU, 46.5 MB RSS, 280 file loads vs ~87–106 ms for bare `node`). During multi-session desktop restarts, macOS disk I/O, Spotlight/APFS stat/open, and CPU contention amplified 280 synchronous module loads per Node process past the 30s MCP startup timeout.
+- **Approaches tried:**
+  - **Attempt:** Increasing client `MCP_TIMEOUT` in `~/.claude/settings.json` from 30s to 120s.
+    - **Outcome:** Partial
+    - **Why:** Masks timeouts for one client configuration without fixing the 280-file startup amplification, ~1.2s median startup latency, or other MCP hosts (e.g. Antigravity IDE).
+  - **Attempt:** Replacing `@modelcontextprotocol/sdk` server/stdio imports in `src/mcp.ts` with a dependency-free JSON-RPC 2.0 stdio server, extracting zero-dependency shared modules (`src/batch-constants.ts`, `src/socket-path.ts`, `src/mcp-shared.ts`), and lazy-loading `src/mcp-runtime.ts` on the first tool/command call.
+    - **Outcome:** Worked
+    - **Why:** Eliminates all `node_modules` and heavy crypto/WebSocket/IPC imports from MCP startup (`initialize`, `ping`, `tools/list`), dropping startup to 6 local JS files while preserving the exact tool schemas, wire protocol, and public TypeScript exports.
+- **Root cause:** `src/mcp.ts` eagerly imported `@modelcontextprotocol/sdk` (whose `zod` + `ajv` + `zod-to-json-schema` tree loads >200 files) plus `src/server.ts`, `src/native-host.ts`, `src/watchdog.ts`, and `src/ipc-client.ts` (pulling in `ws` and `@noble/*` post-quantum crypto) at module evaluation time before answering `initialize`.
+- **Resolution:**
+  - Extracted `ALLOWED_BATCH_ACTIONS`/`BATCH_CDP_METHODS` to `src/batch-constants.ts`, `getSocketPath`/`SOCKET_PATH` to `src/socket-path.ts`, and shared helpers/constants to `src/mcp-shared.ts` (with re-exports preserved in `src/server.ts`, `src/native-host.ts`, and `src/mcp.ts`).
+  - Moved IPC/relay/watchdog/tool execution into `src/mcp-runtime.ts`, loaded lazily via `import('./mcp-runtime.js')` (clearing cached failure on rejection so transient errors can retry).
+  - Implemented a lightweight line-delimited JSON-RPC 2.0 stdio MCP server (`createMcpMessageHandler`, `startStdioMcpServer`) in `src/mcp.ts` supporting MCP protocol versions `2025-11-25` back to `2024-10-07`, `initialize`, `ping`, `tools/list`, `tools/call`, notifications, and per-line `maxBufferBytes` enforcement.
+- **Verification:**
+  - Built `dist/` and ran `npm run build`, `npm run typecheck`, `npm run lint`, and `npm test` (all 495 tests across 19 suites pass, including the new startup module-isolation test verifying 0 `node_modules` files loaded through `tools/list` and compiled lazy-load `tools/call` verification).
+  - Measured `dist/mcp.js` after the change: 6 local JS files loaded (0 `node_modules`), 7.1 ms in-process load + `initialize` + `tools/list`, 16.3 MB RSS (down from 46.5 MB), 93.9–107.0 ms single cold `initialize`, and 159.8–196.2 ms per process across 12 simultaneous `initialize` starts (199.8 ms total wall clock).
+- **Prevention/follow-up:** Keep `src/mcp.ts` free of `node_modules` imports and heavy runtime imports; the startup module-isolation test in `src/mcp.test.ts` fails CI if any external package or runtime module (`pqc-ipc`, `native-host`, `watchdog`, `server`, `ipc-client`, `mcp-runtime`) is pulled back into the startup graph.
+- **Reusable learning:** Do not load large schema-validation or cryptographic dependency trees (`zod`, `ajv`, `@noble/*`, `ws`) eagerly in stdio MCP server entrypoints before `initialize` completes; keep startup to minimal built-in-only modules and lazy-load tool execution runtimes on demand.
+- **References:** `src/mcp.ts`, `src/mcp-runtime.ts`, `src/mcp-shared.ts`, `src/batch-constants.ts`, `src/socket-path.ts`, `src/mcp.test.ts`, `scripts/start.js`

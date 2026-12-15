@@ -1,68 +1,35 @@
 /**
  * MCP (Model Context Protocol) server for Chrome Controller.
  *
- * Translates MCP tool calls into Native Messaging IPC or HTTP commands.
+ * Startup (`initialize`, `ping`, `tools/list`) uses zero external dependencies
+ * and zero heavy transport modules so stdio handshakes complete immediately even
+ * under heavy system contention. IPC, PQC crypto, watchdog probes, and HTTP
+ * relay logic are loaded lazily on the first tool call via `./mcp-runtime.js`.
  */
 
-import http from 'node:http';
-import { describeIpcFailure, IpcError as TransportIpcError, sendIpcRequest, type IpcResponse } from './ipc-client.js';
-import { getSocketPath } from './native-host.js';
-import { HEALTH_CHROME_WAIT_MS, HOST_LOCAL_WAIT_MS, ipcClientTimeoutMs, withChromeWait } from './chrome-wait.js';
-import { buildExtractContentExpression, buildExtractRegionsExpression, isNativeOnlyRequest } from './tool-helpers.js';
-import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
-import { probeHost, type ProbeResult, type HostState } from './watchdog.js';
+import { HEALTH_CHROME_WAIT_MS, HOST_LOCAL_WAIT_MS } from './chrome-wait.js';
+import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './batch-constants.js';
+import { SOCKET_PATH } from './socket-path.js';
 import {
-  normalizeInstanceName,
-  readDiscovery,
-  validateRelayApiKey,
-} from './discovery.js';
+  buildMouseBatch,
+  buildTypeTextBatch,
+  getConfig,
+  HOST_STATE_REMEDIATION,
+  HostRejectedError,
+} from './mcp-shared.js';
+import type { IpcError } from './mcp-runtime.js';
+import type { ProbeResult } from './watchdog.js';
 
 export { readDiscovery } from './discovery.js';
-
-const DEFAULT_HTTP_PORT = 8898;
-
-export const HOST_STATE_REMEDIATION: Record<Exclude<HostState, 'alive'> | 'extensionSilent', string> = {
-  wedged:
-    'The native host process is alive but its event loop is stuck, so it accepts connections and answers nothing. ' +
-    'Run `npm run watchdog -- --recover` to clear it (SIGTERM is swallowed in this state and SIGKILL is required), ' +
-    'then re-enable the extension at chrome://extensions to make Chrome spawn a fresh host.',
-  'stale-socket':
-    'A dead host left its socket file behind. The next host start removes it automatically; ' +
-    're-enable the extension at chrome://extensions to spawn one.',
-  down:
-    'No native host is running. Re-enable the extension at chrome://extensions so Chrome spawns it, ' +
-    'and confirm the host manifest is registered with `npm run install-host <EXTENSION_ID>`.',
-  extensionSilent:
-    'The extension service worker is not responding. Toggle the extension off and on at chrome://extensions ' +
-    '(Web Store installs have no Reload button, but the enable toggle restarts the service worker).',
+export {
+  buildMouseBatch,
+  buildTypeTextBatch,
+  getConfig,
+  HOST_STATE_REMEDIATION,
+  HostRejectedError,
+  SOCKET_PATH,
 };
-export const SOCKET_PATH = getSocketPath();
-
-function relayPort(value: string | undefined, fallback: number): number {
-  const port = value === undefined ? fallback : Number(value);
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
-    throw new Error('Chrome Controller relay HTTP port must be an integer from 1 to 65535');
-  }
-  return port;
-}
-
-export function getConfig(): { httpPort: number; apiKey: string } {
-  const instance = normalizeInstanceName(process.env.CHROME_CONTROLLER_INSTANCE || 'default');
-  const discovery = readDiscovery(instance);
-  if (process.env.API_KEY) {
-    return {
-      httpPort: relayPort(process.env.HTTP_PORT, discovery?.httpPort ?? DEFAULT_HTTP_PORT),
-      apiKey: validateRelayApiKey(process.env.API_KEY),
-    };
-  }
-  if (process.env.HTTP_PORT) {
-    const httpPort = relayPort(process.env.HTTP_PORT, DEFAULT_HTTP_PORT);
-    if (discovery?.httpPort === httpPort) return { httpPort, apiKey: discovery.apiKey };
-    throw new Error('RELAY_CONFIG_UNAVAILABLE: HTTP_PORT requires API_KEY or a matching private discovery file');
-  }
-  if (discovery) return { httpPort: discovery.httpPort, apiKey: discovery.apiKey };
-  throw new Error('RELAY_CONFIG_UNAVAILABLE: no private Chrome Controller discovery file or explicit API_KEY is available');
-}
+export type { IpcError };
 
 export const HEALTH_PROBE_TIMEOUT_MS = HOST_LOCAL_WAIT_MS;
 /** The host's wait for Chrome during a health check. The IPC client's wait is
@@ -70,16 +37,17 @@ export const HEALTH_PROBE_TIMEOUT_MS = HOST_LOCAL_WAIT_MS;
  *  not answer" always wins the race against the client's ambiguous timeout. */
 export { HEALTH_CHROME_WAIT_MS };
 
-/**
- * Builds the health report. A wedged host keeps its socket bound and answers
- * nothing, so the host is probed first and Chrome is only consulted once the
- * host is known to be responsive -- otherwise this tool hangs and still cannot
- * say which side failed.
- */
-function extractProfilesFromHostInfo(info: unknown): unknown[] | undefined {
-  if (!info || typeof info !== 'object' || Array.isArray(info)) return undefined;
-  const profiles = (info as { profiles?: unknown }).profiles;
-  return Array.isArray(profiles) ? profiles : undefined;
+type McpRuntimeModule = typeof import('./mcp-runtime.js');
+let runtimePromise: Promise<McpRuntimeModule> | null = null;
+
+function loadMcpRuntime(): Promise<McpRuntimeModule> {
+  if (!runtimePromise) {
+    runtimePromise = import('./mcp-runtime.js').catch((error) => {
+      runtimePromise = null;
+      throw error;
+    });
+  }
+  return runtimePromise;
 }
 
 export async function buildHealthReport(
@@ -87,143 +55,8 @@ export async function buildHealthReport(
   queryTabs: () => Promise<unknown>,
   fetchHostStatus?: () => Promise<unknown>,
 ): Promise<Record<string, unknown>> {
-  let host: ProbeResult;
-  try {
-    host = await probe();
-  } catch (error) {
-    return {
-      success: false,
-      hostState: 'unknown',
-      extensionConnected: false,
-      detail: `Could not probe the native host: ${(error as Error).message}`,
-      remediation: HOST_STATE_REMEDIATION.down,
-    };
-  }
-
-  if (host.state !== 'alive') {
-    return {
-      success: false,
-      hostState: host.state,
-      extensionConnected: false,
-      detail: host.detail,
-      remediation: HOST_STATE_REMEDIATION[host.state],
-    };
-  }
-
-  try {
-    const result = await queryTabs();
-    let profiles = extractProfilesFromHostInfo(host.liveness);
-    if (!profiles && fetchHostStatus) {
-      try {
-        profiles = extractProfilesFromHostInfo(await fetchHostStatus());
-      } catch {
-        // Older hosts may not implement hostStatus; ignore safely.
-      }
-    }
-    return {
-      success: true,
-      hostState: 'alive',
-      extensionConnected: true,
-      ...(profiles ? { profiles } : {}),
-      result,
-    };
-  } catch (error) {
-    let profiles = extractProfilesFromHostInfo(host.liveness);
-    if (!profiles && fetchHostStatus) {
-      try {
-        profiles = extractProfilesFromHostInfo(await fetchHostStatus());
-      } catch {
-        // Older hosts may not implement hostStatus; ignore safely.
-      }
-    }
-    return {
-      success: false,
-      hostState: 'alive',
-      extensionConnected: false,
-      ...(profiles ? { profiles } : {}),
-      detail: `Native host is healthy but Chrome did not answer: ${(error as Error).message}`,
-      remediation: HOST_STATE_REMEDIATION.extensionSilent,
-    };
-  }
-}
-
-/**
- * The host answered `{ success: false }`. This is not a transport failure: its
- * message is the command's real result (e.g. Chrome refusing to script the
- * Web Store), so it is surfaced verbatim and never replayed over the relay.
- */
-export class HostRejectedError extends Error {
-  readonly kind = 'rejected';
-
-  constructor(message: string) {
-    super(message);
-    this.name = 'HostRejectedError';
-  }
-}
-
-/**
- * What sendCommand rejects with on the IPC path: a transport failure
- * (see ipc-client.ts for its kinds) or the host's own rejection.
- */
-export type IpcError = TransportIpcError | HostRejectedError;
-
-const RELAY_HINT = 'set CHROME_CONTROLLER_ALLOW_RELAY=1 or HTTP_PORT';
-
-/** Turns a raw IPC failure into the message an operator or agent acts on. */
-function describeMcpIpcFailure(error: TransportIpcError, socketPath: string, nativeOnly: boolean): TransportIpcError {
-  // The relay hint would be wrong here: enabling the relay cannot help.
-  if (error.kind === 'unavailable' && nativeOnly) {
-    return new TransportIpcError('unavailable',
-      `NATIVE_IPC_UNAVAILABLE: Native Messaging IPC at ${socketPath} is unavailable (${error.message}). ` +
-      'This action carries sensitive data and is never sent over the relay.');
-  }
-  return describeIpcFailure(error, socketPath, RELAY_HINT);
-}
-
-/** Resolves the host's result, or rejects with its `success: false` answer. */
-function unwrapHostAnswer(answer: IpcResponse, socketPath: string): unknown {
-  if (typeof answer.success !== 'boolean') {
-    // The host was reached, so this is labelled like any other protocol error.
-    throw describeMcpIpcFailure(
-      new TransportIpcError('protocol', 'returned a malformed response without a boolean success'), socketPath, false);
-  }
-  if (!answer.success) throw new HostRejectedError(typeof answer.error === 'string' ? answer.error : 'IPC command failed');
-  return answer.result;
-}
-
-/**
- * Sends one request over IPC. Resolves with the host's raw answer, or with
- * `undefined` when the socket could not be reached and the relay may be used
- * instead. Every other failure is thrown: the host may already have run the
- * command, so replaying it over the relay could run it twice.
- */
-async function tryIpc(
-  socketPath: string,
-  payload: Record<string, unknown>,
-  ipcTimeoutMs: number,
-  mayRelay: boolean,
-  nativeOnly: boolean,
-): Promise<IpcResponse | undefined> {
-  try {
-    return await sendIpcRequest(socketPath, payload, ipcTimeoutMs);
-  } catch (ipcErr) {
-    // An invalid timeout or unserializable payload is a caller bug, not a transport failure.
-    if (!(ipcErr instanceof TransportIpcError)) throw ipcErr;
-    if (ipcErr.kind !== 'unavailable' || !mayRelay) throw describeMcpIpcFailure(ipcErr, socketPath, nativeOnly);
-    console.error(`[chrome-controller-mcp] Native Messaging IPC unavailable (${ipcErr.message}), falling back to HTTP relay...`);
-    return undefined;
-  }
-}
-
-/**
- * Sends one command to Chrome over Native Messaging IPC, or the relay when
- * enabled. The IPC wait is derived from the host's own deadline for this
- * request. `ipcTimeoutMs` overrides it only for tests of the transport itself:
- * a shorter client wait is exactly what replaces the host's definitive answer
- * with an ambiguous NATIVE_IPC_TIMEOUT, so tools never pass it.
- */
-function isNativeOnly(action: string, params: Record<string, unknown>): boolean {
-  return isNativeOnlyRequest(action, params);
+  const runtime = await loadMcpRuntime();
+  return runtime.buildHealthReport(probe, queryTabs, fetchHostStatus);
 }
 
 export async function sendCommand(
@@ -231,229 +64,17 @@ export async function sendCommand(
   requestParams: Record<string, unknown> = {},
   ipcTimeoutMs?: number,
 ): Promise<unknown> {
-  const params = withChromeWait(action, requestParams);
-  const allowRelay = process.env.CHROME_CONTROLLER_ALLOW_RELAY === '1' || Boolean(process.env.HTTP_PORT);
-  const nativeOnly = isNativeOnly(action, params);
-  const socketPath = getSocketPath();
-
-  if (!process.env.HTTP_PORT || nativeOnly) {
-    const answer = await tryIpc(socketPath, { action, ...params }, ipcTimeoutMs ?? ipcClientTimeoutMs(action, params), allowRelay && !nativeOnly, nativeOnly);
-    if (answer) return unwrapHostAnswer(answer, socketPath);
-  }
-
-  const { httpPort: HTTP_PORT, apiKey: API_KEY } = getConfig();
-  return new Promise((resolve, reject) => {
-    const data = JSON.stringify({ ...params, action });
-    const req = http.request(
-      {
-        hostname: '127.0.0.1',
-        port: HTTP_PORT,
-        path: '/',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': API_KEY,
-          'Content-Length': Buffer.byteLength(data),
-        },
-      },
-      (res) => {
-        let body = '';
-        res.on('data', (chunk: Buffer) => { body += chunk.toString(); });
-        res.on('end', () => {
-          try {
-            const parsed = JSON.parse(body) as { success?: boolean; result?: unknown; error?: string; results?: unknown };
-            // The relay answers a batch with the BatchResult itself, not wrapped in
-            // `result`, and with 207 when an item failed; IPC returns the same
-            // BatchResult as its result. Either way the caller gets it whole.
-            if (action === 'batch' && (res.statusCode === 200 || res.statusCode === 207) && Array.isArray(parsed.results)) {
-              resolve(parsed);
-            } else if (res.statusCode === 200 && parsed.success) {
-              resolve(parsed.result);
-            } else {
-              reject(new Error(parsed.error ?? `HTTP ${res.statusCode}`));
-            }
-          } catch (e) {
-            reject(new Error(`Failed to parse response: ${(e as Error).message}`));
-          }
-        });
-      }
-    );
-    req.on('error', reject);
-    req.write(data);
-    req.end();
-  });
-}
-
-/** The batch chrome_type_text sends: attach the debugger, then insert the text over CDP. */
-export function buildTypeTextBatch(args: Record<string, unknown>): Record<string, unknown> {
-  return {
-    mode: 'sequential',
-    ...(args.profileId !== undefined ? { profileId: args.profileId } : {}),
-    actions: [
-      { action: 'ensureDebugger', tabId: args.tabId },
-      {
-        action: 'sendCommand',
-        tabId: args.tabId,
-        method: 'Input.insertText',
-        commandParams: {
-          text: args.text,
-          animateTyping: !args.instant,
-          typingDelayMs: args.typingDelayMs ?? 50,
-          sound: args.sound !== false,
-        },
-      },
-    ],
-  };
-}
-
-/** The batch chrome_mouse sends: attach the debugger, then dispatch the mouse events over CDP. */
-export function buildMouseBatch(args: Record<string, unknown>): Record<string, unknown> {
-  const mouseType = (args.type ?? args.action ?? 'click') as string;
-  const button = (args.button as string) ?? (mouseType === 'move' ? 'none' : 'left');
-  const clickCount = (args.clickCount as number) || 1;
-  const event = (commandParams: Record<string, unknown>) => ({
-    action: 'sendCommand',
-    tabId: args.tabId,
-    method: 'Input.dispatchMouseEvent',
-    commandParams,
-  });
-  const move = event({ type: 'mouseMoved', x: args.x, y: args.y, button: 'none' });
-  const press = event({ type: 'mousePressed', x: args.x, y: args.y, button, clickCount });
-  const release = event({ type: 'mouseReleased', x: args.x, y: args.y, button, clickCount });
-  const actions =
-    mouseType === 'move' ? [move] :
-    mouseType === 'press' ? [press] :
-    mouseType === 'release' ? [release] :
-    [move, press, release];
-  return {
-    mode: 'sequential',
-    ...(args.profileId !== undefined ? { profileId: args.profileId } : {}),
-    actions: [{ action: 'ensureDebugger', tabId: args.tabId }, ...actions],
-  };
+  const runtime = await loadMcpRuntime();
+  return runtime.sendCommand(action, requestParams, ipcTimeoutMs);
 }
 
 export async function handleMcpToolCall(
   toolName: string,
   args: Record<string, unknown> = {},
-  runCommand: (action: string, params?: Record<string, unknown>) => Promise<unknown> = sendCommand,
+  runCommand?: (action: string, params?: Record<string, unknown>) => Promise<unknown>,
 ) {
-  const withProfile = (params: Record<string, unknown>): Record<string, unknown> =>
-    args.profileId !== undefined ? { ...params, profileId: args.profileId } : params;
-
-  if (toolName === 'chrome_controller_health') {
-    const report = await buildHealthReport(
-      () => probeHost(getSocketPath(), HEALTH_PROBE_TIMEOUT_MS),
-      () => runCommand('queryTabs', { timeoutMs: HEALTH_CHROME_WAIT_MS }),
-      () => runCommand('hostStatus'),
-    );
-    return { content: [{ type: 'text', text: JSON.stringify(report, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_query_tabs') {
-    const result = await runCommand('queryTabs', withProfile({ queryInfo: args.queryInfo ?? {} }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_create_tab') {
-    const result = await runCommand(
-      'createTab',
-      withProfile({
-        url: args.url,
-        active: args.active,
-        ...(args.windowId !== undefined ? { windowId: args.windowId } : {}),
-      }),
-    );
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_select_tab') {
-    const result = await runCommand('selectTab', withProfile({ tabId: args.tabId, activate: args.activate }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_release_tab') {
-    const result = await runCommand('releaseTab', withProfile({ tabId: args.tabId, reason: args.reason }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_click') {
-    const result = await runCommand('clickSelector', withProfile({ tabId: args.tabId, selector: args.selector, elementId: args.elementId }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_fill') {
-    const result = await runCommand('fillSelector', withProfile({ tabId: args.tabId, selector: args.selector, elementId: args.elementId, text: args.text }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_select_option') {
-    const result = await runCommand('selectOption', withProfile({ tabId: args.tabId, selector: args.selector, elementId: args.elementId, value: args.value }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_snapshot_elements') {
-    const result = await runCommand('snapshotElements', withProfile({ tabId: args.tabId, showOverlay: args.showOverlay }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_get_page_errors') {
-    const result = await runCommand('getPageErrors', withProfile({ tabId: args.tabId }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_screenshot') {
-    const data = await runCommand('captureScreenshot', withProfile({ tabId: args.tabId, screenshotOptions: { format: args.format ?? 'png', quality: args.quality } }));
-    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_capture_video') {
-    const data = await runCommand('captureVideo', withProfile({ tabId: args.tabId, fps: args.fps, duration: args.duration, format: args.format, quality: args.quality }));
-    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_evaluate') {
-    const data = await runCommand('evaluateOnPage', withProfile({ tabId: args.tabId, expression: args.expression, returnByValue: args.returnByValue !== false, awaitPromise: args.awaitPromise !== false }));
-    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_batch') {
-    const result = await runCommand('batch', withProfile({ mode: args.mode, stopOnError: args.stopOnError, actions: args.actions }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_type_text') {
-    const result = await runCommand('batch', buildTypeTextBatch(args));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_mouse') {
-    const result = await runCommand('batch', buildMouseBatch(args));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_extract_content') {
-    const expression = buildExtractContentExpression(args);
-    const data = await runCommand('evaluateOnPage', withProfile({ tabId: args.tabId, expression, returnByValue: true, awaitPromise: true }));
-    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_extract_regions') {
-    const expression = buildExtractRegionsExpression(args);
-    const data = await runCommand('evaluateOnPage', withProfile({ tabId: args.tabId, expression, returnByValue: true, awaitPromise: true }));
-    return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_console_logs') {
-    const result = await runCommand('getConsoleLogs', withProfile({ tabId: args.tabId, timeoutMs: args.timeoutMs ?? 2000 }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  if (toolName === 'chrome_cleanup_ai_tabs') {
-    const result = await runCommand('cleanupManagedTabs', withProfile({ closeTabs: args.closeTabs === true, windowId: args.windowId }));
-    return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
-  }
-
-  throw new Error(`Unknown MCP tool: ${toolName}`);
+  const runtime = await loadMcpRuntime();
+  return runtime.handleMcpToolCall(toolName, args, runCommand);
 }
 
 const PROFILE_ID_SCHEMA = {
@@ -577,315 +198,542 @@ const BATCH_ACTION_ITEM_SCHEMA = {
   },
 };
 
-async function main(): Promise<void> {
-  const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
-  const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
-  const { CallToolRequestSchema, ListToolsRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
+export const MCP_TOOLS = [
+  {
+    name: 'chrome_controller_health',
+    description: 'Check if the Chrome extension is connected and healthy.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'chrome_query_tabs',
+    description: 'List visible Chrome tabs across connected profiles.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        queryInfo: QUERY_INFO_SCHEMA,
+        profileId: PROFILE_ID_SCHEMA,
+      },
+    },
+  },
+  {
+    name: 'chrome_create_tab',
+    description: 'Open a URL in Chrome.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'URL to open.' },
+        active: { type: 'boolean', description: 'Make active.' },
+        windowId: { type: 'number', description: 'Target Chrome window id.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'chrome_select_tab',
+    description: 'Select controlled tab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        activate: { type: 'boolean' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_release_tab',
+    description: 'Release controlled tab marker.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        reason: { type: 'string' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_click',
+    description: 'Click element by CSS selector or elementId tag.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        selector: { type: 'string' },
+        elementId: { type: 'number' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_fill',
+    description: 'Fill text into input/textarea by selector or elementId tag.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        selector: { type: 'string' },
+        elementId: { type: 'number' },
+        text: { type: 'string' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId', 'text'],
+    },
+  },
+  {
+    name: 'chrome_select_option',
+    description: 'Choose option in dropdown select by selector or elementId tag.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        selector: { type: 'string' },
+        elementId: { type: 'number' },
+        value: { type: 'string' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId', 'value'],
+    },
+  },
+  {
+    name: 'chrome_snapshot_elements',
+    description: 'Scan interactive page elements with numerical visual tags.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        showOverlay: { type: 'boolean' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_get_page_errors',
+    description: 'Retrieve trapped window, console.error, and network errors.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_screenshot',
+    description: 'Capture screenshot of Chrome tab via CDP.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        format: { type: 'string', enum: ['png', 'jpeg', 'webp'] },
+        quality: { type: 'number' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_capture_video',
+    description: 'Capture video stream from Chrome tab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        fps: { type: 'number' },
+        duration: { type: 'number' },
+        format: { type: 'string', enum: ['jpeg', 'png'] },
+        quality: { type: 'number' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_evaluate',
+    description: 'Evaluate JS in Chrome tab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number' },
+        expression: { type: 'string' },
+        returnByValue: { type: 'boolean' },
+        awaitPromise: { type: 'boolean' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId', 'expression'],
+    },
+  },
+  {
+    name: 'chrome_batch',
+    description: 'Send batch of Chrome actions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['parallel', 'sequential'] },
+        stopOnError: { type: 'boolean' },
+        actions: {
+          type: 'array',
+          description: 'Ordered list of Chrome Controller action payloads to execute.',
+          minItems: 1,
+          items: BATCH_ACTION_ITEM_SCHEMA,
+        },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['actions'],
+    },
+  },
+  {
+    name: 'chrome_type_text',
+    description: 'Type text into focused Chrome field with realistic typing delay or instant mode.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Chrome tab id.' },
+        text: { type: 'string', description: 'Text to insert.' },
+        typingDelayMs: { type: 'number', description: 'Delay per character in ms. Default 50.' },
+        sound: { type: 'boolean', description: 'Enable typing sounds. Default true.' },
+        instant: { type: 'boolean', description: 'Insert instantly without delay. Default false.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId', 'text'],
+    },
+  },
+  {
+    name: 'chrome_mouse',
+    description: 'Simulate mouse movement or click in Chrome tab via CDP.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Chrome tab id.' },
+        action: { type: 'string', enum: ['move', 'press', 'release', 'click'], description: 'Mouse action.' },
+        x: { type: 'number', description: 'X coordinate in pixels.' },
+        y: { type: 'number', description: 'Y coordinate in pixels.' },
+        button: { type: 'string', enum: ['none', 'left', 'middle', 'right'], description: 'Mouse button.' },
+        clickCount: { type: 'number', description: 'Click count. Default 1.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId', 'action', 'x', 'y'],
+    },
+  },
+  {
+    name: 'chrome_extract_content',
+    description: 'Extract structured text content (headings, sections, links, tables) from a Chrome tab.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Chrome tab id.' },
+        maxDepth: { type: 'number', description: 'Max heading depth 1-6. Default 3.' },
+        maxLength: { type: 'number', description: 'Max total length. Default 15000.' },
+        includeLinks: { type: 'boolean', description: 'Include extracted links. Default true.' },
+        includeTables: { type: 'boolean', description: 'Include table data. Default true.' },
+        untruncated: { type: 'boolean', description: 'Bypass truncation. Default false.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_extract_regions',
+    description: 'Extract visible text regions/cards from a Chrome tab page.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Chrome tab id.' },
+        minTextLength: { type: 'number', description: 'Min text length. Default 30.' },
+        maxResults: { type: 'number', description: 'Max results. Default 50.' },
+        untruncated: { type: 'boolean', description: 'Return full text without truncation.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_console_logs',
+    description: 'Capture console log entries from a Chrome tab page.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tabId: { type: 'number', description: 'Chrome tab id.' },
+        timeoutMs: { type: 'number', description: 'Collection window in ms. Default 2000.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+      required: ['tabId'],
+    },
+  },
+  {
+    name: 'chrome_cleanup_ai_tabs',
+    description: 'Clean up or release tabs managed by AI tools.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        closeTabs: { type: 'boolean', description: 'Close tabs instead of releasing. Default false.' },
+        windowId: { type: 'number', description: 'Target window id.' },
+        profileId: PROFILE_ID_SCHEMA,
+      },
+    },
+  },
+];
 
-  const server = new Server(
-    { name: 'chrome-controller', version: '1.3.3' },
-    { capabilities: { tools: {} } }
-  );
+const SUPPORTED_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+  '2024-10-07',
+] as const;
+const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
+const SERVER_INFO = { name: 'chrome-controller', version: '1.3.3' };
+const MAX_STDIN_BUFFER_BYTES = 64 * 1024 * 1024;
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: [
-      {
-        name: 'chrome_controller_health',
-        description: 'Check if the Chrome extension is connected and healthy.',
-        inputSchema: { type: 'object', properties: {} },
-      },
-      {
-        name: 'chrome_query_tabs',
-        description: 'List visible Chrome tabs across connected profiles.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            queryInfo: QUERY_INFO_SCHEMA,
-            profileId: PROFILE_ID_SCHEMA,
-          },
-        },
-      },
-      {
-        name: 'chrome_create_tab',
-        description: 'Open a URL in Chrome.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            url: { type: 'string', description: 'URL to open.' },
-            active: { type: 'boolean', description: 'Make active.' },
-            windowId: { type: 'number', description: 'Target Chrome window id.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['url'],
-        },
-      },
-      {
-        name: 'chrome_select_tab',
-        description: 'Select controlled tab.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            activate: { type: 'boolean' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_release_tab',
-        description: 'Release controlled tab marker.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            reason: { type: 'string' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_click',
-        description: 'Click element by CSS selector or elementId tag.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            selector: { type: 'string' },
-            elementId: { type: 'number' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_fill',
-        description: 'Fill text into input/textarea by selector or elementId tag.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            selector: { type: 'string' },
-            elementId: { type: 'number' },
-            text: { type: 'string' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId', 'text'],
-        },
-      },
-      {
-        name: 'chrome_select_option',
-        description: 'Choose option in dropdown select by selector or elementId tag.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            selector: { type: 'string' },
-            elementId: { type: 'number' },
-            value: { type: 'string' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId', 'value'],
-        },
-      },
-      {
-        name: 'chrome_snapshot_elements',
-        description: 'Scan interactive page elements with numerical visual tags.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            showOverlay: { type: 'boolean' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_get_page_errors',
-        description: 'Retrieve trapped window, console.error, and network errors.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_screenshot',
-        description: 'Capture screenshot of Chrome tab via CDP.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            format: { type: 'string', enum: ['png', 'jpeg', 'webp'] },
-            quality: { type: 'number' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_capture_video',
-        description: 'Capture video stream from Chrome tab.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            fps: { type: 'number' },
-            duration: { type: 'number' },
-            format: { type: 'string', enum: ['jpeg', 'png'] },
-            quality: { type: 'number' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_evaluate',
-        description: 'Evaluate JS in Chrome tab.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number' },
-            expression: { type: 'string' },
-            returnByValue: { type: 'boolean' },
-            awaitPromise: { type: 'boolean' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId', 'expression'],
-        },
-      },
-      {
-        name: 'chrome_batch',
-        description: 'Send batch of Chrome actions.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            mode: { type: 'string', enum: ['parallel', 'sequential'] },
-            stopOnError: { type: 'boolean' },
-            actions: {
-              type: 'array',
-              description: 'Ordered list of Chrome Controller action payloads to execute.',
-              minItems: 1,
-              items: BATCH_ACTION_ITEM_SCHEMA,
-            },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['actions'],
-        },
-      },
-      {
-        name: 'chrome_type_text',
-        description: 'Type text into focused Chrome field with realistic typing delay or instant mode.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number', description: 'Chrome tab id.' },
-            text: { type: 'string', description: 'Text to insert.' },
-            typingDelayMs: { type: 'number', description: 'Delay per character in ms. Default 50.' },
-            sound: { type: 'boolean', description: 'Enable typing sounds. Default true.' },
-            instant: { type: 'boolean', description: 'Insert instantly without delay. Default false.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId', 'text'],
-        },
-      },
-      {
-        name: 'chrome_mouse',
-        description: 'Simulate mouse movement or click in Chrome tab via CDP.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number', description: 'Chrome tab id.' },
-            action: { type: 'string', enum: ['move', 'press', 'release', 'click'], description: 'Mouse action.' },
-            x: { type: 'number', description: 'X coordinate in pixels.' },
-            y: { type: 'number', description: 'Y coordinate in pixels.' },
-            button: { type: 'string', enum: ['none', 'left', 'middle', 'right'], description: 'Mouse button.' },
-            clickCount: { type: 'number', description: 'Click count. Default 1.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId', 'action', 'x', 'y'],
-        },
-      },
-      {
-        name: 'chrome_extract_content',
-        description: 'Extract structured text content (headings, sections, links, tables) from a Chrome tab.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number', description: 'Chrome tab id.' },
-            maxDepth: { type: 'number', description: 'Max heading depth 1-6. Default 3.' },
-            maxLength: { type: 'number', description: 'Max total length. Default 15000.' },
-            includeLinks: { type: 'boolean', description: 'Include extracted links. Default true.' },
-            includeTables: { type: 'boolean', description: 'Include table data. Default true.' },
-            untruncated: { type: 'boolean', description: 'Bypass truncation. Default false.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_extract_regions',
-        description: 'Extract visible text regions/cards from a Chrome tab page.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number', description: 'Chrome tab id.' },
-            minTextLength: { type: 'number', description: 'Min text length. Default 30.' },
-            maxResults: { type: 'number', description: 'Max results. Default 50.' },
-            untruncated: { type: 'boolean', description: 'Return full text without truncation.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_console_logs',
-        description: 'Capture console log entries from a Chrome tab page.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            tabId: { type: 'number', description: 'Chrome tab id.' },
-            timeoutMs: { type: 'number', description: 'Collection window in ms. Default 2000.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-          required: ['tabId'],
-        },
-      },
-      {
-        name: 'chrome_cleanup_ai_tabs',
-        description: 'Clean up or release tabs managed by AI tools.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            closeTabs: { type: 'boolean', description: 'Close tabs instead of releasing. Default false.' },
-            windowId: { type: 'number', description: 'Target window id.' },
-            profileId: PROFILE_ID_SCHEMA,
-          },
-        },
-      },
-    ],
-  }));
+type JsonRpcId = string | number | null;
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name: toolName, arguments: args = {} } = request.params;
+interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: JsonRpcId;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+}
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidJsonRpcId(id: unknown): id is JsonRpcId {
+  return id === null || typeof id === 'string' || (typeof id === 'number' && Number.isFinite(id));
+}
+
+function jsonRpcError(id: JsonRpcId, code: number, message: string): JsonRpcResponse {
+  return { jsonrpc: '2.0', id, error: { code, message } };
+}
+
+export function createMcpMessageHandler(
+  toolCallHandler: typeof handleMcpToolCall = handleMcpToolCall,
+): (rawLine: string) => Promise<JsonRpcResponse | undefined> {
+  return async (rawLine: string): Promise<JsonRpcResponse | undefined> => {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return undefined;
+
+    let parsed: unknown;
     try {
-      return await handleMcpToolCall(toolName, args as Record<string, unknown>);
-    } catch (error) {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return jsonRpcError(null, -32700, 'Parse error');
+    }
+
+    if (!isPlainObject(parsed)) {
+      return jsonRpcError(null, -32600, 'Invalid Request');
+    }
+
+    const hasId = Object.prototype.hasOwnProperty.call(parsed, 'id') && parsed.id !== undefined;
+    const id: JsonRpcId = hasId && isValidJsonRpcId(parsed.id) ? parsed.id : null;
+
+    if (parsed.jsonrpc !== '2.0' || typeof parsed.method !== 'string' || parsed.method.length === 0) {
+      return jsonRpcError(id, -32600, 'Invalid Request');
+    }
+    if (hasId && !isValidJsonRpcId(parsed.id)) {
+      return jsonRpcError(null, -32600, 'Invalid Request');
+    }
+
+    if (!hasId) {
+      // Notifications (e.g. notifications/initialized, notifications/cancelled) receive no reply.
+      return undefined;
+    }
+
+    const method = parsed.method;
+    const params = parsed.params;
+
+    if (method === 'initialize') {
+      if (params !== undefined && !isPlainObject(params)) {
+        return jsonRpcError(id, -32602, 'Invalid params');
+      }
+      const requested =
+        isPlainObject(params) && typeof params.protocolVersion === 'string'
+          ? params.protocolVersion
+          : undefined;
+      const protocolVersion =
+        requested && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requested)
+          ? requested
+          : LATEST_PROTOCOL_VERSION;
       return {
-        isError: true,
-        content: [{ type: 'text', text: `Error: ${(error as Error).message}` }],
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: SERVER_INFO,
+        },
       };
     }
-  });
 
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+    if (method === 'ping') {
+      if (params !== undefined && !isPlainObject(params)) {
+        return jsonRpcError(id, -32602, 'Invalid params');
+      }
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      if (params !== undefined && !isPlainObject(params)) {
+        return jsonRpcError(id, -32602, 'Invalid params');
+      }
+      return { jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } };
+    }
+
+    if (method === 'tools/call') {
+      if (!isPlainObject(params) || typeof params.name !== 'string' || params.name.length === 0) {
+        return jsonRpcError(id, -32602, 'Invalid params: tool name must be a non-empty string');
+      }
+      if (params.arguments !== undefined && !isPlainObject(params.arguments)) {
+        return jsonRpcError(id, -32602, 'Invalid params: tool arguments must be an object');
+      }
+      try {
+        const result = await toolCallHandler(params.name, params.arguments ?? {});
+        return { jsonrpc: '2.0', id, result };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: `Error: ${message}` }],
+          },
+        };
+      }
+    }
+
+    return jsonRpcError(id, -32601, `Method not found: ${method}`);
+  };
+}
+
+export function startStdioMcpServer(
+  stdin: NodeJS.ReadableStream = process.stdin,
+  stdout: NodeJS.WritableStream = process.stdout,
+  toolCallHandler: typeof handleMcpToolCall = handleMcpToolCall,
+  options?: { maxBufferBytes?: number },
+): { close: () => void } {
+  const maxBufferBytes = options?.maxBufferBytes ?? MAX_STDIN_BUFFER_BYTES;
+  const handleLine = createMcpMessageHandler(toolCallHandler);
+  let chunks: Buffer<ArrayBufferLike>[] = [];
+  let bufferedBytes = 0;
+  let discardingOversizedLine = false;
+  let closed = false;
+
+  const sendResponse = (response: JsonRpcResponse) => {
+    if (closed) return;
+    try {
+      stdout.write(`${JSON.stringify(response)}\n`);
+    } catch {
+      // Ignore write failures when stdout closes while an in-flight call finishes.
+    }
+  };
+
+  const dispatchLine = (line: string) => {
+    void handleLine(line)
+      .then((response) => {
+        if (response !== undefined) sendResponse(response);
+      })
+      .catch((error: unknown) => {
+        console.error('[chrome-controller-mcp] Unhandled message error:', error);
+      });
+  };
+
+  const onData = (chunk: Buffer | string) => {
+    const chunkBuf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    let offset = 0;
+    while (offset < chunkBuf.length) {
+      const nlIndex = chunkBuf.indexOf(0x0a, offset);
+      if (discardingOversizedLine) {
+        if (nlIndex === -1) return;
+        discardingOversizedLine = false;
+        offset = nlIndex + 1;
+        continue;
+      }
+
+      if (nlIndex === -1) {
+        const tail = offset === 0 ? chunkBuf : chunkBuf.subarray(offset);
+        if (bufferedBytes + tail.length > maxBufferBytes) {
+          chunks = [];
+          bufferedBytes = 0;
+          discardingOversizedLine = true;
+          sendResponse(jsonRpcError(null, -32600, 'Message exceeds maximum buffer size'));
+          return;
+        }
+        chunks.push(tail);
+        bufferedBytes += tail.length;
+        return;
+      }
+
+      const segment = chunkBuf.subarray(offset, nlIndex);
+      offset = nlIndex + 1;
+      if (bufferedBytes + segment.length > maxBufferBytes) {
+        chunks = [];
+        bufferedBytes = 0;
+        sendResponse(jsonRpcError(null, -32600, 'Message exceeds maximum buffer size'));
+        continue;
+      }
+
+      const lineBuf = chunks.length === 0 ? segment : Buffer.concat([...chunks, segment]);
+      chunks = [];
+      bufferedBytes = 0;
+      const line = lineBuf.toString('utf8').replace(/\r$/, '');
+      dispatchLine(line);
+    }
+  };
+
+  const onEnd = () => {
+    if (discardingOversizedLine) {
+      discardingOversizedLine = false;
+      chunks = [];
+      bufferedBytes = 0;
+      return;
+    }
+    if (bufferedBytes > 0) {
+      const trailing = Buffer.concat(chunks).toString('utf8').replace(/\r$/, '');
+      chunks = [];
+      bufferedBytes = 0;
+      if (trailing.trim()) dispatchLine(trailing);
+    }
+  };
+
+  const onStdinError = () => {
+    // Client disconnecting stdio should not crash the process before cleanup.
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    stdin.off('data', onData);
+    stdin.off('end', onEnd);
+    stdin.off('error', onStdinError);
+    stdout.off('error', onStdoutError);
+    if (stdin.listenerCount('data') === 0) {
+      stdin.pause();
+    }
+    chunks = [];
+    bufferedBytes = 0;
+  };
+
+  const onStdoutError = () => {
+    close();
+  };
+
+  stdin.on('data', onData);
+  stdin.on('end', onEnd);
+  stdin.on('error', onStdinError);
+  stdout.on('error', onStdoutError);
+
+  return { close };
+}
+
+async function main(): Promise<void> {
+  startStdioMcpServer();
 }
 
 if (typeof require !== 'undefined' && require.main === module) {

@@ -2,6 +2,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import http from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { MAX_CHROME_WAIT_MS } from './chrome-wait.js';
+import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './batch-constants.js';
 import {
   DISCOVERY_DIR,
   DiscoveryInfo,
@@ -92,36 +93,7 @@ export interface ChromeControllerServer {
 
 // ── Factory ────────────────────────────────────────────────────────────────────
 
-export const ALLOWED_BATCH_ACTIONS = new Set([
-  'createTab',
-  'queryTabs',
-  'selectTab',
-  'removeTab',
-  'updateTab',
-  'executeScript',
-  'clickSelector',
-  'fillSelector',
-  'selectOption',
-  'snapshotElements',
-  'getPageErrors',
-  'captureScreenshot',
-  'captureVideo',
-  'releaseTab',
-  'ensureDebugger',
-  'attachDebugger',
-  'detachDebugger',
-  'visualizeAction',
-  'evaluateOnPage',
-  'getConsoleLogs',
-  'cleanupManagedTabs',
-  'setOverlayHidden',
-  'getOverlayState',
-  'sendCommand',
-]);
-
-/** Raw CDP stays out of batches except the input methods chrome_type_text and
- *  chrome_mouse send. Keep in step with BATCH_CDP_METHODS in the extension. */
-export const BATCH_CDP_METHODS = new Set(['Input.insertText', 'Input.dispatchMouseEvent']);
+export { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS };
 
 /**
  * The items of a batch body, or undefined when the body is a single command.
