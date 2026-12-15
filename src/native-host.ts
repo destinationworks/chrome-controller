@@ -14,7 +14,8 @@ import {
   peerForwardTimeoutMs,
   PROFILE_PROBE_WAIT_MS,
 } from './chrome-wait.js';
-import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
+import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './batch-constants.js';
+import { getSocketPath, SOCKET_PATH } from './socket-path.js';
 import {
   loadPqcClientConfig,
   loadPqcServerConfig,
@@ -24,20 +25,7 @@ import {
   type PqcServerConfig,
 } from './pqc-ipc.js';
 
-export function getSocketPath(): string {
-  if (process.platform === 'win32') {
-    return '\\\\.\\pipe\\chrome-controller-ipc';
-  }
-  if (process.env.CHROME_CONTROLLER_SOCKET) {
-    return process.env.CHROME_CONTROLLER_SOCKET;
-  }
-  if (process.env.XDG_RUNTIME_DIR) {
-    return path.join(process.env.XDG_RUNTIME_DIR, 'chrome-controller', 'run.sock');
-  }
-  return path.join(os.homedir(), '.chrome-controller', 'run', 'chrome-controller.sock');
-}
-
-export const SOCKET_PATH = getSocketPath();
+export { getSocketPath, SOCKET_PATH };
 
 export function ensureSocketDir(socketPath: string): void {
   if (process.platform !== 'win32') {

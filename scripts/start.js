@@ -63,6 +63,10 @@ function needsRebuild() {
     ['src/server.ts', 'dist/server.js'],
     ['src/index.ts', 'dist/index.js'],
     ['src/mcp.ts', 'dist/mcp.js'],
+    ['src/mcp-runtime.ts', 'dist/mcp-runtime.js'],
+    ['src/mcp-shared.ts', 'dist/mcp-shared.js'],
+    ['src/batch-constants.ts', 'dist/batch-constants.js'],
+    ['src/socket-path.ts', 'dist/socket-path.js'],
   ];
   for (const [srcRel, distRel] of pairs) {
     const srcPath = join(ROOT, srcRel);

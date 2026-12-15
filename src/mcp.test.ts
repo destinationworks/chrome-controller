@@ -11,7 +11,8 @@ import * as net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PassThrough } from 'node:stream';
 import {
   readDiscovery,
   getConfig,
@@ -24,10 +25,13 @@ import {
   HEALTH_PROBE_TIMEOUT_MS,
   HEALTH_CHROME_WAIT_MS,
   HostRejectedError,
+  MCP_TOOLS,
+  createMcpMessageHandler,
+  startStdioMcpServer,
   type IpcError,
 } from './mcp.js';
 import { removeDiscovery, writeDiscovery } from './discovery.js';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createChromeControllerServer, ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './server.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -2114,4 +2118,389 @@ test('chrome_batch and chrome_query_tabs schemas accurately cover all batch acti
   assert.throws(() => assertValueMatchesSchema({ queryInfo: { status: 'bogus' } }, queryTabsSchema, 'bad-status'), /not in enum/);
   assert.throws(() => assertValueMatchesSchema({ queryInfo: { windowType: 'sidepanel' } }, queryTabsSchema, 'bad-windowType'), /not in enum/);
   assert.throws(() => assertValueMatchesSchema({ queryInfo: { unexpected: true } }, queryTabsSchema, 'bad-query-key'), /undocumented property "unexpected"/);
+});
+
+test('MCP startup handshake and tools/list load zero node_modules and zero heavy runtime modules, then tools/call lazily loads runtime', { timeout: 20_000 }, async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-startup-isolation-'));
+  const outDir = path.join(tmpRoot, 'dist');
+  const preloadPath = path.join(tmpRoot, 'preload.mjs');
+  const loadedLogPath = path.join(tmpRoot, 'loaded.json');
+  const missingSocketPath = path.join(tmpRoot, 'missing.sock');
+  const tscBin = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../node_modules/.bin/tsc');
+  const tsconfigPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../tsconfig.json');
+  const repoNodeModules = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../node_modules');
+
+  try {
+    fs.symlinkSync(repoNodeModules, path.join(tmpRoot, 'node_modules'), 'dir');
+    execFileSync(
+      tscBin,
+      ['-p', tsconfigPath, '--outDir', outDir, '--declaration', 'false', '--declarationMap', 'false', '--sourceMap', 'false'],
+      { stdio: 'pipe' },
+    );
+
+    fs.writeFileSync(
+      preloadPath,
+      [
+        "import fs from 'node:fs';",
+        "import { registerHooks } from 'node:module';",
+        'const loaded = [];',
+        'registerHooks({',
+        '  load(url, context, nextLoad) {',
+        '    loaded.push(url);',
+        '    return nextLoad(url, context);',
+        '  },',
+        '});',
+        "process.on('exit', () => {",
+        '  const out = process.env.MCP_LOADED_MODULES_OUT;',
+        '  if (out) fs.writeFileSync(out, JSON.stringify(loaded));',
+        '});',
+      ].join('\n'),
+    );
+
+    const mcpJsPath = path.join(outDir, 'mcp.js');
+    const child = spawn(process.execPath, ['--import', pathToFileURL(preloadPath).href, mcpJsPath], {
+      env: { ...process.env, MCP_LOADED_MODULES_OUT: loadedLogPath, CHROME_CONTROLLER_SOCKET: missingSocketPath },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stdoutBuf = '';
+    let stderr = '';
+    const responses: Array<{ id: number | null; result?: Record<string, unknown>; error?: { code: number } }> = [];
+    const waiters: Array<() => void> = [];
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString();
+      while (stdoutBuf.includes('\n')) {
+        const idx = stdoutBuf.indexOf('\n');
+        const line = stdoutBuf.slice(0, idx).trim();
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        if (line) responses.push(JSON.parse(line));
+      }
+      for (const wake of waiters.splice(0)) wake();
+    });
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+
+    const waitForResponseCount = (expected: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (responses.length >= expected) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${expected} responses (got ${responses.length})`)), 5000);
+        const check = () => {
+          if (responses.length >= expected) {
+            clearTimeout(timer);
+            resolve();
+          } else {
+            waiters.push(check);
+          }
+        };
+        waiters.push(check);
+      });
+
+    const sendLine = (msg: Record<string, unknown>) => {
+      child.stdin.write(`${JSON.stringify(msg)}\n`);
+    };
+
+    // Phase 1: startup + discovery must complete without loading runtime/node_modules.
+    sendLine({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'isolation-test', version: '1.0' } },
+    });
+    sendLine({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    sendLine({ jsonrpc: '2.0', id: 2, method: 'server/discover' });
+    sendLine({ jsonrpc: '2.0', id: 3, method: 'ping' });
+    sendLine({ jsonrpc: '2.0', id: 4, method: 'tools/list' });
+    await waitForResponseCount(4);
+
+    // Phase 2: inspect loaded modules right after tools/list? Verify after exit AND also exercise
+    // a real compiled tools/call (chrome_controller_health) in a second short-lived check or here.
+    child.stdin.end();
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    assert.equal(exitCode, 0, `MCP server exited with ${exitCode}: ${stderr}`);
+
+    assert.equal(responses.length, 4, `Expected 4 responses (notification must produce none), got ${responses.length}`);
+    assert.equal(responses[0].id, 1);
+    assert.equal(responses[0].result?.protocolVersion, '2025-11-25');
+    assert.deepEqual(responses[0].result?.serverInfo, { name: 'chrome-controller', version: '1.3.3' });
+    assert.equal(responses[1].id, 2);
+    assert.equal(responses[1].error?.code, -32601);
+    assert.equal(responses[2].id, 3);
+    assert.deepEqual(responses[2].result, {});
+    assert.equal(responses[3].id, 4);
+    assert.equal((responses[3].result?.tools as unknown[])?.length, MCP_TOOLS.length);
+
+    const loadedUrls = JSON.parse(fs.readFileSync(loadedLogPath, 'utf8')) as string[];
+    const fileUrls = loadedUrls.filter((u) => u.startsWith('file://'));
+    const nodeModuleUrls = fileUrls.filter((u) => u.includes('/node_modules/'));
+    assert.deepEqual(nodeModuleUrls, [], `Expected zero node_modules loaded at startup, got:\n${nodeModuleUrls.join('\n')}`);
+
+    const forbiddenRuntimeFiles = [
+      '/mcp-runtime.js',
+      '/pqc-ipc.js',
+      '/native-host.js',
+      '/watchdog.js',
+      '/server.js',
+      '/ipc-client.js',
+      '/tool-helpers.js',
+    ];
+    for (const forbidden of forbiddenRuntimeFiles) {
+      assert.ok(
+        !fileUrls.some((u) => u.endsWith(forbidden)),
+        `Startup loaded heavy runtime module ${forbidden}: ${fileUrls.join(', ')}`,
+      );
+    }
+
+    // Phase 3: run compiled dist/mcp.js and exercise chrome_controller_health via tools/call
+    // to confirm compiled lazy-loading of mcp-runtime.js works when the host is down.
+    const healthOut = execFileSync(
+      process.execPath,
+      [mcpJsPath],
+      {
+        env: { ...process.env, CHROME_CONTROLLER_SOCKET: missingSocketPath },
+        input: [
+          JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } }),
+          JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'chrome_controller_health', arguments: {} } }),
+        ].join('\n') + '\n',
+        encoding: 'utf8',
+      },
+    );
+    const healthLines = healthOut.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result?: { content?: Array<{ text: string }> } });
+    assert.equal(healthLines.length, 2);
+    const report = JSON.parse(healthLines[1].result!.content![0].text) as { success: boolean; hostState: string };
+    assert.equal(report.success, false);
+    assert.equal(report.hostState, 'down');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('MCP client stdio transport lazily loads runtime on tools/call and handles both success and tool errors', { timeout: MCP_LIST_TOOLS_TIMEOUT_MS }, async () => {
+  const socketDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-stdio-call-'));
+  const socketPath = path.join(socketDir, 'ipc.sock');
+  const server = net.createServer((socket) => {
+    attachPqcFakeServer(socket, mcpPqcCfg!, (req, responder) => {
+      responder.sendEncrypted({
+        success: true,
+        result: [{ id: 42, title: 'Lazy Loaded Tab', actionSeen: req.action }],
+      });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--import', 'tsx', MCP_ENTRY_PATH],
+    env: {
+      ...process.env,
+      CHROME_CONTROLLER_SOCKET: socketPath,
+    },
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'mcp-lazy-call-client', version: '1.0.0' }, { capabilities: {} });
+
+  try {
+    await client.connect(transport, { timeout: MCP_LIST_TOOLS_TIMEOUT_MS });
+    await client.ping({ timeout: MCP_LIST_TOOLS_TIMEOUT_MS });
+
+    const okResult = await client.callTool(
+      { name: 'chrome_query_tabs', arguments: {} },
+      undefined,
+      { timeout: MCP_LIST_TOOLS_TIMEOUT_MS },
+    );
+    assert.notEqual(okResult.isError, true);
+    const content = okResult.content as Array<{ type: string; text: string }>;
+    assert.equal(content[0].type, 'text');
+    const parsed = JSON.parse(content[0].text) as Array<{ id: number; title: string; actionSeen: string }>;
+    assert.deepEqual(parsed, [{ id: 42, title: 'Lazy Loaded Tab', actionSeen: 'queryTabs' }]);
+
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const errResult = await client.callTool(
+      { name: 'chrome_query_tabs', arguments: {} },
+      undefined,
+      { timeout: MCP_LIST_TOOLS_TIMEOUT_MS },
+    );
+    assert.equal(errResult.isError, true);
+    const errContent = errResult.content as Array<{ type: string; text: string }>;
+    assert.match(errContent[0].text, /NATIVE_IPC_UNAVAILABLE/);
+  } finally {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(socketDir, { recursive: true, force: true });
+  }
+});
+
+test('createMcpMessageHandler negotiates protocol versions and rejects invalid JSON-RPC payloads', async () => {
+  let called = 0;
+  const handle = createMcpMessageHandler(async (name, args) => {
+    called += 1;
+    return { content: [{ type: 'text', text: `${name}:${JSON.stringify(args)}` }] };
+  });
+
+  // Protocol negotiation: known version echoed, unknown version falls back to latest.
+  const initKnown = await handle(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 'init-1',
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05' },
+  }));
+  assert.equal((initKnown?.result as { protocolVersion: string }).protocolVersion, '2024-11-05');
+
+  const initUnknown = await handle(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 0,
+    method: 'initialize',
+    params: { protocolVersion: '2099-01-01' },
+  }));
+  assert.equal(initUnknown?.id, 0);
+  assert.equal((initUnknown?.result as { protocolVersion: string }).protocolVersion, '2025-11-25');
+
+  // Non-object params are rejected across initialize, ping, tools/list, and tools/call.
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'initialize', params: ['invalid'] })))?.error?.code, -32602);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 31, method: 'ping', params: 123 })))?.error?.code, -32602);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 32, method: 'tools/list', params: 'bad' })))?.error?.code, -32602);
+
+  // Malformed JSON, non-objects, and invalid JSON-RPC envelopes.
+  assert.equal((await handle('{not valid json'))?.error?.code, -32700);
+  assert.equal((await handle('"a raw json string"'))?.error?.code, -32600);
+  assert.equal((await handle('[1, 2, 3]'))?.error?.code, -32600);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '1.0', id: 4, method: 'ping' })))?.error?.code, -32600);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 5, method: '' })))?.error?.code, -32600);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: { bad: true }, method: 'ping' })))?.error?.code, -32600);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: null, method: 'ping' })))?.id, null);
+
+  // Notifications (including tools/call without id) neither execute handlers nor produce responses.
+  assert.equal(await handle(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })), undefined);
+  assert.equal(await handle(JSON.stringify({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'demo' } })), undefined);
+  assert.equal(called, 0);
+  assert.equal(await handle('   '), undefined);
+
+  // tools/call validation and error wrapping (including non-Error rejections).
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: {} })))?.error?.code, -32602);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 61, method: 'tools/call', params: { name: '' } })))?.error?.code, -32602);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'ping', arguments: ['not-object'] } })))?.error?.code, -32602);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 71, method: 'tools/call', params: { name: 'ping', arguments: null } })))?.error?.code, -32602);
+  assert.equal((await handle(JSON.stringify({ jsonrpc: '2.0', id: 72, method: 'tools/call', params: { name: 'ping', arguments: 'bad' } })))?.error?.code, -32602);
+
+  const okCall = await handle(JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'demo', arguments: { x: 1 } } }));
+  assert.deepEqual(okCall?.result, { content: [{ type: 'text', text: 'demo:{"x":1}' }] });
+
+  const throwingHandle = createMcpMessageHandler(async (name) => {
+    if (name === 'null-throw') throw null;
+    throw new Error('boom');
+  });
+  const errCall = await throwingHandle(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'demo' } }));
+  assert.deepEqual(errCall?.result, { isError: true, content: [{ type: 'text', text: 'Error: boom' }] });
+  const nullErrCall = await throwingHandle(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'null-throw' } }));
+  assert.deepEqual(nullErrCall?.result, { isError: true, content: [{ type: 'text', text: 'Error: null' }] });
+});
+
+test('startStdioMcpServer handles split multi-byte UTF-8, multi-line chunks exceeding maxBufferBytes, oversized-frame recovery, and EOF with in-flight calls', async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const lines: string[] = [];
+  const waiters: Array<() => void> = [];
+  let outBuf = '';
+  stdout.on('data', (chunk: Buffer) => {
+    outBuf += chunk.toString('utf8');
+    while (outBuf.includes('\n')) {
+      const idx = outBuf.indexOf('\n');
+      lines.push(outBuf.slice(0, idx));
+      outBuf = outBuf.slice(idx + 1);
+    }
+    for (const wake of waiters.splice(0)) wake();
+  });
+
+  const waitForLines = (count: number) =>
+    new Promise<void>((resolve, reject) => {
+      if (lines.length >= count) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${count} stdout lines (got ${lines.length})`)), 3000);
+      const check = () => {
+        if (lines.length >= count) {
+          clearTimeout(timer);
+          resolve();
+        } else {
+          waiters.push(check);
+        }
+      };
+      waiters.push(check);
+    });
+
+  let releaseInFlight!: () => void;
+  const inFlightGate = new Promise<void>((resolve) => { releaseInFlight = resolve; });
+
+  const srv = startStdioMcpServer(
+    stdin,
+    stdout,
+    async (name, args) => {
+      if (name === 'slow') await inFlightGate;
+      return { content: [{ type: 'text', text: `${name}:${String(args.text)}` }] };
+    },
+    { maxBufferBytes: 128 },
+  );
+
+  try {
+    // 1. Split a multi-byte UTF-8 emoji across two chunks with CRLF line ending.
+    const msgBuf = Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: '🚀' } } })}\r\n`, 'utf8');
+    const emojiIdx = msgBuf.indexOf(0xf0);
+    stdin.write(msgBuf.subarray(0, emojiIdx + 2));
+    stdin.write(msgBuf.subarray(emojiIdx + 2));
+    await waitForLines(1);
+
+    // 2. Two valid lines in ONE chunk whose combined byte length exceeds maxBufferBytes (128).
+    const twoPings =
+      `${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'ping', params: { pad: 'a'.repeat(40) } })}\n` +
+      `${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping', params: { pad: 'b'.repeat(40) } })}\n`;
+    assert.ok(Buffer.byteLength(twoPings) > 128);
+    stdin.write(twoPings);
+    await waitForLines(3);
+
+    // 3. Two oversized lines in ONE chunk must BOTH be rejected, followed by a valid ping.
+    stdin.write(`${'x'.repeat(150)}\n${'y'.repeat(150)}\n${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' })}\n`);
+    await waitForLines(6);
+
+    // 4. Send an async tools/call without trailing newline and immediately close stdin (EOF)
+    //    before the handler resolves; its response must still be written once resolved.
+    stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'slow', arguments: { text: 'eof-ok' } } }));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(lines.length, 6);
+    releaseInFlight();
+    await waitForLines(7);
+
+    const parsed = lines.map((l) => JSON.parse(l) as { id: number | null; result?: { content?: Array<{ text: string }> }; error?: { code: number } });
+    assert.equal(parsed[0].id, 1);
+    assert.equal(parsed[0].result?.content?.[0].text, 'echo:🚀');
+    assert.equal(parsed[1].id, 10);
+    assert.deepEqual(parsed[1].result, {});
+    assert.equal(parsed[2].id, 11);
+    assert.deepEqual(parsed[2].result, {});
+    assert.equal(parsed[3].id, null);
+    assert.equal(parsed[3].error?.code, -32600);
+    assert.equal(parsed[4].id, null);
+    assert.equal(parsed[4].error?.code, -32600);
+    assert.equal(parsed[5].id, 2);
+    assert.deepEqual(parsed[5].result, {});
+    assert.equal(parsed[6].id, 3);
+    assert.equal(parsed[6].result?.content?.[0].text, 'slow:eof-ok');
+  } finally {
+    releaseInFlight();
+    srv.close();
+  }
+});
+
+test('startStdioMcpServer handles stdout error cleanly without throwing', () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const srv = startStdioMcpServer(stdin, stdout);
+  stdout.emit('error', Object.assign(new Error('EPIPE'), { code: 'EPIPE' }));
+  stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' })}\n`);
+  srv.close();
 });
