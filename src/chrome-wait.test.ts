@@ -336,19 +336,30 @@ test('a routed request: probes, then the forward, all inside the client wait', (
   // sub-second probe cap reports a healthy owner as missing.
   assert.equal(ROUTING_PROBE_WAIT_MS, DEFAULT_CHROME_WAIT_MS);
   assert.ok(ROUTING_COLLISION_GRACE_MS > 0 && ROUTING_COLLISION_GRACE_MS < ROUTING_PROBE_WAIT_MS);
-  const cases: [string, Record<string, unknown>][] = [
-    ...REQUESTS,
-    ['extractSecretGuarded', { tabId: 1 }],
-    ['injectSecretGuarded', { tabId: 1, timeoutMs: 1 }],
-    ['createTab', { url: 'https://example.test' }],
+
+  // The worst case of each path native-host.ts can take, phase by phase. Routing
+  // is one phase however many items or profiles there are: a batch resolves its
+  // tab and createTab items together, and a guarded probe's admission fallback
+  // shares the probe's wait.
+  const guarded = { tabId: 1 };
+  const click = { tabId: 1, selector: '#go' };
+  const capture = { tabId: 1, fps: 30, duration: 2 };
+  const batch = { actions: [{ action: 'clickSelector', tabId: 1 }, { action: 'createTab', url: 'https://x.test' }] };
+  const paths: [string, string, Record<string, unknown>, number][] = [
+    ['tab action, owner is the leader', 'clickSelector', click, ROUTING_PROBE_WAIT_MS + chromeWaitMs('clickSelector', click)],
+    ['tab action, owner is a peer', 'clickSelector', click, ROUTING_PROBE_WAIT_MS + peerForwardTimeoutMs('clickSelector', click)],
+    ['long capture on a peer', 'captureVideo', capture, ROUTING_PROBE_WAIT_MS + peerForwardTimeoutMs('captureVideo', capture)],
+    ['guarded, owner is the leader', 'extractSecretGuarded', guarded, ROUTING_PROBE_WAIT_MS + 3 * DEFAULT_CHROME_WAIT_MS],
+    ['guarded, owner is a peer', 'injectSecretGuarded', guarded, ROUTING_PROBE_WAIT_MS + peerForwardTimeoutMs('injectSecretGuarded', guarded)],
+    ['guarded, explicit profileId', 'extractSecretGuarded', { ...guarded, profileId: 'p' }, peerForwardTimeoutMs('extractSecretGuarded', guarded)],
+    ['createTab on a peer', 'createTab', { url: 'https://x.test' }, ROUTING_PROBE_WAIT_MS + peerForwardTimeoutMs('createTab', {})],
+    ['batch with a createTab item, one peer', 'batch', batch, ROUTING_PROBE_WAIT_MS + peerForwardTimeoutMs('batch', batch)],
   ];
-  for (const [action, params] of cases) {
-    const label = `${action} ${JSON.stringify(params).slice(0, 80)}`;
-    const forward = peerForwardTimeoutMs(action, params);
+  for (const [label, action, params, hostWorstMs] of paths) {
     const routed = routedRequestBudgetMs(action, params);
     const client = ipcClientTimeoutMs(action, params);
-    assert.equal(routed, ROUTING_PROBE_WAIT_MS + forward, `${label}: routing budget is probes plus the forward`);
-    assert.ok(routed < client, `${label}: client ${client} must outlast the leader's routed budget ${routed}`);
+    assert.ok(hostWorstMs <= routed, `${label}: worst case ${hostWorstMs} ms within the leader budget ${routed} ms`);
+    assert.ok(routed < client, `${label}: client ${client} ms outlasts the leader budget ${routed} ms`);
   }
   assert.equal(routedRequestBudgetMs('hostPing', {}), HOST_LOCAL_WAIT_MS);
 });

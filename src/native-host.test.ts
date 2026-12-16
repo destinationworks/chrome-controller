@@ -2234,6 +2234,265 @@ test('tab routing waits for a slow but healthy owner instead of a sub-second pro
   }
 });
 
+// Chrome scripted below requestFromChrome, so the host's own pendingRequests,
+// timers and late-answer handling all run.
+type ChromeScript = (msg: Record<string, unknown>) => { delayMs?: number; result?: unknown; error?: string };
+function scriptChrome(host: NativeMessagingHost, name: string, log: string[], fn: ChromeScript): void {
+  const receive = (host as unknown as { handleMessageFromChrome(m: Record<string, unknown>): void })
+    .handleMessageFromChrome.bind(host);
+  host.sendToChrome = (payload) => {
+    const msg = payload as Record<string, unknown>;
+    log.push(`${name}:${String(msg.action)}`);
+    const out = fn(msg);
+    setTimeout(() => {
+      receive(out.error !== undefined ? { id: msg.id, error: out.error } : { id: msg.id, result: out.result });
+    }, out.delayMs ?? 0);
+  };
+}
+
+test('a routing probe left running after an ordinary call does not block a later guarded action', async () => {
+  if (process.platform === 'win32') return;
+  // Review finding: the collision grace returns while a slow profile's hasTab is
+  // still pending; guarded actions refused while any request was pending, so the
+  // next guarded call on that host failed for up to a full routing wait.
+  const mesh = await startTwoProfileMesh('nmh-mesh-orphan-probe-', 'prof_lead', 'prof_peer');
+  const log: string[] = [];
+  let releasePage!: () => void;
+  const pageHeld = new Promise<void>((resolve) => { releasePage = resolve; });
+  scriptChrome(mesh.leader, 'lead', log, (msg) => {
+    if (msg.action === 'hasTab') return { delayMs: 3000, result: { exists: false } };
+    if (msg.action === 'preflightSecretTarget') return { result: { tabId: msg.targetTabId } };
+    if (msg.action === 'evaluateOnPage') return { result: guardedPagePayload('SyntheticAfterOrphanValue') };
+    if (msg.action === 'snapshotElements') return { delayMs: 2500, result: { success: true, elements: [] } };
+    return { error: `unexpected ${String(msg.action)}` };
+  });
+  scriptChrome(mesh.peer, 'peer', log, (msg) => {
+    if (msg.action === 'hasTab') return { result: { exists: msg.tabId === 51 } };
+    if (msg.action === 'clickSelector') return { result: { clicked: msg.tabId } };
+    return { error: `unexpected ${String(msg.action)}` };
+  });
+  const pending = () => (mesh.leader as unknown as { pendingRequests: Map<number, unknown> }).pendingRequests.size;
+  try {
+    const click = await ipcRequest(mesh.socket, { id: 1, action: 'clickSelector', tabId: 51, selector: '#go' });
+    assert.equal(click.success, true, String(click.error));
+    assert.equal(pending(), 1, 'the leader probe is still running after the grace');
+
+    const guarded = await ipcRequest(mesh.socket, {
+      id: 2, action: 'extractSecretGuarded', tabId: 7, selector: '#k', profileId: 'prof_lead',
+    });
+    assert.equal(guarded.success, true, String(guarded.error));
+    assert.equal((guarded.result as { value?: unknown }).value, 'SyntheticAfterOrphanValue');
+
+    // A request that can return page data still holds guarded actions off.
+    const snapshot = ipcRequest(mesh.socket, { id: 3, action: 'snapshotElements', tabId: 8, profileId: 'prof_lead' });
+    await new Promise((r) => setTimeout(r, 300));
+    const refused = await ipcRequest(mesh.socket, {
+      id: 4, action: 'extractSecretGuarded', tabId: 7, selector: '#k', profileId: 'prof_lead',
+    });
+    assert.equal(refused.success, false);
+    assert.match(String(refused.error), /already in progress/);
+    releasePage();
+    await snapshot;
+    await pageHeld;
+  } finally {
+    await new Promise((r) => setTimeout(r, 3200));
+    mesh.close();
+  }
+});
+
+test('guarded routing waits for every profile, past the collision grace', async () => {
+  if (process.platform === 'win32') return;
+  for (const lateClaim of [false, true]) {
+    const mesh = await startTwoProfileMesh('nmh-mesh-guarded-waits-all-', 'prof_lead', 'prof_peer');
+    let peerPageActions = 0;
+    // @ts-expect-error Mock Chrome RPC: the owner answers at once
+    mesh.leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+      if (action === 'hasTab') return { exists: params.tabId === 55 };
+      if (action === 'preflightSecretTarget') return { tabId: params.targetTabId };
+      if (action === 'evaluateOnPage') return guardedPagePayload('SyntheticWaitAllValue');
+      throw new Error(`unexpected leader action ${action}`);
+    };
+    // @ts-expect-error Mock Chrome RPC: the other profile answers well after the grace
+    mesh.peer.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+      if (action === 'hasTab') {
+        await new Promise((r) => setTimeout(r, 2000));
+        return { exists: lateClaim && params.tabId === 55 };
+      }
+      peerPageActions += 1;
+      throw new Error(`unexpected peer action ${action}`);
+    };
+    try {
+      const res = await ipcRequest(mesh.socket, { id: 1, action: 'extractSecretGuarded', tabId: 55, selector: '#k' });
+      if (lateClaim) {
+        assert.equal(res.success, false);
+        assert.match(String(res.error), /multiple Chrome profiles/);
+      } else {
+        assert.equal(res.success, true, String(res.error));
+        assert.equal((res.result as { value?: unknown }).value, 'SyntheticWaitAllValue');
+      }
+      assert.equal(peerPageActions, 0);
+    } finally {
+      mesh.close();
+    }
+  }
+});
+
+test('guarded ownership probes fail closed on wrong, malformed, busy, or doubled answers', async () => {
+  if (process.platform === 'win32') return;
+  const cases: Array<{
+    name: string;
+    expect: RegExp;
+    setup(mesh: Awaited<ReturnType<typeof startTwoProfileMesh>>, chromeCalls: string[]): void;
+  }> = [
+    {
+      name: 'admission acknowledges a different tab',
+      expect: /Guarded target routing failed: tab 91.*prof_lead \(locked by a protected tab; ownership unverified\)/,
+      setup(mesh) {
+        // @ts-expect-error Mock Chrome RPC
+        mesh.leader.requestFromChrome = async (action: string) => {
+          if (action === 'hasTab') throw new Error(PROTECTED_TAB_LOCK);
+          if (action === 'preflightSecretTarget') return { tabId: 92 };
+          throw new Error(`unexpected ${action}`);
+        };
+        // @ts-expect-error Mock Chrome RPC
+        mesh.peer.requestFromChrome = async (action: string) => {
+          if (action === 'hasTab') return { exists: false };
+          throw new Error(`unexpected ${action}`);
+        };
+      },
+    },
+    {
+      name: 'peer answers the ownership probe with a malformed result',
+      expect: /Cannot verify unique tabId 91.*prof_peer \(invalid ownership answer\)/,
+      setup(mesh) {
+        // @ts-expect-error Mock Chrome RPC
+        mesh.leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+          if (action === 'hasTab') return { exists: params.tabId === 91 };
+          throw new Error(`unexpected ${action}`);
+        };
+        (mesh.peer as unknown as { probeGuardedTabLocal: () => Promise<unknown> }).probeGuardedTabLocal =
+          async () => ({ exists: 'yes' });
+      },
+    },
+    {
+      name: 'peer is running its own guarded action',
+      expect: /Cannot verify unique tabId 91.*prof_peer \(a guarded action is in progress\)/,
+      setup(mesh, chromeCalls) {
+        // @ts-expect-error Mock Chrome RPC
+        mesh.leader.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+          if (action === 'hasTab') return { exists: params.tabId === 91 };
+          throw new Error(`unexpected ${action}`);
+        };
+        (mesh.peer as unknown as { sensitiveExtractionInProgress: boolean }).sensitiveExtractionInProgress = true;
+        // @ts-expect-error Mock Chrome RPC
+        mesh.peer.requestFromChrome = async (action: string) => {
+          chromeCalls.push(`peer:${action}`);
+          throw new Error(`unexpected ${action}`);
+        };
+      },
+    },
+    {
+      name: 'two locked profiles both admit the tab',
+      expect: /Tab 91 exists in multiple Chrome profiles/,
+      setup(mesh) {
+        for (const host of [mesh.leader, mesh.peer]) {
+          // @ts-expect-error Mock Chrome RPC
+          host.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+            if (action === 'hasTab') throw new Error(PROTECTED_TAB_LOCK);
+            if (action === 'preflightSecretTarget') return { tabId: params.targetTabId };
+            throw new Error(`unexpected ${action}`);
+          };
+        }
+      },
+    },
+  ];
+  for (const c of cases) {
+    const mesh = await startTwoProfileMesh('nmh-mesh-probe-checks-', 'prof_lead', 'prof_peer');
+    const chromeCalls: string[] = [];
+    c.setup(mesh, chromeCalls);
+    try {
+      const res = await ipcRequest(mesh.socket, { id: 1, action: 'extractSecretGuarded', tabId: 91, selector: '#k' });
+      assert.equal(res.success, false, c.name);
+      assert.match(String(res.error), c.expect, `${c.name}: ${String(res.error)}`);
+      assert.deepEqual(chromeCalls, [], `${c.name}: a busy host never asks Chrome`);
+    } finally {
+      mesh.close();
+    }
+  }
+});
+
+test('createTab waits for a slow focused profile instead of taking the first answer', async () => {
+  if (process.platform === 'win32') return;
+  const mesh = await startTwoProfileMesh('nmh-mesh-create-focused-', 'prof_lead', 'prof_peer');
+  // @ts-expect-error Mock Chrome RPC: windowless, answers at once
+  mesh.leader.requestFromChrome = async (action: string) => {
+    if (action === 'getProfileSummary') return { windowCount: 0, hasFocusedWindow: false, tabCount: 0 };
+    if (action === 'createTab') return { id: 61, windowId: 1 };
+    throw new Error(`unexpected leader action ${action}`);
+  };
+  // @ts-expect-error Mock Chrome RPC: focused, answers after the grace
+  mesh.peer.requestFromChrome = async (action: string) => {
+    if (action === 'getProfileSummary') {
+      await new Promise((r) => setTimeout(r, 1500));
+      return { windowCount: 1, hasFocusedWindow: true, tabCount: 3 };
+    }
+    if (action === 'createTab') return { id: 62, windowId: 2 };
+    throw new Error(`unexpected peer action ${action}`);
+  };
+  try {
+    const created = await ipcRequest(mesh.socket, { id: 1, action: 'createTab', url: 'https://focused.test' });
+    assert.equal(created.success, true, String(created.error));
+    assert.deepEqual(created.result, { id: 62, windowId: 2, profileId: 'prof_peer' });
+  } finally {
+    mesh.close();
+  }
+});
+
+test('a batch routes its createTab items in the same single routing phase as its tab items', async () => {
+  if (process.platform === 'win32') return;
+  // Review finding: a createTab item used to start a second routing phase with a
+  // fresh budget after the batch's own probes, outside the client's wait.
+  const mesh = await startTwoProfileMesh('nmh-mesh-batch-create-', 'prof_lead', 'prof_peer');
+  const leaderCalls: string[] = [];
+  const peerCalls: string[] = [];
+  // @ts-expect-error Mock Chrome RPC
+  mesh.leader.requestFromChrome = async (action: string) => {
+    leaderCalls.push(action);
+    if (action === 'hasTab') return { exists: false };
+    if (action === 'getProfileSummary') return { windowCount: 1, hasFocusedWindow: false, tabCount: 1 };
+    throw new Error(`unexpected leader action ${action}`);
+  };
+  // @ts-expect-error Mock Chrome RPC
+  mesh.peer.requestFromChrome = async (action: string, params: Record<string, unknown>) => {
+    peerCalls.push(action);
+    if (action === 'hasTab') return { exists: params.tabId === 51 };
+    if (action === 'getProfileSummary') return { windowCount: 1, hasFocusedWindow: true, tabCount: 2 };
+    if (action === 'batch') {
+      const items = params.actions as Array<Record<string, unknown>>;
+      return { mode: 'parallel', success: true, results: items.map((item, index) => ({ index, action: item.action, success: true })) };
+    }
+    throw new Error(`unexpected peer action ${action}`);
+  };
+  try {
+    const res = await ipcRequest(mesh.socket, {
+      id: 1,
+      action: 'batch',
+      actions: [
+        { action: 'clickSelector', tabId: 51, selector: '#go' },
+        { action: 'createTab', url: 'https://batch.test' },
+      ],
+    });
+    assert.equal(res.success, true, String(res.error));
+    assert.equal((res.result as { success?: unknown }).success, true, JSON.stringify(res.result));
+    assert.deepEqual(peerCalls.filter((a) => a !== 'hasTab' && a !== 'getProfileSummary'), ['batch'],
+      'both items resolved to the focused peer and went over as one batch');
+    assert.equal(leaderCalls.filter((a) => a === 'getProfileSummary').length, 1, 'one summary probe per profile');
+    assert.equal(peerCalls.filter((a) => a === 'getProfileSummary').length, 1, 'one summary probe per profile');
+  } finally {
+    mesh.close();
+  }
+});
+
 test('IPC clients cannot send the leader-to-peer guarded ownership probe', async () => {
   if (process.platform === 'win32') return;
   const mesh = await startTwoProfileMesh('nmh-mesh-probe-internal-', 'prof_lead', 'prof_peer');

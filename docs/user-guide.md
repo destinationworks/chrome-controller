@@ -330,6 +330,12 @@ not own the tab cannot prove it, so an unqualified guarded action fails closed w
 claims fails with `Guarded target routing failed: ...; no secret operation started`,
 which is distinct from an admission refusal by the owning profile.
 
+A new tab or window goes to the profile that has the requested window, else to
+the best-placed responsive profile (focused window, then any window, then any
+tab); routing stops early only on a focused profile. A batch routes all its tab
+and createTab items in one routing phase. Ownership probes left running after an
+early exit answer only ids and flags, so they never hold a guarded action off.
+
 Pass `profileId` (reported by `chrome_query_tabs` and `chrome_create_tab`) whenever
 more than one profile is connected: the request then goes straight to that profile
 with no probing. secure-clipboard-mcp's browser tools accept it as `profile_id`.
