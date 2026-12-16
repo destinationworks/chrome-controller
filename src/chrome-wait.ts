@@ -15,6 +15,10 @@
  *
  * The host and both clients derive their timeouts from this module, so the
  * ordering holds by construction rather than by keeping constants in step.
+ *
+ * With more than one Chrome profile connected, the leader host first asks every
+ * profile which one owns the tab (ROUTING_PROBE_WAIT_MS), then forwards; the
+ * client's wait covers both.
  */
 
 type Params = Record<string, unknown>;
@@ -42,10 +46,28 @@ export const IPC_CLIENT_MARGIN_MS = 2000;
 export const PEER_FORWARD_MARGIN_MS = 1000;
 
 /**
- * Short bounded wait used when the leader probes connected profiles for routing
- * (`hasTab`, `getProfileSummary`, `listProfiles`).
+ * Short bounded wait used when the leader lists connected profiles
+ * (`listProfiles`), which only reports and routes nothing.
  */
 export const PROFILE_PROBE_WAIT_MS = 3000;
+
+/**
+ * The leader's wait for connected profiles to say which one owns a tab (or which
+ * one should open a new tab) before it routes a request there. Every probe is an
+ * ordinary Chrome round trip and is exactly as slow as Chrome is: on a loaded
+ * machine (2026-12-16, load average ~100 with heavy swapping) 28% of hasTab
+ * round trips took over 800 ms and spikes reached 3-15 s in every profile at
+ * once. A shorter cap reports a healthy owner as missing.
+ */
+export const ROUTING_PROBE_WAIT_MS = DEFAULT_CHROME_WAIT_MS;
+
+/**
+ * Once one profile has answered a routing probe usefully (claimed the tab, or
+ * reported its windows), how long the leader still waits for the others before
+ * an ordinary action proceeds. Bounds the delay a silent profile adds. A guarded
+ * secret action never uses it: it waits for every profile to answer.
+ */
+export const ROUTING_COLLISION_GRACE_MS = 800;
 
 /** The client's wait for an answer the host gives by itself, without Chrome
  *  (hostPing). A Chrome budget does not apply; this matches the watchdog's probe. */
@@ -242,14 +264,26 @@ export function peerForwardTimeoutMs(action: string, params: Params): number {
 }
 
 /**
- * How long an IPC client waits for the host: the host's own deadline for this
- * request plus the delivery margin. hostPing, which the host answers without
- * Chrome, gets the short local wait instead. A guarded secret action takes up to three
- * Chrome round trips at the ordinary wait, whatever the request says: target admission, the page
- * action, then closing the tab when it fails. A wait the host will reject is
- * answered at once, so the ordinary deadline is ample for it.
+ * The leader's whole budget for a request it routes among profiles: the routing
+ * probes, then the forward to the chosen profile. Strictly below the client's wait.
+ */
+export function routedRequestBudgetMs(action: string, params: Params): number {
+  if (HOST_LOCAL_ACTIONS.has(action)) return HOST_LOCAL_WAIT_MS;
+  return ROUTING_PROBE_WAIT_MS + peerForwardTimeoutMs(action, params);
+}
+
+/**
+ * How long an IPC client waits for the host: the leader's routing probes, the
+ * host's own deadline for this request, and the delivery margin. The client
+ * cannot know whether the host has other profiles to route among, so it always
+ * allows for routing. hostPing, which the host answers without Chrome, gets the
+ * short local wait instead. A guarded secret action takes up to three Chrome
+ * round trips at the ordinary wait after routing, whatever the request says:
+ * target admission, the page action, then closing the tab when it fails. A wait
+ * the host will reject is answered at once, so the ordinary deadline is ample for it.
+ * Companion contract: secure-clipboard-mcp src/chrome.rs `ipc_response_timeout`.
  */
 export function ipcClientTimeoutMs(action: string, params: Params): number {
   if (HOST_LOCAL_ACTIONS.has(action)) return HOST_LOCAL_WAIT_MS;
-  return hostDeadlineMsForRequest(action, params) + IPC_CLIENT_MARGIN_MS;
+  return ROUTING_PROBE_WAIT_MS + hostDeadlineMsForRequest(action, params) + IPC_CLIENT_MARGIN_MS;
 }

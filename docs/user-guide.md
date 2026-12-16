@@ -306,9 +306,33 @@ uses `targetTabId`, rather than
 `tabId`, so an older worker cannot reserve a guard for an unsupported action.
 Native host and extension support must both be deployed before guarded transfer
 works; there is no fallback to the legacy secret operation. IPC clients must
-budget all three ordinary round trips (admission, page operation, recovery close)
-plus their response margin; a client timeout may otherwise conceal the host's
-definitive fail-closed answer.
+budget the routing round trip and all three ordinary round trips (admission, page
+operation, recovery close) plus their response margin; a client timeout may
+otherwise conceal the host's definitive fail-closed answer.
+
+### Several Chrome profiles: routing and `profileId`
+
+With more than one Chrome profile connected, the leader host first asks every
+profile whether it owns the tab (`hasTab`), then forwards the request to the owner.
+Each probe is an ordinary Chrome round trip and waits up to `ROUTING_PROBE_WAIT_MS`
+(15 s, `src/chrome-wait.ts`); on a heavily loaded machine these round trips take
+several seconds, so the probes are never capped below one. An ordinary action
+proceeds `ROUTING_COLLISION_GRACE_MS` (800 ms) after one profile claims the tab, so
+a silent profile delays it by at most that. IPC clients budget one routing round
+trip on top of each request's own wait.
+
+A guarded action waits for every profile to answer. A profile that holds a
+protected tab refuses `hasTab` through its output lock; for a guarded action the
+host then asks that profile for metadata-only target admission instead, so a
+second guarded action in the same profile still routes. A locked profile that does
+not own the tab cannot prove it, so an unqualified guarded action fails closed with
+`Cannot verify unique tabId ...; pass profileId explicitly`. A tab no profile
+claims fails with `Guarded target routing failed: ...; no secret operation started`,
+which is distinct from an admission refusal by the owning profile.
+
+Pass `profileId` (reported by `chrome_query_tabs` and `chrome_create_tab`) whenever
+more than one profile is connected: the request then goes straight to that profile
+with no probing. secure-clipboard-mcp's browser tools accept it as `profile_id`.
 
 A tab can still disappear or navigate after admission. An uncertain failure once
 the actual secret operation begins retains the existing close-or-quarantine

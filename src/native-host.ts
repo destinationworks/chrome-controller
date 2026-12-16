@@ -13,6 +13,9 @@ import {
   HOST_LOCAL_WAIT_MS,
   peerForwardTimeoutMs,
   PROFILE_PROBE_WAIT_MS,
+  routedRequestBudgetMs,
+  ROUTING_COLLISION_GRACE_MS,
+  ROUTING_PROBE_WAIT_MS,
 } from './chrome-wait.js';
 import { ALLOWED_BATCH_ACTIONS, BATCH_CDP_METHODS } from './batch-constants.js';
 import { getSocketPath, SOCKET_PATH } from './socket-path.js';
@@ -298,6 +301,70 @@ function writeIpcJson(
 type TargetRef =
   | { kind: 'local'; profileId: string }
   | { kind: 'peer'; profileId: string; peer: PeerConnection };
+
+/** One profile's answer to "is this tab yours?". */
+interface TabProbe {
+  exists: boolean;
+  indeterminate?: boolean;
+  reason?: string;
+}
+
+function isTabProbe(value: unknown): value is TabProbe {
+  return isPlainRecord(value) &&
+    typeof value.exists === 'boolean' &&
+    (value.indeterminate === undefined || typeof value.indeterminate === 'boolean') &&
+    (value.reason === undefined || typeof value.reason === 'string');
+}
+
+/**
+ * Leader-to-peer request, never sent to Chrome or accepted from an IPC client:
+ * the peer answers "is this tab yours?" for a guarded action, falling back to
+ * metadata-only admission when its own output lock refuses hasTab.
+ */
+const GUARDED_OWNERSHIP_PROBE = '__probeGuardedTarget';
+
+// The extension's and the host's refusals of non-sensitive output while a
+// protected tab or a guarded action holds the lock (browserOutputLock).
+const OUTPUT_LOCK_PATTERN = /^Browser output is locked/;
+
+/**
+ * Collects routing probes run in parallel. Settles when every probe has
+ * answered, or `graceMs` after the first answer `isDecisive` accepts; a probe
+ * still running then reads as undefined. With no `isDecisive` it waits for all.
+ * Each probe bounds itself with its own timeout.
+ */
+function settleRoutingProbes<T>(
+  probes: Array<Promise<T>>,
+  isDecisive: ((value: T) => boolean) | null,
+  graceMs: number,
+): Promise<Array<T | undefined>> {
+  const results: Array<T | undefined> = new Array(probes.length).fill(undefined);
+  if (probes.length === 0) return Promise.resolve(results);
+  return new Promise((resolve) => {
+    let pending = probes.length;
+    let graceTimer: NodeJS.Timeout | null = null;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      resolve(results.slice());
+    };
+    const record = (index: number, value: T | undefined) => {
+      if (settled) return;
+      results[index] = value;
+      pending -= 1;
+      if (pending === 0) {
+        finish();
+      } else if (isDecisive && !graceTimer && value !== undefined && isDecisive(value)) {
+        graceTimer = setTimeout(finish, graceMs);
+      }
+    };
+    probes.forEach((probe, index) => {
+      probe.then((value) => record(index, value), () => record(index, undefined));
+    });
+  });
+}
 
 function extractExtensionIdFromArgv(argv: readonly string[] = process.argv): string | null {
   for (const arg of argv) {
@@ -1071,11 +1138,6 @@ export class NativeMessagingHost {
     return this.forwardToPeer(target.peer, action, cleanParams, timeoutOverrideMs);
   }
 
-  private routingProbeBudgetMs(action: string, params: Record<string, unknown>): number {
-    const overall = peerForwardTimeoutMs(action, params);
-    return Math.min(800, Math.max(100, Math.floor(overall / 3)));
-  }
-
   private async probeProfileSummary(
     target: TargetRef,
     probeTimeoutMs: number = PROFILE_PROBE_WAIT_MS,
@@ -1145,10 +1207,33 @@ export class NativeMessagingHost {
   private async probeHasTab(
     target: TargetRef,
     tabId: number,
-    probeTimeoutMs: number = PROFILE_PROBE_WAIT_MS,
-  ): Promise<{ exists: boolean; indeterminate?: boolean; reason?: string }> {
+    probeTimeoutMs: number = ROUTING_PROBE_WAIT_MS,
+    guarded = false,
+  ): Promise<TabProbe> {
     const startedAt = Date.now();
     const firstTimeoutMs = Math.max(50, Math.floor(probeTimeoutMs));
+    if (guarded) {
+      if (target.kind === 'local') return this.probeGuardedTabLocal(tabId, firstTimeoutMs);
+      try {
+        const res = await this.forwardToPeer(
+          target.peer,
+          GUARDED_OWNERSHIP_PROBE,
+          { tabId, timeoutMs: firstTimeoutMs },
+          firstTimeoutMs + 100,
+        );
+        return isTabProbe(res)
+          ? res
+          : { exists: false, indeterminate: true, reason: 'invalid ownership answer' };
+      } catch (error) {
+        const msg = (error as Error).message || '';
+        if (!/unknown action/i.test(msg)) {
+          return { exists: false, indeterminate: true, reason: msg };
+        }
+        // A peer host from before this probe existed: ask it the plain question.
+      }
+      const remainingMs = Math.max(50, firstTimeoutMs - (Date.now() - startedAt));
+      return this.probeHasTab(target, tabId, remainingMs);
+    }
     try {
       const res = await this.invokeOnTarget(
         target,
@@ -1181,15 +1266,60 @@ export class NativeMessagingHost {
     }
   }
 
+  /**
+   * This host's own answer to "is this tab yours?" for a guarded action. A
+   * protected tab anywhere in the profile makes the extension refuse hasTab, so a
+   * refusal by the output lock is followed by metadata-only target admission,
+   * which the extension answers while other protected tabs coexist and refuses
+   * while a guarded action runs. Admission reserves nothing and reads no page data.
+   */
+  private async probeGuardedTabLocal(tabId: number, timeoutMs: number): Promise<TabProbe> {
+    if (this.browserOutputQuarantined) {
+      return { exists: false, indeterminate: true, reason: 'browser output is quarantined' };
+    }
+    if (this.sensitiveExtractionInProgress) {
+      return { exists: false, indeterminate: true, reason: 'a guarded action is in progress' };
+    }
+    const startedAt = Date.now();
+    const plain = await this.probeHasTab({ kind: 'local', profileId: this.profileId }, tabId, timeoutMs);
+    if (!plain.indeterminate || !OUTPUT_LOCK_PATTERN.test(plain.reason ?? '')) return plain;
+    const remainingMs = Math.floor(timeoutMs - (Date.now() - startedAt));
+    if (remainingMs >= 1 && !this.sensitiveExtractionInProgress && !this.browserOutputQuarantined) {
+      try {
+        const admitted = await this.requestFromChrome(
+          'preflightSecretTarget',
+          { targetTabId: tabId, sensitive: true, timeoutMs: remainingMs },
+          true,
+        );
+        if (isPlainRecord(admitted) && admitted.tabId === tabId) return { exists: true };
+      } catch {
+        // Not admitted: absent here, or a guarded action is running. Either way unproven.
+      }
+    }
+    return { exists: false, indeterminate: true, reason: 'locked by a protected tab; ownership unverified' };
+  }
+
   private async resolveUniqueTabTarget(
     targets: TargetRef[],
     tabId: number,
     probeTimeoutMs: number,
     isGuarded: boolean,
   ): Promise<{ target?: TargetRef; error?: Error }> {
-    const probes = await Promise.all(
-      targets.map(async (target) => ({ target, probe: await this.probeHasTab(target, tabId, probeTimeoutMs) })),
+    // An ordinary action needs one owner and only a short chance for a collision
+    // to show; a guarded action waits for every profile to answer.
+    const answers = await settleRoutingProbes(
+      targets.map((target) => this.probeHasTab(target, tabId, probeTimeoutMs, isGuarded)),
+      isGuarded ? null : (probe) => probe.exists,
+      ROUTING_COLLISION_GRACE_MS,
     );
+    const probes = answers.map((probe, index) => ({
+      target: targets[index],
+      probe: probe ?? {
+        exists: false,
+        indeterminate: true,
+        reason: `no answer within ${ROUTING_COLLISION_GRACE_MS}ms after another profile claimed the tab`,
+      },
+    }));
     const matches = probes.filter((entry) => entry.probe.exists).map((entry) => entry.target);
     const indeterminate = probes.filter((entry) => entry.probe.indeterminate);
 
@@ -1211,7 +1341,14 @@ export class NativeMessagingHost {
       return { target: matches[0] };
     }
     if (isGuarded) {
-      return { error: new Error('Guarded target admission failed; no secret operation started') };
+      const unanswered = indeterminate.length > 0
+        ? ` (unverified: ${indeterminate.map((e) => `${e.target.profileId} (${e.probe.reason || 'unavailable'})`).join(', ')})`
+        : '';
+      return {
+        error: new Error(
+          `Guarded target routing failed: tab ${tabId} was not found in any connected Chrome profile that answered${unanswered}; pass profileId explicitly; no secret operation started`,
+        ),
+      };
     }
     if (indeterminate.length > 0) {
       return {
@@ -1232,10 +1369,9 @@ export class NativeMessagingHost {
       return this.handleLocalIpcAction(action, stripProfileRoutingParam(params));
     }
     const startedAt = Date.now();
-    const overallBudgetMs = peerForwardTimeoutMs(action, params);
-    const probeTimeoutMs = this.routingProbeBudgetMs(action, params);
+    const overallBudgetMs = routedRequestBudgetMs(action, params);
     const isGuarded = action === 'extractSecretGuarded' || action === 'injectSecretGuarded';
-    const resolution = await this.resolveUniqueTabTarget(this.getAllTargets(), tabId, probeTimeoutMs, isGuarded);
+    const resolution = await this.resolveUniqueTabTarget(this.getAllTargets(), tabId, ROUTING_PROBE_WAIT_MS, isGuarded);
     if (resolution.error || !resolution.target) {
       throw resolution.error || new Error(`No tab with id: ${tabId}`);
     }
@@ -1245,13 +1381,15 @@ export class NativeMessagingHost {
 
   private async routeCreateAction(action: string, params: Record<string, unknown>): Promise<unknown> {
     const startedAt = Date.now();
-    const overallBudgetMs = peerForwardTimeoutMs(action, params);
-    const probeTimeoutMs = this.routingProbeBudgetMs(action, params);
+    const overallBudgetMs = routedRequestBudgetMs(action, params);
+    const routingDeadline = startedAt + ROUTING_PROBE_WAIT_MS;
+    const probeBudgetMs = () => Math.max(50, routingDeadline - Date.now());
     const targets = this.getAllTargets();
 
     if (action === 'createTab' && Number.isSafeInteger(params.windowId) && Number(params.windowId) >= 0) {
       const windowId = Number(params.windowId);
-      const windowProbes = await Promise.all(
+      const probeTimeoutMs = probeBudgetMs();
+      const hasWindow = await settleRoutingProbes(
         targets.map(async (target) => {
           try {
             const tabs = await this.invokeOnTarget(
@@ -1260,13 +1398,15 @@ export class NativeMessagingHost {
               { queryInfo: { windowId }, timeoutMs: probeTimeoutMs },
               probeTimeoutMs + 100,
             );
-            return { target, hasWindow: Array.isArray(tabs) && tabs.length > 0 };
+            return Array.isArray(tabs) && tabs.length > 0;
           } catch {
-            return { target, hasWindow: false };
+            return false;
           }
         }),
+        (found) => found,
+        ROUTING_COLLISION_GRACE_MS,
       );
-      const windowMatches = windowProbes.filter((entry) => entry.hasWindow).map((entry) => entry.target);
+      const windowMatches = targets.filter((_target, index) => hasWindow[index] === true);
       if (windowMatches.length === 1) {
         const remainingBudgetMs = Math.max(1, overallBudgetMs - (Date.now() - startedAt));
         const res = await this.invokeOnTarget(windowMatches[0], action, params, remainingBudgetMs);
@@ -1279,11 +1419,15 @@ export class NativeMessagingHost {
       }
     }
 
-    const remainingProbeMs = Math.max(50, probeTimeoutMs - (Date.now() - startedAt));
-    const summaries = await Promise.all(targets.map((target, index) =>
-      this.probeProfileSummary(target, remainingProbeMs).then((summary) => ({ target, summary, index }))
-    ));
-    const responsive = summaries.filter((entry) => entry.summary.responsive === true);
+    const summaryTimeoutMs = probeBudgetMs();
+    const answers = await settleRoutingProbes(
+      targets.map((target) => this.probeProfileSummary(target, summaryTimeoutMs)),
+      (summary) => summary.responsive === true,
+      ROUTING_COLLISION_GRACE_MS,
+    );
+    const responsive = answers
+      .map((summary, index) => ({ target: targets[index], summary: summary ?? {}, index }))
+      .filter((entry) => entry.summary.responsive === true);
     if (responsive.length === 0) {
       throw new Error('No responsive Chrome profile is available');
     }
@@ -1302,7 +1446,7 @@ export class NativeMessagingHost {
 
   private async routeBatchAction(params: Record<string, unknown>): Promise<unknown> {
     const startedAt = Date.now();
-    const overallBudgetMs = peerForwardTimeoutMs('batch', params);
+    const overallBudgetMs = routedRequestBudgetMs('batch', params);
     const items = batchItemsOf('batch', params)!;
     const mode = params.mode === 'sequential' ? 'sequential' : 'parallel';
     const stopOnError = params.stopOnError !== false;
@@ -1366,7 +1510,6 @@ export class NativeMessagingHost {
     }
 
     const targets = this.getAllTargets();
-    const probeTimeoutMs = this.routingProbeBudgetMs('batch', params);
     const uniqueTabIdsToProbe = new Set<number>();
     for (const item of normalized) {
       if (item.params.profileId !== undefined) continue;
@@ -1378,7 +1521,7 @@ export class NativeMessagingHost {
     if (uniqueTabIdsToProbe.size > 0) {
       await Promise.all(
         Array.from(uniqueTabIdsToProbe, async (tabId) => {
-          const res = await this.resolveUniqueTabTarget(targets, tabId, probeTimeoutMs, false);
+          const res = await this.resolveUniqueTabTarget(targets, tabId, ROUTING_PROBE_WAIT_MS, false);
           tabResolutionCache.set(tabId, res);
         }),
       );
@@ -1472,6 +1615,10 @@ export class NativeMessagingHost {
   }
 
   private async routeIpcAction(action: string, params: Record<string, unknown>): Promise<unknown> {
+    if (action === GUARDED_OWNERSHIP_PROBE) {
+      // Leader-to-peer only: it answers past the output lock.
+      throw new Error(`Unknown action: ${action}`);
+    }
     if (action === 'hostPing') {
       return this.livenessSnapshot();
     }
@@ -1821,6 +1968,17 @@ export class NativeMessagingHost {
     };
     if (typeof action !== 'string' || !action.trim()) {
       writeReply({ success: false, error: 'Peer request requires a non-empty string action' });
+      return;
+    }
+    if (action === GUARDED_OWNERSHIP_PROBE) {
+      const tabId = Number(params.tabId);
+      const timeoutMs = Number.isSafeInteger(params.timeoutMs) && Number(params.timeoutMs) > 0
+        ? Math.min(Number(params.timeoutMs), ROUTING_PROBE_WAIT_MS)
+        : ROUTING_PROBE_WAIT_MS;
+      const result = Number.isSafeInteger(tabId) && tabId > 0
+        ? await this.probeGuardedTabLocal(tabId, timeoutMs)
+        : { exists: false, indeterminate: true, reason: 'invalid tabId' };
+      writeReply({ success: true, result: this.sanitizeSensitiveOutput(result) });
       return;
     }
     try {

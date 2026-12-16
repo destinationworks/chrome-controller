@@ -1550,6 +1550,23 @@ test('target admission preserves unrelated protected tabs and their expiry', asy
   assert.equal(worker.alarmState.has('protected-tab:42'), false);
 });
 
+test('a protected tab locks hasTab but leaves metadata-only admission open for another tab', async () => {
+  // The native host's guarded router relies on exactly this split: an ownership
+  // probe (hasTab) is refused by the output lock, so it falls back to admission.
+  const storage = new Map<string, unknown>();
+  const worker = createWorker(storage, { tabsGet: async (tabId) => ({ id: tabId, title: 'Private title', url: 'https://private.example/' }) });
+  await flushWorkerTasks();
+  await worker.nativeOnMessage.emit({ id: 920, action: 'syntheticSensitiveFailure', tabId: 99, sensitive: true, guardTtlSeconds: 300 });
+  await worker.nativeOnMessage.emit({ id: 921, action: 'hasTab', tabId: 42 });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 921), {
+    id: 921,
+    error: 'Browser output is locked while a protected secret tab is active',
+  });
+  await worker.nativeOnMessage.emit({ id: 922, action: 'preflightSecretTarget', targetTabId: 42, sensitive: true });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 922), { id: 922, result: { tabId: 42 } });
+  assert.equal(worker.alarmState.has('protected-tab:42'), false, 'admission reserves no guard');
+});
+
 test('target admission rejects a late completion after protected-state persistence becomes unavailable', async () => {
   const storage = new Map<string, unknown>();
   let release!: (value: Record<string, unknown>) => void;

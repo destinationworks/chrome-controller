@@ -16,10 +16,13 @@ import {
   MAX_CHROME_WAIT_MS,
   PEER_FORWARD_MARGIN_MS,
   PROFILE_PROBE_WAIT_MS,
+  ROUTING_COLLISION_GRACE_MS,
+  ROUTING_PROBE_WAIT_MS,
   chromeWaitMs,
   chromeWorkMs,
   ipcClientTimeoutMs,
   peerForwardTimeoutMs,
+  routedRequestBudgetMs,
   withChromeWait,
 } from './chrome-wait.js';
 
@@ -68,7 +71,7 @@ test('an ordinary command keeps the ordinary wait and goes on the wire unchanged
   const params = { tabId: 1, selector: '#go' };
   assert.equal(chromeWorkMs('clickSelector', params), 0);
   assert.equal(chromeWaitMs('clickSelector', params), DEFAULT_CHROME_WAIT_MS);
-  assert.equal(ipcClientTimeoutMs('clickSelector', params), DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS);
+  assert.equal(ipcClientTimeoutMs('clickSelector', params), ROUTING_PROBE_WAIT_MS + DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS);
   assert.equal(withChromeWait('clickSelector', params), params, 'no requestTimeoutMs is added, so the relay keeps its own default');
 });
 
@@ -77,7 +80,7 @@ test('an explicit wait wins: requestTimeoutMs first, then timeoutMs', () => {
   assert.equal(chromeWaitMs('queryTabs', { timeoutMs: 8000, requestTimeoutMs: 5000 }), 5000);
   // A caller that asks for less than the action needs gets what it asked for.
   assert.equal(chromeWaitMs('captureVideo', { tabId: 1, duration: 60, timeoutMs: 4000 }), 4000);
-  assert.equal(ipcClientTimeoutMs('queryTabs', { requestTimeoutMs: 5000 }), 5000 + IPC_CLIENT_MARGIN_MS);
+  assert.equal(ipcClientTimeoutMs('queryTabs', { requestTimeoutMs: 5000 }), ROUTING_PROBE_WAIT_MS + 5000 + IPC_CLIENT_MARGIN_MS);
 });
 
 test('getConsoleLogs timeoutMs is the collection window, never the wait', () => {
@@ -98,7 +101,7 @@ test('an explicit wait the host would refuse throws its message; the client fall
     );
     if (bad !== null) assert.throws(() => chromeWaitMs('queryTabs', { requestTimeoutMs: bad }), /must be an integer/);
     // The host rejects it at once, so the client need not wait any longer than usual.
-    assert.equal(ipcClientTimeoutMs('queryTabs', { timeoutMs: bad }), DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS);
+    assert.equal(ipcClientTimeoutMs('queryTabs', { timeoutMs: bad }), ROUTING_PROBE_WAIT_MS + DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS);
   }
   // A null requestTimeoutMs is absent, exactly as on the relay's `??` chain.
   assert.equal(chromeWaitMs('queryTabs', { requestTimeoutMs: null, timeoutMs: 8000 }), 8000);
@@ -140,7 +143,7 @@ test('an action that cannot finish within the cap however fast Chrome is fails a
     assert.throws(() => withChromeWait(action, params), /beyond the 120000ms limit/, label);
     // ...and a raw IPC caller gets the host's immediate refusal, so the client
     // needs no more than the ordinary deadline.
-    assert.equal(ipcClientTimeoutMs(action, params), DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS, label);
+    assert.equal(ipcClientTimeoutMs(action, params), ROUTING_PROBE_WAIT_MS + DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS, label);
   }
   // Just inside the cap stays possible, with whatever wait is left.
   assert.equal(chromeWaitMs('getConsoleLogs', { tabId: 1, timeoutMs: MAX_CHROME_WAIT_MS - 1 }), MAX_CHROME_WAIT_MS);
@@ -239,10 +242,14 @@ test('hostPing, which the host answers without Chrome, gets the short local wait
   assert.equal(ipcClientTimeoutMs('hostPing', { requestTimeoutMs: 60000 }), HOST_LOCAL_WAIT_MS);
 });
 
-test('a guarded secret action gives the host three ordinary round trips whatever the request says', () => {
+test('a guarded secret action gives the host routing plus three ordinary round trips whatever the request says', () => {
+  // Routing (which profile owns the tab), then target admission, the page action,
+  // and closing the tab when it fails. secure-clipboard-mcp's src/chrome.rs waits the same.
   for (const action of ['extractSecretGuarded', 'injectSecretGuarded']) {
-    assert.equal(ipcClientTimeoutMs(action, { tabId: 1 }), 3 * DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS);
-    assert.equal(ipcClientTimeoutMs(action, { tabId: 1, timeoutMs: 1 }), 3 * DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS);
+    const expected = ROUTING_PROBE_WAIT_MS + 3 * DEFAULT_CHROME_WAIT_MS + IPC_CLIENT_MARGIN_MS;
+    assert.equal(ipcClientTimeoutMs(action, { tabId: 1 }), expected);
+    assert.equal(ipcClientTimeoutMs(action, { tabId: 1, timeoutMs: 1 }), expected);
+    assert.equal(expected, 62000, 'the Rust client in secure-clipboard-mcp hardcodes 4 x 15 s + 2 s');
   }
 });
 
@@ -321,4 +328,27 @@ test('peerForwardTimeoutMs stays strictly between host Chrome wait and IPC clien
     assert.ok(peerWait < clientWait);
   }
   assert.equal(peerForwardTimeoutMs('hostPing', {}), HOST_LOCAL_WAIT_MS);
+});
+
+test('a routed request: probes, then the forward, all inside the client wait', () => {
+  // A routing probe is an ordinary Chrome round trip. Under load (measured
+  // 2026-12-16: 28% of hasTab round trips over 800 ms, spikes of 3-15 s) a
+  // sub-second probe cap reports a healthy owner as missing.
+  assert.equal(ROUTING_PROBE_WAIT_MS, DEFAULT_CHROME_WAIT_MS);
+  assert.ok(ROUTING_COLLISION_GRACE_MS > 0 && ROUTING_COLLISION_GRACE_MS < ROUTING_PROBE_WAIT_MS);
+  const cases: [string, Record<string, unknown>][] = [
+    ...REQUESTS,
+    ['extractSecretGuarded', { tabId: 1 }],
+    ['injectSecretGuarded', { tabId: 1, timeoutMs: 1 }],
+    ['createTab', { url: 'https://example.test' }],
+  ];
+  for (const [action, params] of cases) {
+    const label = `${action} ${JSON.stringify(params).slice(0, 80)}`;
+    const forward = peerForwardTimeoutMs(action, params);
+    const routed = routedRequestBudgetMs(action, params);
+    const client = ipcClientTimeoutMs(action, params);
+    assert.equal(routed, ROUTING_PROBE_WAIT_MS + forward, `${label}: routing budget is probes plus the forward`);
+    assert.ok(routed < client, `${label}: client ${client} must outlast the leader's routed budget ${routed}`);
+  }
+  assert.equal(routedRequestBudgetMs('hostPing', {}), HOST_LOCAL_WAIT_MS);
 });

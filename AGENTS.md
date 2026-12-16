@@ -36,6 +36,13 @@ The controller supports two operational modes:
    working time (a loop, a sleep, a collection window), update `chromeWorkMs` and its
    virtual-clock test in `src/extension-background.test.ts`.
 
+   With several Chrome profiles connected the leader probes each one (`hasTab`) before
+   routing. A probe is an ordinary Chrome round trip: never cap it below
+   `ROUTING_PROBE_WAIT_MS`, and keep the routing round trip in every client wait
+   (`ipcClientTimeoutMs`, and `ipc_response_timeout` in secure-clipboard-mcp). An
+   ownership probe refused by a profile's own output lock is not evidence the tab is
+   absent there.
+
 2. **Standalone Relay Server (Fallback / Tests):**
    If Native Messaging is unavailable, run:
    ```bash
