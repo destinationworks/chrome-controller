@@ -1,6 +1,6 @@
 # Chrome Controller (`p agent extension`)
 
-[![Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-v1.3.0-blue.svg?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/p-agent-extension/gocbenlgkgeaiifofilndbnaeigpplca)
+[![Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-v1.4.0-blue.svg?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/p-agent-extension/gocbenlgkgeaiifofilndbnaeigpplca)
 [![GitHub](https://img.shields.io/badge/GitHub-Repository-black.svg?logo=github)](https://github.com/dst0/chrome-controller)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/Tests-Passing-brightgreen.svg)](test)
@@ -42,11 +42,12 @@ In your terminal, clone this repository and register the native host launcher fo
 git clone https://github.com/dst0/chrome-controller.git
 cd chrome-controller
 
-# 2. Install dependencies & compile TypeScript
-npm install && npm run build
+# 2. Build & install the stable release binary (~/.chrome-controller/bin/chrome-controller)
+#    and clean Cargo's target/ directory automatically (pass --keep-target to preserve target/)
+npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca
 
-# 3. Register Chrome Native Messaging Host
-npm run install-host gocbenlgkgeaiifofilndbnaeigpplca
+# Or build in-repo without installing/cleaning:
+# npm install && npm run build && npm run install-host gocbenlgkgeaiifofilndbnaeigpplca
 ```
 
 ### Step 3: Configure Your AI Agent (MCP)
@@ -98,24 +99,37 @@ npm run install-host <YOUR_LOCAL_EXTENSION_ID>
 
 ## 🤖 Agent & MCP Configuration
 
-Chrome Controller provides a standard [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server at `dist/mcp.js`.
+Chrome Controller provides a standard [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server in the compiled single binary (`~/.chrome-controller/bin/chrome-controller mcp` after `npm run reinstall`, or `npm run mcp`).
+
+### Installing & Reinstalling the Stable Binary
+
+Run `npm run reinstall` (which executes [`scripts/install.sh`](scripts/install.sh)) to build the release binary (`cargo build --release --locked`), verify it with `--version` and an MCP `initialize` smoke test, atomically install it to `~/.chrome-controller/bin/chrome-controller` (keeping `~/.chrome-controller/bin/chrome-controller.previous` for rollback), and clean Cargo's `target/` directory so large build artifacts do not accumulate on disk:
+
+```bash
+npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca
+```
+
+Useful flags:
+- `--keep-target`: preserve `target/` after installation
+- `--binary ~/.chrome-controller/bin/chrome-controller.previous`: roll back without rebuilding
+- `--skip-build`: install an existing release artifact without rebuilding
 
 ### Configuration for Claude Desktop, Antigravity, Cursor, and Windsurf
 
-Add the following to your MCP client's configuration file (e.g. `claude_desktop_config.json` or `.gemini/antigravity/mcp_config.json`):
+Add the following to your MCP client's configuration file (e.g. `claude_desktop_config.json` or `~/.gemini/antigravity/mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
     "chrome-controller": {
-      "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/chrome-controller/dist/mcp.js"]
+      "command": "/Users/YOU/.chrome-controller/bin/chrome-controller",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-*Replace `/ABSOLUTE/PATH/TO/chrome-controller` with the actual path to your cloned repository.*
+*Replace `/Users/YOU` with your actual home directory (never point MCP clients at `target/release/chrome-controller`, which is cleaned on reinstall).*
 
 ### Using with Pi Coding Agent
 Chrome Controller can be directly loaded into Pi:

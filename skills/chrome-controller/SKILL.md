@@ -31,23 +31,23 @@ Use this skill when the user asks you to control Chrome, inspect browser tabs, c
 
 ### Native Messaging (Primary — Zero Ports)
 
-Register the native messaging host for the active extension:
+Install the stable release binary into `~/.chrome-controller/bin/chrome-controller` (cleans `target/` afterward unless `--keep-target` is passed) and register the native messaging host:
 
 ```bash
-npm run install-host <EXTENSION_ID>
-# E.g. for Chrome Web Store: npm run install-host gocbenlgkgeaiifofilndbnaeigpplca
+npm run reinstall -- --extension-id <EXTENSION_ID>
+# E.g. for Chrome Web Store: npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca
 ```
 
 ### Antigravity (MCP)
 
-Add to `settings.json` or MCP configuration:
+Add to `settings.json` or MCP configuration (replace `/Users/YOU` with your home directory):
 
 ```json
 {
   "mcpServers": {
     "chrome-controller": {
-      "command": "node",
-      "args": ["/path/to/chrome-controller/dist/mcp.js"]
+      "command": "/Users/YOU/.chrome-controller/bin/chrome-controller",
+      "args": ["mcp"]
     }
   }
 }

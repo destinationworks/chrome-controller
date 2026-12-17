@@ -1,12 +1,11 @@
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { screenshotHtml } from './generate-store-assets.js';
-import { HEALTH_CHROME_WAIT_MS, ipcClientTimeoutMs } from '../dist/chrome-wait.js';
-import { IpcError, sendIpcRequest } from '../dist/ipc-client.js';
-import { getSocketPath } from '../dist/native-host.js';
+import { resolveChromeControllerBinary } from './binary-path.js';
 
 const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const extensionDir = path.join(repoRoot, 'Chrome Extension');
@@ -21,6 +20,17 @@ function delay(milliseconds) {
 async function readDiscovery() {
   let discovery;
   try {
+    const dirStat = await fs.lstat(path.dirname(discoveryPath));
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory() || (dirStat.mode & 0o077) !== 0) {
+      throw new Error('Chrome Controller discovery directory has unsafe permissions.');
+    }
+    const stat = await fs.lstat(discoveryPath);
+    if (stat.isSymbolicLink() || !stat.isFile() || (stat.mode & 0o077) !== 0) {
+      throw new Error('Chrome Controller discovery file has unsafe permissions.');
+    }
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      throw new Error('Chrome Controller discovery file is not owned by the current user.');
+    }
     discovery = JSON.parse(await fs.readFile(discoveryPath, 'utf8'));
   } catch (error) {
     if (error?.code === 'ENOENT') {
@@ -34,17 +44,44 @@ async function readDiscovery() {
   return discovery;
 }
 
+function callRustBridge(op, payload) {
+  return new Promise((resolve, reject) => {
+    const bin = resolveChromeControllerBinary();
+    const child = spawn(bin, ['call', '--op', op], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (d) => { stdoutChunks.push(d); });
+    child.stderr.on('data', (d) => { stderrChunks.push(d); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code !== 0) {
+        reject(new Error(stderr.trim() || `chrome-controller call exited with ${code}`));
+        return;
+      }
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    child.stdin.end(JSON.stringify(payload));
+  });
+}
+
 async function createTransport() {
-  const socketPath = getSocketPath();
   try {
-    const probe = { action: 'queryTabs', timeoutMs: HEALTH_CHROME_WAIT_MS };
-    const health = await sendIpcRequest(socketPath, probe, ipcClientTimeoutMs(probe.action, probe));
+    const health = await callRustBridge('request', {
+      request: { action: 'queryTabs', timeoutMs: 8000 },
+    });
     if (health.success === false) {
       throw new Error(health.error || 'Chrome Controller native host reported failure');
     }
     return {
       request: async (payload) => {
-        const body = await sendIpcRequest(socketPath, payload, ipcClientTimeoutMs(payload.action, payload));
+        const body = await callRustBridge('request', { request: payload });
         if (body.success === false) {
           throw new Error(body.error || 'Chrome Controller IPC request failed');
         }
@@ -52,7 +89,8 @@ async function createTransport() {
       },
     };
   } catch (error) {
-    if (!(error instanceof IpcError) || error.kind !== 'unavailable') {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (!msg.includes('NATIVE_IPC_UNAVAILABLE')) {
       throw error;
     }
   }

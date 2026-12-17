@@ -1,6 +1,6 @@
 {
   "name": "chrome-controller",
-  "version": "1.3.3",
+  "version": "1.4.0",
   "description": "Local Chrome control bridge — Pi/AGY extension + MCP server + Native Messaging IPC",
   "license": "MIT",
   "repository": {
@@ -10,10 +10,10 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc",
+    "build": "cargo build --release --locked && tsc",
     "start": "node scripts/start.js",
     "start:fresh": "node scripts/start.js",
-    "native-host": "node dist/native-host.js",
+    "native-host": "node scripts/run-bin.js native-host",
     "install-host": "node scripts/install-native-host.js",
     "generate-icons": "node scripts/generate-icons.js",
     "generate-store-artwork": "node scripts/generate-store-assets.js",
@@ -21,12 +21,13 @@
     "generate-store-assets": "npm run generate-store-artwork && npm run capture-store-screenshot",
     "package": "npm run generate-icons && node scripts/package-extension.js",
     "store:publish": "node scripts/store-publish.js",
-    "mcp": "node dist/mcp.js",
-    "test": "NODE_ENV=test npx tsx --test --test-force-exit src/pqc-ipc.test.ts src/native-host.test.ts src/chrome-wait.test.ts src/watchdog.test.ts src/server.test.ts src/index.test.ts src/index-ipc.test.ts src/mcp.test.ts src/store-assets.test.ts src/manifest.test.ts src/content-overlay.test.ts src/secure-extraction.test.ts src/extension-background.test.ts src/store-publish.test.ts src/store-authorize.test.ts",
+    "mcp": "node scripts/run-bin.js mcp",
+    "test": "cargo test --locked && npx tsx --test src/index.test.ts src/index-ipc.test.ts src/store-assets.test.ts src/manifest.test.ts src/content-overlay.test.ts src/secure-extraction.test.ts src/extension-background.test.ts src/store-publish.test.ts src/store-authorize.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src test 'scripts/store-*.js' --max-warnings 0",
-    "watchdog": "node dist/watchdog.js",
-    "pqc-setup": "node dist/pqc-cli.js"
+    "lint": "eslint src 'scripts/store-*.js' --max-warnings 0",
+    "watchdog": "node scripts/run-bin.js watchdog",
+    "pqc-setup": "node scripts/run-bin.js pqc-setup",
+    "reinstall": "scripts/install.sh"
   },
   "pi": {
     "extensions": [
@@ -36,12 +37,6 @@
       "skills"
     ]
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "@noble/curves": "2.5.0",
-    "@noble/post-quantum": "0.8.0",
-    "ws": "^8.16.0"
-  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
@@ -49,7 +44,6 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "^22.0.0",
-    "@types/ws": "^8.5.0",
     "@typescript-eslint/eslint-plugin": "^8.63.0",
     "@typescript-eslint/parser": "^8.63.0",
     "eslint": "^10.7.0",
@@ -63,11 +57,9 @@
     }
   },
   "overrides": {
-    "@modelcontextprotocol/sdk": {
-      "cross-spawn": "^7.1.2"
-    },
     "@earendil-works/pi-coding-agent": {
-      "minimatch": "^11.0.12"
+      "minimatch": "^11.0.12",
+      "semver": "^7.8.6"
     }
   }
 }

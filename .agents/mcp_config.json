@@ -3,7 +3,8 @@
     "chrome-controller": {
       "command": "node",
       "args": [
-        "${workspaceFolder}/dist/mcp.js"
+        "${workspaceFolder}/scripts/run-bin.js",
+        "mcp"
       ],
       "alwaysAllow": [
         "chrome_controller_health",
@@ -19,7 +20,13 @@
         "chrome_screenshot",
         "chrome_capture_video",
         "chrome_evaluate",
-        "chrome_batch"
+        "chrome_batch",
+        "chrome_type_text",
+        "chrome_mouse",
+        "chrome_extract_content",
+        "chrome_extract_regions",
+        "chrome_console_logs",
+        "chrome_cleanup_ai_tabs"
       ]
     }
   }

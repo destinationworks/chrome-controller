@@ -44,9 +44,11 @@ HOW IT WORKS
 The extension talks to a small local bridge that you install on your computer. Chrome starts the bridge on demand through Native Messaging, and agents reach it through a local Unix domain socket. No network listener is needed; an optional fallback relay binds to 127.0.0.1 only. The bridge must be installed for agent-control features to work.
 
 1. Install this extension from the Chrome Web Store.
-2. Install the local bridge and register it with Chrome:
+2. Build and install the single-binary local bridge to ~/.chrome-controller/bin/chrome-controller and register it with Chrome:
    git clone https://github.com/destinationworks/chrome-controller.git
    cd chrome-controller
+   npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca
+   Or, to register an existing in-repo build:
    npm install && npm run build
    npm run install-host gocbenlgkgeaiifofilndbnaeigpplca
 3. Connect your agent:
@@ -56,13 +58,13 @@ The extension talks to a small local bridge that you install on your computer. C
      {
        "mcpServers": {
          "chrome-controller": {
-           "command": "node",
-           "args": ["/path/to/chrome-controller/dist/mcp.js"]
+           "command": "/Users/YOU/.chrome-controller/bin/chrome-controller",
+           "args": ["mcp"]
          }
        }
      }
 
-When you update the extension, update the local bridge too (git pull, npm install, npm run build). Guarded secret operations need matching versions and refuse to run otherwise.
+When you update the extension, update the local bridge too (git pull && npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca). Guarded secret operations need matching versions and refuse to run otherwise.
 
 ------------------------------------------------------------
 KEY FEATURES
@@ -85,10 +87,11 @@ TRANSPARENCY & PRIVACY
 • Privacy policy: https://github.com/destinationworks/chrome-controller/blob/main/PRIVACY.md
 
 ------------------------------------------------------------
-WHAT'S NEW IN 1.3.3
+WHAT'S NEW IN 1.4.0
 ------------------------------------------------------------
-• Multi-profile Chrome support: multiple Chrome profiles share the local Native Messaging bridge in parallel without a background or windowless profile blocking active windows.
-• Parallel multi-tab control: multiple agents can operate on multiple tabs concurrently without releasing sibling tabs or creating duplicate AI Tool tab groups, and tab creation falls back to opening a window when none is open.
+• Single-binary Rust local bridge: Native Messaging host, MCP server, watchdog, relay, and CNSA 2.0 post-quantum IPC with SLH-DSA root pinning in one compiled binary (~5 ms cold MCP startup).
+• Stable binary installer: npm run reinstall installs to ~/.chrome-controller/bin/chrome-controller (with .previous rollback) and cleans Cargo's target/ directory automatically.
+• Reliable multi-profile guarded routing under Chrome latency, with metadata-only target admission fallback when a profile holds a protected tab and clean SIGTERM shutdown of the native host.
 • No new permissions.
 ```
 

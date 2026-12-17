@@ -1,27 +1,22 @@
 /**
- * Pi / Antigravity extension entry point for Chrome Controller.
+ * Thin Pi / Antigravity extension entry point for Chrome Controller.
  *
- * Registers all chrome_* tools with the Pi agent runtime.
- * Tools communicate via Native Messaging IPC socket (~/.chrome-controller/run/chrome-controller.sock;
- * see getSocketPath() in native-host.ts for platform and env overrides)
- * with fallback to the local HTTP relay server (src/server.ts) on port 8898 only when the
- * socket cannot be reached (see ipc-client.ts for how failures are classified).
+ * Registers all chrome_* tools with the Pi agent runtime and delegates every
+ * IPC / PQC / relay / wait-budget / extraction operation to the single
+ * `chrome-controller` Rust binary (`chrome-controller call`).
  */
 
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { assertValidIpcTimeout, describeIpcFailure, IpcError, sendIpcRequest, type IpcResponse } from './ipc-client.js';
-import { getSocketPath } from './native-host.js';
-import { HEALTH_CHROME_WAIT_MS, ipcClientTimeoutMs, withChromeWait } from './chrome-wait.js';
-import { buildExtractContentExpression, buildExtractRegionsExpression, isNativeOnlyRequest } from './tool-helpers.js';
-import {
-  normalizeInstanceName,
-  readDiscovery,
-  validateRelayApiKey,
-} from './discovery.js';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const DEFAULT_BASE_URL = 'http://127.0.0.1:8898';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const MAX_IPC_TIMEOUT_MS = 2 ** 31 - 1;
 
 type ChromeAction = {
   action: string;
@@ -38,39 +33,33 @@ type ChromeResponse = {
   mode?: string;
 };
 
-function validateLoopbackRelayUrl(value: string): string {
-  const parsed = new URL(value);
-  const hostname = parsed.hostname.toLowerCase();
-  const loopback = hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]' || hostname === '::1';
-  if (parsed.protocol !== 'http:' || !loopback || parsed.username || parsed.password) {
-    throw new Error('Chrome Controller relay URL must be an unauthenticated HTTP loopback URL');
+export type ChromeControllerPiOptions = {
+  /**
+   * Fixed wait for the native host's answer to every IPC request. Leave unset
+   * in normal usage so the Rust binary derives request budgets dynamically.
+   */
+  ipcTimeoutMs?: number;
+};
+
+export function resolveBinary(): string {
+  const override = process.env.CHROME_CONTROLLER_BIN?.trim();
+  if (override) return override;
+  const exe = process.platform === 'win32' ? 'chrome-controller.exe' : 'chrome-controller';
+  const candidates = [
+    path.join(REPO_ROOT, 'target', 'release', exe),
+    path.join(os.homedir(), '.chrome-controller', 'bin', exe),
+    path.join(REPO_ROOT, 'target', 'debug', exe),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
   }
-  return parsed.toString().replace(/\/$/, '');
+  return exe;
 }
 
-function relayConfig(): { baseUrl: string; apiKey: string } {
-  const instance = normalizeInstanceName(process.env.CHROME_CONTROLLER_INSTANCE || 'default');
-  const discovery = readDiscovery(instance);
-  const explicitUrl = process.env.CHROME_CONTROLLER_URL ??
-    (process.env.HTTP_PORT ? `http://127.0.0.1:${process.env.HTTP_PORT}` : undefined);
-  const explicitKey = process.env.CHROME_CONTROLLER_API_KEY ?? process.env.API_KEY;
-  if (explicitUrl || explicitKey) {
-    if (!explicitKey) {
-      const normalizedUrl = validateLoopbackRelayUrl(explicitUrl ?? DEFAULT_BASE_URL);
-      if (discovery && normalizedUrl === `http://127.0.0.1:${discovery.httpPort}`) {
-        return { baseUrl: normalizedUrl, apiKey: discovery.apiKey };
-      }
-      throw new Error('RELAY_CONFIG_UNAVAILABLE: an explicit relay URL requires CHROME_CONTROLLER_API_KEY');
-    }
-    return {
-      baseUrl: validateLoopbackRelayUrl(explicitUrl ?? DEFAULT_BASE_URL),
-      apiKey: validateRelayApiKey(explicitKey),
-    };
+function assertValidIpcTimeoutOption(timeoutMs: number): void {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_IPC_TIMEOUT_MS) {
+    throw new RangeError(`IPC timeout must be an integer between 1 and ${MAX_IPC_TIMEOUT_MS} ms, got ${timeoutMs}`);
   }
-  if (discovery) {
-    return { baseUrl: `http://127.0.0.1:${discovery.httpPort}`, apiKey: discovery.apiKey };
-  }
-  throw new Error('RELAY_CONFIG_UNAVAILABLE: no private Chrome Controller discovery file or explicit relay credentials are available');
 }
 
 function textResult(value: unknown) {
@@ -80,141 +69,80 @@ function textResult(value: unknown) {
   };
 }
 
-export type ChromeControllerPiOptions = {
-  /**
-   * Fixed wait for the native host's answer to every IPC request. Leave unset:
-   * by default each request waits past the host's own deadline for it (see
-   * chrome-wait.ts), and a shorter wait replaces the host's definitive answer
-   * with an ambiguous NATIVE_IPC_TIMEOUT.
-   */
-  ipcTimeoutMs?: number;
-};
-
-/** The wait for the host's answer to `payload`: the fixed override, else derived from the host's deadline. */
-function ipcWaitMs(payload: Record<string, unknown>, override: number | undefined): number {
-  return override ?? ipcClientTimeoutMs(typeof payload.action === 'string' ? payload.action : '', payload);
-}
-
-/** CHROME_CONTROLLER_URL also enables the relay, but it skips IPC before this is consulted. */
-function relayAllowed(): boolean {
-  return process.env.CHROME_CONTROLLER_ALLOW_RELAY === '1' || Boolean(process.env.HTTP_PORT);
-}
-
-function isNativeOnly(payload: Record<string, unknown>): boolean {
-  const action = typeof payload.action === 'string' ? payload.action : '';
-  return isNativeOnlyRequest(action, payload);
-}
-
-const RELAY_HINT = 'set CHROME_CONTROLLER_ALLOW_RELAY=1 or CHROME_CONTROLLER_URL';
-
-/**
- * Sends one request over IPC. Resolves with the host's answer, or with
- * `undefined` when the socket could not be reached and the relay may be used
- * instead. Every other failure is thrown: the host may already have run the
- * command, so replaying it over the relay could run it twice.
- */
-async function tryIpc(
+function runRustBridge<T = ChromeResponse>(
+  op: 'request' | 'health' | 'extract-content' | 'extract-regions',
   payload: Record<string, unknown>,
-  ipcTimeoutMs: number | undefined,
-  signal: AbortSignal | undefined,
-): Promise<IpcResponse | undefined> {
-  const nativeOnly = isNativeOnly(payload);
-  if (process.env.CHROME_CONTROLLER_URL && !nativeOnly) return undefined;
-  const socketPath = getSocketPath();
-  try {
-    return await sendIpcRequest(socketPath, payload, ipcWaitMs(payload, ipcTimeoutMs), signal);
-  } catch (ipcErr) {
-    // An abort is the caller's decision, not a transport failure.
-    if (!(ipcErr instanceof IpcError)) throw ipcErr;
-    const error = ipcErr;
-    if (error.kind === 'unavailable' && nativeOnly) {
-      throw new IpcError(
-        'unavailable',
-        `NATIVE_IPC_UNAVAILABLE: Native Messaging IPC at ${socketPath} is unavailable (${error.message}). ` +
-        'This action carries sensitive data and is never sent over the relay.',
-      );
-    }
-    if (error.kind !== 'unavailable' || !relayAllowed()) {
-      throw describeIpcFailure(error, socketPath, RELAY_HINT);
-    }
-    console.error(`[chrome-controller-pi] Native Messaging IPC unavailable (${error.message}), falling back to HTTP relay...`);
-    return undefined;
-  }
-}
-
-async function chromeRequest(
-  request: ChromeAction | Record<string, unknown>,
   signal: AbortSignal | undefined,
   ipcTimeoutMs: number | undefined,
-): Promise<ChromeResponse> {
-  // Carries the host's wait on the wire, so the relay budgets it the same way.
-  const payload = withChromeWait(typeof request.action === 'string' ? request.action : '', request);
-  const ipcResponse = await tryIpc(payload, ipcTimeoutMs, signal);
-  if (ipcResponse) return ipcResponse;
-
-  const relay = relayConfig();
-  const response = await fetch(relay.baseUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': relay.apiKey,
-    },
-    body: JSON.stringify(payload),
-    signal,
-  });
-  const data = (await response.json()) as ChromeResponse;
-  if (!response.ok && !data.success) {
-    throw new Error(data.error ?? `Chrome Controller returned HTTP ${response.status}`);
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject((signal.reason as Error) ?? new Error('Aborted'));
   }
-  return data;
-}
 
-/**
- * Asks the host for its own state after it refused a Chrome query. The host
- * answers hostPing locally, so this separates "extension not connected" from
- * "host locked or quarantined". Returns nothing if the ping itself fails.
- */
-async function hostState(ipcTimeoutMs: number | undefined, signal: AbortSignal | undefined): Promise<Record<string, unknown>> {
-  let pong: IpcResponse;
-  try {
-    const ping = { action: 'hostPing' };
-    pong = await sendIpcRequest(getSocketPath(), ping, ipcWaitMs(ping, ipcTimeoutMs), signal);
-  } catch {
-    return {};
-  }
-  const result = pong.result as Record<string, unknown> | undefined;
-  if (!pong.success || !result || typeof result !== 'object') return {};
-  return {
-    extensionConnected: result.chromeConnected === true,
-    sensitiveExtractionInProgress: result.sensitiveExtractionInProgress === true,
-    browserOutputQuarantined: result.browserOutputQuarantined === true,
-  };
-}
-
-async function chromeHealth(signal: AbortSignal | undefined, ipcTimeoutMs: number | undefined): Promise<ChromeResponse> {
-  // A short Chrome wait, so a silent Chrome is reported well before an ordinary command gives up.
-  const ipcResponse = await tryIpc({ action: 'queryTabs', timeoutMs: HEALTH_CHROME_WAIT_MS }, ipcTimeoutMs, signal);
-  if (ipcResponse) {
-    // The host answered, so IPC is the live transport; a refusal describes
-    // its Chrome side and says nothing about the relay.
-    if (ipcResponse.success) {
-      return { success: true, extensionConnected: true, mode: 'NativeMessagingIPC' };
+  return new Promise<T>((resolve, reject) => {
+    const bin = resolveBinary();
+    const args = ['call', '--op', op];
+    if (ipcTimeoutMs !== undefined) {
+      args.push('--ipc-timeout-ms', String(ipcTimeoutMs));
     }
-    return {
-      success: false,
-      mode: 'NativeMessagingIPC',
-      error: ipcResponse.error ?? 'Native host answered queryTabs with success:false',
-      ...(await hostState(ipcTimeoutMs, signal)),
+    const child = spawn(bin, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: process.env,
+    });
+
+    let settled = false;
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
     };
-  }
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const finishOk = (val: T) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      finishErr((signal?.reason as Error) ?? new Error('Aborted'));
+    };
 
-  const relay = relayConfig();
-  const response = await fetch(`${relay.baseUrl}/health`, { signal });
-  const data = (await response.json()) as ChromeResponse;
-  if (!response.ok) {
-    throw new Error(data.error ?? `Chrome Controller health returned HTTP ${response.status}`);
-  }
-  return data;
+    signal?.addEventListener('abort', onAbort, { once: true });
+    child.stdin.on('error', () => {});
+    child.stdout.on('data', (chunk: Buffer) => { stdoutChunks.push(chunk); });
+    child.stderr.on('data', (chunk: Buffer) => { stderrChunks.push(chunk); });
+    child.on('error', (err) => {
+      finishErr(new Error(`Failed to invoke chrome-controller binary (${bin}): ${err.message}`));
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (code !== 0) {
+        const msg = stderr.trim() || `chrome-controller call (${op}) failed with exit code ${code}`;
+        finishErr(new Error(msg));
+        return;
+      }
+      try {
+        finishOk(JSON.parse(stdout) as T);
+      } catch (err) {
+        finishErr(new Error(`Failed to parse chrome-controller response: ${(err as Error).message}`));
+      }
+    });
+
+    child.stdin.end(JSON.stringify(payload));
+  });
 }
 
 function debuggerBatch(tabId: number, actions: ChromeAction[], profileId?: string) {
@@ -239,10 +167,12 @@ function withProfile(payload: ChromeAction | Record<string, unknown>, profileId:
 
 export default function chromeControllerPiExtension(pi: ExtensionAPI, options: ChromeControllerPiOptions = {}): void {
   const ipcTimeoutMs = options.ipcTimeoutMs;
-  if (ipcTimeoutMs !== undefined) assertValidIpcTimeout(ipcTimeoutMs);
+  if (ipcTimeoutMs !== undefined) assertValidIpcTimeoutOption(ipcTimeoutMs);
+
   const request = (payload: ChromeAction | Record<string, unknown>, signal?: AbortSignal) =>
-    chromeRequest(payload, signal, ipcTimeoutMs);
-  const health = (signal?: AbortSignal) => chromeHealth(signal, ipcTimeoutMs);
+    runRustBridge<ChromeResponse>('request', { request: payload }, signal, ipcTimeoutMs);
+  const health = (signal?: AbortSignal) =>
+    runRustBridge<ChromeResponse>('health', {}, signal, ipcTimeoutMs);
 
   // ── Health ──────────────────────────────────────────────────────────────────
   pi.registerTool({
@@ -626,13 +556,24 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
         signal
       );
 
+      if (data.success === false) {
+        throw new Error(data.error ?? 'Failed to capture screenshot');
+      }
       const result = data.result as { data?: string | { data?: string }; format?: string } | undefined;
       const ext = format === 'jpeg' ? 'jpg' : format;
-      const filePath = `/tmp/browser_last_screenshot_${Date.now()}.${ext}`;
       const base64Data =
         typeof result?.data === 'string' ? result.data : (result?.data as { data?: string } | undefined)?.data ?? '';
+      if (!base64Data) {
+        throw new Error('Screenshot response contained no image data');
+      }
       const binary = Buffer.from(base64Data, 'base64');
-      fs.writeFileSync(filePath, binary);
+      if (binary.length === 0) {
+        throw new Error('Screenshot response contained invalid empty image data');
+      }
+      const shotDir = fs.mkdtempSync('/tmp/chrome-controller-shot-');
+      fs.chmodSync(shotDir, 0o700);
+      const filePath = path.join(shotDir, `browser_last_screenshot_${Date.now()}.${ext}`);
+      fs.writeFileSync(filePath, binary, { flag: 'wx', mode: 0o600 });
 
       return textResult({ success: true, path: filePath });
     },
@@ -735,20 +676,12 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      const data = await request(
-        withProfile(
-          {
-            action: 'evaluateOnPage',
-            tabId: params.tabId,
-            expression: buildExtractContentExpression(params),
-            returnByValue: true,
-            awaitPromise: true,
-          },
-          params.profileId,
-        ),
-        signal
+      const data = await runRustBridge(
+        'extract-content',
+        { args: params as Record<string, unknown> },
+        signal,
+        ipcTimeoutMs,
       );
-
       return textResult(data);
     },
   });
@@ -768,20 +701,12 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      const data = await request(
-        withProfile(
-          {
-            action: 'evaluateOnPage',
-            tabId: params.tabId,
-            expression: buildExtractRegionsExpression(params),
-            returnByValue: true,
-            awaitPromise: true,
-          },
-          params.profileId,
-        ),
-        signal
+      const data = await runRustBridge(
+        'extract-regions',
+        { args: params as Record<string, unknown> },
+        signal,
+        ipcTimeoutMs,
       );
-
       return textResult(data);
     },
   });
