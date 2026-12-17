@@ -1,17 +1,14 @@
 #!/usr/bin/env node
 /**
- * Automated Chrome Controller server startup.
+ * Automated Chrome Controller relay server startup.
  *
- * Kills stale server, rebuilds if needed, starts fresh, and waits for healthy.
+ * Kills stale relay servers, rebuilds the Rust binary if needed, starts `<bin> relay`, and waits for /health.
  * Usage: node scripts/start.js [--no-rebuild]
  */
 import { spawn, execFileSync } from 'node:child_process';
-import { statSync } from 'node:fs';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const ROOT = join(__dirname, '..');
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { REPO_ROOT, resolveChromeControllerBinary } from './binary-path.js';
 
 const DEFAULT_HTTP_PORT = 8898;
 const DEFAULT_WS_PORT = 8899;
@@ -27,17 +24,41 @@ for (const [name, value] of [['HTTP_PORT', HTTP_PORT], ['WS_PORT', WS_PORT]]) {
 
 const noRebuild = process.argv.includes('--no-rebuild');
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
 function info(msg) {
   console.log(`[chrome-controller] ${msg}`);
 }
 
-function httpGet(url) {
+function checkHealth(url) {
   try {
-    return execFileSync('curl', ['-s', '--max-time', '2', url], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const raw = execFileSync('curl', ['-sS', '--fail', '--max-time', '2', url], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.success === true &&
+      typeof parsed.httpPort === 'number' &&
+      typeof parsed.wsPort === 'number'
+    ) {
+      return parsed;
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+function isRelayPid(pid) {
+  try {
+    const cmd = execFileSync('ps', ['-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    return /\bchrome-controller(?:\.exe)?\b.*\b(?:relay|server)\b/.test(cmd);
+  } catch {
+    return false;
   }
 }
 
@@ -49,48 +70,51 @@ function killPort(port) {
     }).trim().split(/\s+/).filter(Boolean);
     for (const pid of pids) {
       if (!/^\d+$/.test(pid)) continue;
-      process.kill(Number(pid), 'SIGTERM');
+      const num = Number(pid);
+      if (!isRelayPid(num)) {
+        info(`Skipping non-relay PID ${num} listening on port ${port}`);
+        continue;
+      }
+      process.kill(num, 'SIGTERM');
     }
-    if (pids.length > 0) info(`Killed process on port ${port}`);
+    if (pids.length > 0) info(`Signaled relay process on port ${port}`);
   } catch {
     // nothing running
   }
 }
 
-function needsRebuild() {
-  // Check all TypeScript sources against compiled outputs
-  const pairs = [
-    ['src/server.ts', 'dist/server.js'],
-    ['src/index.ts', 'dist/index.js'],
-    ['src/mcp.ts', 'dist/mcp.js'],
-    ['src/mcp-runtime.ts', 'dist/mcp-runtime.js'],
-    ['src/mcp-shared.ts', 'dist/mcp-shared.js'],
-    ['src/batch-constants.ts', 'dist/batch-constants.js'],
-    ['src/socket-path.ts', 'dist/socket-path.js'],
-  ];
-  for (const [srcRel, distRel] of pairs) {
-    const srcPath = join(ROOT, srcRel);
-    const distPath = join(ROOT, distRel);
-    try {
-      const srcMtime = statSync(srcPath).mtimeMs;
-      const distMtime = statSync(distPath).mtimeMs;
-      if (srcMtime > distMtime) return true;
-    } catch {
-      return true; // file missing
+function newestMtime(dir) {
+  let latest = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      latest = Math.max(latest, newestMtime(full));
+    } else if (entry.name.endsWith('.rs')) {
+      latest = Math.max(latest, statSync(full).mtimeMs);
     }
   }
-  return false;
+  return latest;
+}
+
+function needsRebuild() {
+  const bin = resolveChromeControllerBinary();
+  if (!existsSync(bin)) return true;
+  const binMtime = statSync(bin).mtimeMs;
+  const cargoMtime = statSync(join(REPO_ROOT, 'Cargo.toml')).mtimeMs;
+  const lockPath = join(REPO_ROOT, 'Cargo.lock');
+  const lockMtime = existsSync(lockPath) ? statSync(lockPath).mtimeMs : 0;
+  const rustMtime = newestMtime(join(REPO_ROOT, 'rust'));
+  return Math.max(cargoMtime, lockMtime, rustMtime) > binMtime;
 }
 
 function build() {
   info('Building...');
-  execFileSync('npm', ['run', 'build'], { cwd: ROOT, stdio: 'inherit' });
+  execFileSync('npm', ['run', 'build'], { cwd: REPO_ROOT, stdio: 'inherit' });
 }
 
-// ── Main ─────────────────────────────────────────────────────────────────────
-
 async function main() {
-  const serverRunning = httpGet(`http://127.0.0.1:${HTTP_PORT}/health`) !== null;
+  const existingHealth = checkHealth(`http://127.0.0.1:${HTTP_PORT}/health`);
+  const serverRunning = existingHealth !== null;
   const rebuildNeeded = !noRebuild && needsRebuild();
 
   if (serverRunning && !rebuildNeeded) {
@@ -98,7 +122,6 @@ async function main() {
     return;
   }
 
-  // 2. Kill existing server
   if (serverRunning) {
     info('Stopping existing server...');
     killPort(HTTP_PORT);
@@ -106,17 +129,16 @@ async function main() {
     await new Promise(r => setTimeout(r, 1000));
   }
 
-  // 3. Rebuild if needed
   if (rebuildNeeded) {
     build();
   } else {
     info('Build up-to-date, skipping.');
   }
 
-  // 4. Start server
-  info(`Starting server on port ${HTTP_PORT}...`);
-  const server = spawn('node', [join(ROOT, 'dist/server.js')], {
-    cwd: ROOT,
+  const bin = resolveChromeControllerBinary();
+  info(`Starting relay server on port ${HTTP_PORT}...`);
+  const server = spawn(bin, ['relay'], {
+    cwd: REPO_ROOT,
     stdio: ['inherit', 'inherit', 'inherit'],
     env: { ...process.env, HTTP_PORT: String(HTTP_PORT), WS_PORT: String(WS_PORT) },
     detached: false,
@@ -129,20 +151,23 @@ async function main() {
     }
   });
 
-  // 5. Wait for healthy
   info('Waiting for server to become healthy...');
   for (let i = 0; i < 20; i++) {
     await new Promise(r => setTimeout(r, 500));
-    const h = httpGet(`http://127.0.0.1:${HTTP_PORT}/health`);
+    const h = checkHealth(`http://127.0.0.1:${HTTP_PORT}/health`);
     if (h) {
       info('Server is healthy!');
       info(`  HTTP: http://127.0.0.1:${HTTP_PORT}`);
       info(`  WS:   ws://127.0.0.1:${WS_PORT}`);
       info('Relay credentials were generated privately and paired through Native Messaging.');
       info('Load the Chrome extension in chrome://extensions to connect.');
-      // Keep process alive — server runs in foreground
       return;
     }
+  }
+  try {
+    server.kill('SIGTERM');
+  } catch {
+    /* ignore */
   }
   console.error('[chrome-controller] Server did not become healthy in time.');
   process.exit(1);

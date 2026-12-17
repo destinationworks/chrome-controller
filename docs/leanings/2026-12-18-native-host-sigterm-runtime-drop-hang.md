@@ -1,0 +1,23 @@
+# 2026-12-18 — Native host hung on SIGTERM because `Runtime::drop` waited on `tokio::io::stdin()`
+
+- **Status:** Resolved
+- **Task/context:** Investigating why `chrome-controller native-host` did not exit when sent `SIGTERM` during watchdog recovery and daemon shutdown in `/Users/dst/dev/chrome-controller-rust` (`rust/main.rs`, `rust/native_host.rs`).
+- **Unexpected observation or failure:** After receiving `SIGTERM`, the native host process stayed alive in sleeping state (`S`) until forcefully terminated with `SIGKILL`. A failing regression test (`native_host_exits_promptly_on_sigterm_while_stdin_stays_open`) hung past 3 seconds instead of exiting when `stdin` remained open.
+- **Evidence:**
+  - Live process observation: `pid 43957` remained in state `S` after `SIGTERM` until `SIGKILL` was delivered.
+  - Regression reproduction: `cargo test --test native_host_tests native_host_exits_promptly_on_sigterm_while_stdin_stays_open` timed out past 3s while the child's Native Messaging stdin pipe stayed open.
+- **Approaches tried:**
+  - **Attempt:** Relying solely on closing the Native Messaging handle (`handle.close()`) inside the async task and letting `tokio::runtime::Runtime` drop naturally when `rt.block_on(fut)` returned.
+    - **Outcome:** Did not work
+    - **Why:** Even after `handle.close()` returned and `block_on` exited, `tokio::runtime::Runtime::drop` still blocks in `shutdown_background`/`wait_for_blocking` waiting for the blocking thread spawned by `tokio::io::stdin()`.
+  - **Attempt:** Capturing `let code = rt.block_on(fut);` and calling `rt.shutdown_timeout(std::time::Duration::from_millis(250));` before returning `code` in `run_current_thread` and `run_multi_thread` in `rust/main.rs`.
+    - **Outcome:** Worked
+    - **Why:** Bounding runtime teardown prevents `Runtime::drop` from blocking indefinitely on `tokio::io::stdin()`'s stuck `spawn_blocking` read thread when Chrome leaves the stdin pipe open on `SIGTERM`/`SIGINT`.
+- **Root cause:** `tokio::io::stdin()` performs blocking reads on Tokio's internal `spawn_blocking` thread pool. When Chrome (or a test harness) keeps the Native Messaging `stdin` pipe open across `SIGTERM`/`SIGINT`, that blocking thread never sees EOF; `tokio::runtime::Runtime::drop` waits indefinitely for all `spawn_blocking` threads to finish, wedging process exit even after `handle.close()` and `rt.block_on(...)` complete.
+- **Resolution:** Updated `rust/main.rs` (`run_current_thread` and `run_multi_thread` via `run_with_runtime`) to capture `let code = rt.block_on(fut);`, invoke `rt.shutdown_timeout(std::time::Duration::from_millis(250));`, and then return `code`.
+- **Verification:**
+  - `cargo test --test chrome_wait_tests` passes.
+  - `cargo test --test native_host_tests native_host_exits_promptly_on_sigterm_while_stdin_stays_open` passes without hanging when `stdin` stays open across `SIGTERM`.
+- **Prevention/follow-up:** Keep the bounded `rt.shutdown_timeout(...)` rule for any Tokio runtime in `rust/main.rs` that reads `tokio::io::stdin()`, and follow `AGENTS.md` guidance when diagnosing or clearing wedged native hosts (`npm run watchdog -- --recover`).
+- **Reusable learning:** Never rely on `tokio::runtime::Runtime::drop` when tasks use `tokio::io::stdin()` over an open pipe; always call `rt.shutdown_timeout(...)` after `rt.block_on(...)` so an unclosed `stdin` `spawn_blocking` read cannot block process exit on `SIGTERM`/`SIGINT`.
+- **References:** `rust/main.rs`, `rust/native_host.rs`, `tests/native_host_tests.rs`, `AGENTS.md`

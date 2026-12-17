@@ -64,8 +64,9 @@ Chrome Controller takes a different approach:
 ## Prerequisites
 
 - **Google Chrome** (or Chromium-based browser with Native Messaging support).
-- **Node.js** v22.19.0 or higher for repository installation, builds and tests (the pinned development Pi SDK requires this version).
-- **macOS** or **Linux** (Windows supported via WSL).
+- **Rust toolchain** (`cargo` / `rustc` stable) to build the single native binary (`chrome-controller`).
+- **Node.js** v22.19.0 or higher for repository installation, Pi extension loading, and store/browser tests (the pinned development Pi SDK requires this version).
+- **macOS** or **Linux** (Windows supported via WSL / native Rust target).
 
 ---
 
@@ -78,24 +79,25 @@ Install **p agent extension** directly from the [Chrome Web Store](https://chrom
 
 - Extension ID: `gocbenlgkgeaiifofilndbnaeigpplca`
 
-### Step 2: Clone and Build the Local Bridge
-In your terminal, clone this repository and build the native host:
+### Step 2: Clone and Install Dependencies
+In your terminal, clone this repository and install JS tooling dependencies (optional if only building the Rust binary):
 
 ```bash
 git clone https://github.com/dst0/chrome-controller.git
 cd chrome-controller
 npm install
-npm run build
 ```
 
-### Step 3: Register the Native Messaging Host
-Run the registration script with the Web Store Extension ID:
+### Step 3: Build, Install & Register the Native Messaging Host
+Run the reinstall script to build the Rust release binary, install it to `~/.chrome-controller/bin/chrome-controller`, clean Cargo's `target/` directory (`--keep-target` skips cleanup), and register the Web Store Extension ID:
 
 ```bash
-npm run install-host gocbenlgkgeaiifofilndbnaeigpplca
+npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca
 ```
 
-This writes the Native Messaging manifest to:
+(Alternatively, run `npm run build && npm run install-host gocbenlgkgeaiifofilndbnaeigpplca`.)
+
+This installs the binary to `~/.chrome-controller/bin/chrome-controller` (keeping `chrome-controller.previous` for rollback via `--binary ~/.chrome-controller/bin/chrome-controller.previous`) and writes the Native Messaging manifest to:
 - **macOS**: `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.dst.chrome_controller.json`
 - **Linux**: `~/.config/google-chrome/NativeMessagingHosts/com.dst.chrome_controller.json`
 
@@ -141,9 +143,10 @@ npm run install-host abcdabcdabcdabcdabcdabcdabcdabcd
 ```
 
 ### Step 4: Developer Workflow & Scripts
-- **Recompile TypeScript**: `npm run build` or `npm run typecheck`
-- **Run Tests**: `npm test`
-- **Run Linter**: `npm run lint`
+- **Build, smoke-test, install to `~/.chrome-controller/bin/` & clean `target/`**: `npm run reinstall` (`scripts/install.sh`; pass `--keep-target` to preserve `target/`, or `--binary ~/.chrome-controller/bin/chrome-controller.previous` to roll back)
+- **Rebuild Rust release binary + thin TS wrapper**: `npm run build` (`cargo build --release && tsc`) or `npm run typecheck`
+- **Run Tests**: `npm test` (`cargo test` + TS/extension/store suites)
+- **Run Linter / Rust Checks**: `npm run lint`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all --check`
 - **Package for Web Store**: `npm run package` (produces `dist/chrome-extension-v<version>.zip`)
 - **Regenerate Store Artwork & Screenshot**: `npm run generate-store-assets`
 - **Reloading the Extension**: After editing files in `Chrome Extension/`, click the reload (🔄) icon on `chrome://extensions`.
@@ -152,7 +155,7 @@ npm run install-host abcdabcdabcdabcdabcdabcdabcdabcd
 
 ## AI Agent & MCP Configuration
 
-Chrome Controller provides an MCP (Model Context Protocol) server at `dist/mcp.js`.
+Chrome Controller provides an MCP (Model Context Protocol) server compiled into the single Rust binary (`~/.chrome-controller/bin/chrome-controller mcp` after `npm run reinstall`, or `npm run mcp`).
 
 ### Claude Desktop
 
@@ -164,8 +167,8 @@ Edit your Claude Desktop configuration file:
 {
   "mcpServers": {
     "chrome-controller": {
-      "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/chrome-controller/dist/mcp.js"]
+      "command": "/Users/YOU/.chrome-controller/bin/chrome-controller",
+      "args": ["mcp"]
     }
   }
 }
@@ -179,8 +182,8 @@ In `~/.gemini/antigravity/mcp_config.json` (or workspace `.agents/mcp_config.jso
 {
   "mcpServers": {
     "chrome-controller": {
-      "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/chrome-controller/dist/mcp.js"]
+      "command": "/Users/YOU/.chrome-controller/bin/chrome-controller",
+      "args": ["mcp"]
     }
   }
 }
@@ -194,8 +197,8 @@ In `.cursor/mcp.json` or global Cursor settings:
 {
   "mcpServers": {
     "chrome-controller": {
-      "command": "node",
-      "args": ["/ABSOLUTE/PATH/TO/chrome-controller/dist/mcp.js"]
+      "command": "/Users/YOU/.chrome-controller/bin/chrome-controller",
+      "args": ["mcp"]
     }
   }
 }
@@ -251,7 +254,7 @@ consulting the relay, plus the host's own view from `hostPing` when available: `
 
   Timeouts and protocol errors are never retried automatically, because the command may already have
   run in Chrome.
-- Every request's timeouts come from one budget (`src/chrome-wait.ts`). The host waits 15 s for Chrome,
+- Every request's timeouts come from one budget (`rust/chrome_wait.rs`). The host waits 15 s for Chrome,
   plus the action's own working time (a recording's frames, a console-collection window, animated typing),
   up to 120 s. Agent clients wait 2 s longer than the host. So `Native Messaging request timed out after
   <N>ms` means the host is fine and Chrome did not answer, while `NATIVE_IPC_TIMEOUT` means the host itself
@@ -306,9 +309,39 @@ uses `targetTabId`, rather than
 `tabId`, so an older worker cannot reserve a guard for an unsupported action.
 Native host and extension support must both be deployed before guarded transfer
 works; there is no fallback to the legacy secret operation. IPC clients must
-budget all three ordinary round trips (admission, page operation, recovery close)
-plus their response margin; a client timeout may otherwise conceal the host's
-definitive fail-closed answer.
+budget the routing round trip and all three ordinary round trips (admission, page
+operation, recovery close) plus their response margin; a client timeout may
+otherwise conceal the host's definitive fail-closed answer.
+
+### Several Chrome profiles: routing and `profileId`
+
+With more than one Chrome profile connected, the leader host first asks every
+profile whether it owns the tab (`hasTab`), then forwards the request to the owner.
+Each probe is an ordinary Chrome round trip and waits up to `ROUTING_PROBE_WAIT_MS`
+(15 s, `rust/chrome_wait.rs`); on a heavily loaded machine these round trips take
+several seconds, so the probes are never capped below one. An ordinary action
+proceeds `ROUTING_COLLISION_GRACE_MS` (800 ms) after one profile claims the tab, so
+a silent profile delays it by at most that. IPC clients budget one routing round
+trip on top of each request's own wait.
+
+A guarded action waits for every profile to answer. A profile that holds a
+protected tab refuses `hasTab` through its output lock; for a guarded action the
+host then asks that profile for metadata-only target admission instead, so a
+second guarded action in the same profile still routes. A locked profile that does
+not own the tab cannot prove it, so an unqualified guarded action fails closed with
+`Cannot verify unique tabId ...; pass profileId explicitly`. A tab no profile
+claims fails with `Guarded target routing failed: ...; no secret operation started`,
+which is distinct from an admission refusal by the owning profile.
+
+A new tab or window goes to the profile that has the requested window, else to
+the best-placed responsive profile (focused window, then any window, then any
+tab); routing stops early only on a focused profile. A batch routes all its tab
+and createTab items in one routing phase. Ownership probes left running after an
+early exit answer only ids and flags, so they never hold a guarded action off.
+
+Pass `profileId` (reported by `chrome_query_tabs` and `chrome_create_tab`) whenever
+more than one profile is connected: the request then goes straight to that profile
+with no probing. secure-clipboard-mcp's browser tools accept it as `profile_id`.
 
 A tab can still disappear or navigate after admission. An uncertain failure once
 the actual secret operation begins retains the existing close-or-quarantine
