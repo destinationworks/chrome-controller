@@ -2,9 +2,9 @@
 //! guarded secret extraction/injection, and browser output quarantine.
 
 use crate::chrome_wait::{
-    chrome_wait_ms, longest_wait_ms, peer_forward_timeout_ms, routed_request_budget_ms,
-    HOST_LOCAL_WAIT_MS, PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS, ROUTING_COLLISION_GRACE_MS,
-    ROUTING_PROBE_WAIT_MS,
+    chrome_wait_ms, fits_remaining_budget, longest_wait_ms, peer_forward_timeout_ms,
+    routed_request_budget_ms, HOST_LOCAL_WAIT_MS, PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS,
+    ROUTING_COLLISION_GRACE_MS, ROUTING_PROBE_WAIT_MS,
 };
 use crate::constants::{
     is_allowed_batch_action, is_allowed_batch_cdp_method, is_tab_targeted_action,
@@ -604,7 +604,7 @@ impl HostInner {
             // Update the identity and find peers it now collides with in one
             // critical section, so a peer registering meanwhile is either seen
             // here or refused by `accept_peer_registration`.
-            let (new_pid, new_ext, conflict_ids, leader_writer) = {
+            let (new_pid, new_ext, conflicts, leader_writer) = {
                 let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref pid) = requested_profile {
                     mesh.identity.profile_id = pid.clone();
@@ -613,7 +613,7 @@ impl HostInner {
                     mesh.identity.extension_id = Some(ext.clone());
                 }
                 let new_pid = mesh.identity.profile_id.clone();
-                let conflicts: Vec<u64> =
+                let conflict_ids: Vec<u64> =
                     if requested_profile.is_some() && mesh.role != HostRole::Peer {
                         mesh.peers
                             .values()
@@ -623,6 +623,7 @@ impl HostInner {
                     } else {
                         Vec::new()
                     };
+                let conflicts = remove_peers(&mut mesh, conflict_ids);
                 let leader_writer = if mesh.role == HostRole::Peer {
                     mesh.leader_writer.clone()
                 } else {
@@ -635,9 +636,9 @@ impl HostInner {
                     leader_writer,
                 )
             };
-            for cid in conflict_ids {
-                self.close_peer(
-                    cid,
+            for peer in conflicts {
+                finish_closed_peer(
+                    peer,
                     &format!("Peer {new_pid} conflicts with leader profileId"),
                 );
             }
@@ -2549,14 +2550,8 @@ impl HostInner {
             let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
             mesh.peers.remove(&conn_id)
         };
-        let Some(mut peer) = removed else {
-            return;
-        };
-        for (_, tx) in peer.pending.drain() {
-            let _ = tx.send(Err(reason.to_string()));
-        }
-        if let Some(abort_tx) = peer.abort_tx.take() {
-            let _ = abort_tx.send(());
+        if let Some(peer) = removed {
+            finish_closed_peer(peer, reason);
         }
     }
 
@@ -2600,12 +2595,15 @@ impl HostInner {
             if requested_pid == leader_pid {
                 None
             } else {
-                let replaced: Vec<u64> = mesh
+                let replaced_ids: Vec<u64> = mesh
                     .peers
                     .values()
                     .filter(|p| p.profile_id == requested_pid)
                     .map(|p| p.conn_id)
                     .collect();
+                // Removed before the new one is inserted: never two connections
+                // for one profile in the mesh, even for an instant.
+                let replaced = remove_peers(&mut mesh, replaced_ids);
                 let cid = mesh.peer_conn_seq;
                 mesh.peer_conn_seq += 1;
                 mesh.peers.insert(
@@ -2632,9 +2630,9 @@ impl HostInner {
             }));
             return None;
         };
-        for cid in replaced {
-            self.close_peer(
-                cid,
+        for peer in replaced {
+            finish_closed_peer(
+                peer,
                 &format!("Peer {requested_pid} replaced by a newer connection"),
             );
         }
@@ -2650,62 +2648,69 @@ impl HostInner {
     fn handle_peer_control_frame(&self, conn_id: u64, frame: &Map<String, Value>) {
         let ftype = frame.get("type").and_then(Value::as_str).unwrap_or("");
         if ftype == "peerUpdate" {
-            if let Some(new_pid) = frame
+            let new_pid = frame
                 .get("profileId")
                 .and_then(Value::as_str)
                 .filter(|s| is_valid_profile_id(s))
-            {
-                let leader_pid = {
-                    let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                    let id = &mesh_guard.identity;
-                    id.profile_id.clone()
-                };
-                if new_pid == leader_pid {
-                    let writer = {
-                        let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                        mesh.peers.get(&conn_id).map(|p| p.writer.clone())
-                    };
-                    if let Some(w) = writer {
-                        w.send(json!({
-                            "type": "peerRejected",
-                            "success": false,
-                            "error": "Peer profileId conflicts with leader profileId",
-                        }));
-                    }
-                    self.close_peer(
-                        conn_id,
-                        &format!("Peer {new_pid} conflicts with leader profileId"),
-                    );
-                    return;
-                }
-                let dup_ids: Vec<u64> = {
-                    let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                    mesh.peers
-                        .values()
-                        .filter(|p| p.conn_id != conn_id && p.profile_id == new_pid)
-                        .map(|p| p.conn_id)
-                        .collect()
-                };
-                for cid in dup_ids {
-                    self.close_peer(
-                        cid,
-                        &format!("Peer {new_pid} replaced by updated connection"),
-                    );
-                }
-                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(peer) = mesh.peers.get_mut(&conn_id) {
-                    peer.profile_id = new_pid.to_string();
-                }
-            }
-            if let Some(ext) = frame
+                .map(|s| s.to_string());
+            let new_ext = frame
                 .get("extensionId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-            {
+                .map(|s| s.to_string());
+            // Check against the leader, drop duplicates and rename in one critical
+            // section, so no registration or `hello` can interleave and leave two
+            // connections with one profile id.
+            let (rejected, replaced) = {
                 let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(peer) = mesh.peers.get_mut(&conn_id) {
-                    peer.extension_id = Some(ext.to_string());
+                match new_pid.as_deref() {
+                    Some(pid) if pid == mesh.identity.profile_id => {
+                        let writer = mesh.peers.get(&conn_id).map(|p| p.writer.clone());
+                        let this_peer = mesh.peers.remove(&conn_id);
+                        (Some((writer, this_peer)), Vec::new())
+                    }
+                    Some(pid) => {
+                        let dup_ids: Vec<u64> = mesh
+                            .peers
+                            .values()
+                            .filter(|p| p.conn_id != conn_id && p.profile_id == pid)
+                            .map(|p| p.conn_id)
+                            .collect();
+                        let replaced = remove_peers(&mut mesh, dup_ids);
+                        if let Some(peer) = mesh.peers.get_mut(&conn_id) {
+                            peer.profile_id = pid.to_string();
+                            if let Some(ref ext) = new_ext {
+                                peer.extension_id = Some(ext.clone());
+                            }
+                        }
+                        (None, replaced)
+                    }
+                    None => {
+                        if let (Some(ext), Some(peer)) = (&new_ext, mesh.peers.get_mut(&conn_id)) {
+                            peer.extension_id = Some(ext.clone());
+                        }
+                        (None, Vec::new())
+                    }
                 }
+            };
+            let pid = new_pid.unwrap_or_default();
+            if let Some((writer, this_peer)) = rejected {
+                if let Some(w) = writer {
+                    w.send(json!({
+                        "type": "peerRejected",
+                        "success": false,
+                        "error": "Peer profileId conflicts with leader profileId",
+                    }));
+                }
+                if let Some(peer) = this_peer {
+                    finish_closed_peer(
+                        peer,
+                        &format!("Peer {pid} conflicts with leader profileId"),
+                    );
+                }
+            }
+            for peer in replaced {
+                finish_closed_peer(peer, &format!("Peer {pid} replaced by updated connection"));
             }
             return;
         }
@@ -3645,6 +3650,26 @@ struct TabProbeOutcome {
     reason: Option<String>,
 }
 
+/// Fails a peer's pending requests and drops its connection. Callers remove the
+/// peer from `mesh` first, inside the critical section that decided to close it,
+/// and call this after releasing the lock.
+fn finish_closed_peer(mut peer: PeerConnection, reason: &str) {
+    for (_, tx) in peer.pending.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    if let Some(abort_tx) = peer.abort_tx.take() {
+        let _ = abort_tx.send(());
+    }
+}
+
+/// Removes the peers with these connection ids from the mesh while its lock is held.
+fn remove_peers(mesh: &mut MeshState, conn_ids: Vec<u64>) -> Vec<PeerConnection> {
+    conn_ids
+        .into_iter()
+        .filter_map(|cid| mesh.peers.remove(&cid))
+        .collect()
+}
+
 /// Admits one item of a batch split across profiles only if its longest wait still
 /// fits what is left of the batch's budget. An item that does not fit is reported,
 /// never started and then abandoned while Chrome may still be running it.
@@ -3654,12 +3679,13 @@ fn admit_batch_item(
     remaining_ms: u64,
     forwarded: bool,
 ) -> Result<(), String> {
-    match longest_wait_ms(action, params, forwarded) {
-        Some(needed) if needed > remaining_ms => Err(format!(
-            "Not started: this item may need {needed} ms but only {remaining_ms} ms of the batch's time budget is left; send it again in a new request"
-        )),
-        _ => Ok(()),
+    if fits_remaining_budget(action, params, remaining_ms, forwarded) {
+        return Ok(());
     }
+    let needed = longest_wait_ms(action, params, forwarded).unwrap_or_default();
+    Err(format!(
+        "Not started: this item may need {needed} ms but only {remaining_ms} ms of the batch's time budget is left; send it in a new request, or raise the batch's requestTimeoutMs if one is set"
+    ))
 }
 
 /// A peer's answer to the guarded ownership probe. `None` for anything that is not

@@ -3061,7 +3061,7 @@ async fn split_sequential_batch_never_starts_an_item_that_cannot_finish_in_its_b
 /// cached routing error still wins over "Not started". A batch-level
 /// `requestTimeoutMs` shrinks the budget so the boundary is reached in well under
 /// a second: 15 s routing + 1 ms + 1 s margin = 16.001 s; after the first item
-/// (its own 2 s wait, done in 300 ms) about 15.7 s are left, enough for a fresh
+/// (its own 2 s wait, answered at once) almost 16 s are left, enough for a fresh
 /// local wait (15 s) but not for a forward wait (16 s).
 #[cfg(unix)]
 #[tokio::test]
@@ -3075,7 +3075,7 @@ async fn split_batch_admits_forwarded_and_unresolved_items_against_the_forward_w
                 0,
                 json!({ "id": id, "result": { "exists": m["tabId"] == 10 } }),
             )),
-            "clickSelector" => Some((300, json!({ "id": id, "result": { "success": true } }))),
+            "clickSelector" => Some((20, json!({ "id": id, "result": { "success": true } }))),
             "queryTabs" => Some((0, json!({ "id": id, "result": [] }))),
             _ => Some((0, json!({ "id": id, "error": "unexpected" }))),
         }
@@ -3143,10 +3143,11 @@ async fn split_batch_admits_forwarded_and_unresolved_items_against_the_forward_w
 }
 
 /// Parallel items start together once routing is done; each starts only if its
-/// longest wait fits what routing left of the budget. Here routing takes 3 s of a
-/// 16.001 s budget, so neither the local item (15 s) nor the forwarded one (16 s)
-/// may start, and the batch answers inside the client's wait instead of running
-/// past it or abandoning the peer's work.
+/// longest wait fits what routing left of the budget. Routing takes 3 s of a
+/// 16.001 s budget, so about 13 s are left: a local item with its own 5 s wait
+/// starts and succeeds, while an ordinary local item (15 s), a forwarded one and an
+/// unresolved broadcast (16 s each) are not started; a cached routing error still
+/// wins. The batch answers inside the client's wait.
 #[cfg(unix)]
 #[tokio::test]
 async fn parallel_split_batch_starts_only_items_that_fit_after_routing() {
@@ -3159,6 +3160,9 @@ async fn parallel_split_batch_starts_only_items_that_fit_after_routing() {
                 3_000,
                 json!({ "id": id, "result": { "exists": m["tabId"] == 10 } }),
             )),
+            "clickSelector" if m["selector"] == "#fast" => {
+                Some((0, json!({ "id": id, "result": { "success": true } })))
+            }
             "clickSelector" => Some((14_500, json!({ "id": id, "result": { "success": true } }))),
             _ => Some((0, json!({ "id": id, "error": "unexpected" }))),
         }
@@ -3179,7 +3183,10 @@ async fn parallel_split_batch_starts_only_items_that_fit_after_routing() {
     .await;
     let batch = json!({ "id": 1, "action": "batch", "mode": "parallel", "requestTimeoutMs": 1, "actions": [
         { "action": "clickSelector", "tabId": 10, "selector": "#a" },
-        { "action": "clickSelector", "tabId": 20, "selector": "#b" }
+        { "action": "clickSelector", "tabId": 20, "selector": "#b" },
+        { "action": "clickSelector", "tabId": 10, "selector": "#fast", "requestTimeoutMs": 5000 },
+        { "action": "queryTabs", "queryInfo": {} },
+        { "action": "clickSelector", "tabId": 99, "selector": "#gone" }
     ] });
     let client_wait =
         chrome_controller::chrome_wait::ipc_client_timeout_ms("batch", batch.as_object().unwrap());
@@ -3192,18 +3199,203 @@ async fn parallel_split_batch_starts_only_items_that_fit_after_routing() {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    assert_eq!(results.len(), 2, "{r}");
-    for item in &results {
+    assert_eq!(results.len(), 5, "{r}");
+    for (i, need) in [(0usize, 15_000u64), (1, 16_000), (3, 16_000)] {
+        let err = results[i]["error"].as_str().unwrap_or("");
         assert!(
-            item["error"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("Not started:"),
-            "{item}"
+            err.starts_with(&format!("Not started: this item may need {need} ms")),
+            "item {i}: {}",
+            results[i]
         );
     }
-    assert!(!log.lock().unwrap().iter().any(|a| a == "clickSelector"));
-    assert!(!peer_actions(&seen).iter().any(|a| a == "clickSelector"));
+    assert_eq!(
+        results[2]["success"],
+        json!(true),
+        "a fitting item starts: {}",
+        results[2]
+    );
+    assert!(
+        results[4]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No tab with id: 99"),
+        "a cached routing error wins: {}",
+        results[4]
+    );
+    let clicks: Vec<String> = log.lock().unwrap().clone();
+    assert_eq!(
+        clicks.iter().filter(|a| *a == "clickSelector").count(),
+        1,
+        "{clicks:?}"
+    );
+    assert!(!clicks.iter().any(|a| a == "queryTabs"), "{clicks:?}");
+    let peer = peer_actions(&seen);
+    assert!(
+        !peer
+            .iter()
+            .any(|a| a == "clickSelector" || a == "queryTabs"),
+        "{peer:?}"
+    );
     h.close();
     task.abort();
+}
+
+/// A raw compat peer connection: registers `profile_id` with `pid` and hands back
+/// its first answer line, a reader for later lines, and its writer.
+async fn raw_peer(
+    sock: &Path,
+    profile_id: &str,
+    pid: u64,
+) -> (
+    String,
+    tokio::io::Lines<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    use tokio::io::AsyncBufReadExt;
+    let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    w.write_all(
+        format!(
+            "{}\n",
+            json!({ "action": "__registerPeer", "profileId": profile_id, "pid": pid })
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut lines = tokio::io::BufReader::new(r).lines();
+    let first = lines.next_line().await.unwrap().unwrap_or_default();
+    (first, lines, w)
+}
+
+fn topology_peers(handle: &NativeHostHandle) -> Vec<(String, u64)> {
+    handle.host_topology_snapshot()["profiles"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| p["role"] == "peer")
+        .map(|p| {
+            (
+                p["profileId"].as_str().unwrap_or("").to_string(),
+                p["pid"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+async fn wait_for_peers(handle: &NativeHostHandle, expected: &[(&str, u64)]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut peers = topology_peers(handle);
+        peers.sort();
+        let mut want: Vec<(String, u64)> =
+            expected.iter().map(|(p, n)| (p.to_string(), *n)).collect();
+        want.sort();
+        if peers == want {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peers {peers:?}, expected {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// One profile id, one connection: a peer may not take the leader's id, a newer
+/// registration replaces an older one, the leader's `hello` closes a peer whose id
+/// it takes, and `peerUpdate` follows the same rules.
+#[cfg(unix)]
+#[tokio::test]
+async fn peer_registration_and_updates_keep_one_connection_per_profile() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let empty_pqc = tmp.path().join("no-pqc");
+    let _env = EnvReset::set(&[
+        (
+            "CHROME_CONTROLLER_IPC_POLICY",
+            Some("compatibility-local-unix"),
+        ),
+        (
+            "CHROME_CONTROLLER_PQC_DIR",
+            Some(empty_pqc.to_str().unwrap()),
+        ),
+    ]);
+    let sock = tmp.path().join("registration.sock");
+    let (h, mut l_in, _l_out) = spawn_compat_host_locked(
+        &sock,
+        &["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()],
+    )
+    .await;
+    write_native_frame(
+        &mut l_in,
+        &json!({ "action": "hello", "profileId": "prof_lead" }),
+    )
+    .await;
+    wait_for_peers(&h, &[]).await;
+
+    // The leader's own id is refused.
+    let (first, _r, _w) = raw_peer(&sock, "prof_lead", 11).await;
+    assert!(
+        first.contains("peerRejected") && first.contains("conflicts with leader"),
+        "{first}"
+    );
+    wait_for_peers(&h, &[]).await;
+
+    // A newer registration replaces the older connection.
+    let (first, mut old_lines, _old_w) = raw_peer(&sock, "prof_a", 21).await;
+    assert!(first.contains("peerRegistered"), "{first}");
+    let (first, _new_lines, _new_w) = raw_peer(&sock, "prof_a", 22).await;
+    assert!(first.contains("peerRegistered"), "{first}");
+    wait_for_peers(&h, &[("prof_a", 22)]).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), old_lines.next_line()).await;
+    assert!(
+        matches!(closed, Ok(Ok(None)) | Ok(Err(_))),
+        "the replaced connection was not closed: {closed:?}"
+    );
+
+    // peerUpdate to an id another peer holds replaces that peer; to the leader's id, it is refused.
+    let (first, _b_lines, mut b_w) = raw_peer(&sock, "prof_b", 31).await;
+    assert!(first.contains("peerRegistered"), "{first}");
+    wait_for_peers(&h, &[("prof_a", 22), ("prof_b", 31)]).await;
+    b_w.write_all(
+        format!(
+            "{}\n",
+            json!({ "type": "peerUpdate", "profileId": "prof_a" })
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    wait_for_peers(&h, &[("prof_a", 31)]).await;
+    let (first, mut c_lines, mut c_w) = raw_peer(&sock, "prof_c", 41).await;
+    assert!(first.contains("peerRegistered"), "{first}");
+    c_w.write_all(
+        format!(
+            "{}\n",
+            json!({ "type": "peerUpdate", "profileId": "prof_lead" })
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let rejected = tokio::time::timeout(Duration::from_secs(5), c_lines.next_line()).await;
+    assert!(
+        matches!(&rejected, Ok(Ok(Some(line))) if line.contains("peerRejected")),
+        "{rejected:?}"
+    );
+    wait_for_peers(&h, &[("prof_a", 31)]).await;
+
+    // The leader taking a peer's id closes that peer, and later registrations with it are refused.
+    write_native_frame(
+        &mut l_in,
+        &json!({ "action": "hello", "profileId": "prof_a" }),
+    )
+    .await;
+    wait_for_peers(&h, &[]).await;
+    let (first, _r2, _w2) = raw_peer(&sock, "prof_a", 51).await;
+    assert!(first.contains("peerRejected"), "{first}");
+    assert_eq!(h.host_topology_snapshot()["profileId"], json!("prof_a"));
+    h.close();
 }

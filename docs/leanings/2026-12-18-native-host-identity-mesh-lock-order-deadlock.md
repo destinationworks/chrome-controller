@@ -40,9 +40,11 @@
   starts each item, sequential or parallel, only if its longest wait still fits the
   batch's remaining budget (`fits_remaining_budget`); an item that does not is reported
   "Not started", so the host answers inside the client's wait without abandoning work
-  in Chrome. The second gap was inherited from the TypeScript host. With one lock, a
-  peer registering while the leader's `hello` changed its profile could no longer
-  slip between check and insert: both now run in one critical section.
+  in Chrome. The second gap was inherited from the TypeScript host. With one lock,
+  peer registration, the leader's `hello` and a peer's `peerUpdate` each check,
+  remove replaced peers and insert or rename in one critical section, so two
+  connections never share a profile id; replaced peers are finished after the lock
+  is released.
 - **Verification:** `topology_snapshots_never_deadlock_with_routed_requests` stalled
   after a few hundred operations before the fix (6 of 6 runs in review) and passes
   with it; `guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled_answers`;
