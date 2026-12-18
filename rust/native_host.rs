@@ -2,8 +2,8 @@
 //! guarded secret extraction/injection, and browser output quarantine.
 
 use crate::chrome_wait::{
-    chrome_wait_ms, peer_forward_timeout_ms, routed_request_budget_ms, HOST_LOCAL_WAIT_MS,
-    PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS, ROUTING_COLLISION_GRACE_MS,
+    cap_chrome_wait, chrome_wait_ms, peer_forward_timeout_ms, routed_request_budget_ms,
+    HOST_LOCAL_WAIT_MS, PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS, ROUTING_COLLISION_GRACE_MS,
     ROUTING_PROBE_WAIT_MS,
 };
 use crate::constants::{
@@ -241,6 +241,8 @@ struct HostInner {
     pending_requests: Mutex<HashMap<u64, PendingRequestEntry>>,
     request_id_counter: AtomicU64,
     peer_request_id_counter: AtomicU64,
+    // Lock rule: never hold `identity` and `mesh` at the same time. Copy the
+    // fields needed from one in its own scope before taking the other.
     identity: Mutex<HostIdentity>,
     guard_state: Mutex<GuardState>,
     mesh: Mutex<MeshState>,
@@ -1055,7 +1057,10 @@ impl HostInner {
 
     fn liveness_snapshot(&self) -> Value {
         let now = now_ms();
-        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let (chrome_connected, last_chrome_message_at) = {
+            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            (id.chrome_connected, id.last_chrome_message_at)
+        };
         let pending_count = self
             .pending_requests
             .lock()
@@ -1067,8 +1072,8 @@ impl HostInner {
             "pid": std::process::id(),
             "startedAt": self.started_at_ms,
             "uptimeMs": now.saturating_sub(self.started_at_ms),
-            "chromeConnected": id.chrome_connected,
-            "lastChromeMessageAt": id.last_chrome_message_at,
+            "chromeConnected": chrome_connected,
+            "lastChromeMessageAt": last_chrome_message_at,
             "pendingRequests": pending_count,
             "sensitiveExtractionInProgress": g.sensitive_extraction_in_progress,
             "browserOutputQuarantined": g.browser_output_quarantined,
@@ -1076,13 +1081,18 @@ impl HostInner {
     }
 
     fn host_topology_snapshot(&self) -> Value {
-        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        // Never hold `identity` and `mesh` together: copy what is needed from
+        // each in its own scope (see `topology_snapshots_never_deadlock_with_routed_requests`).
+        let (profile_id, extension_id) = {
+            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            (id.profile_id.clone(), id.extension_id.clone())
+        };
         let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
         let mut profiles = vec![json!({
-            "profileId": id.profile_id,
+            "profileId": profile_id,
             "role": if mesh.role == HostRole::Peer { "peer" } else { "leader" },
             "pid": std::process::id(),
-            "extensionId": id.extension_id,
+            "extensionId": extension_id,
             "startedAt": self.started_at_ms,
         })];
         for peer in mesh.peers.values() {
@@ -1096,8 +1106,8 @@ impl HostInner {
         }
         json!({
             "role": mesh.role.as_str(),
-            "profileId": id.profile_id,
-            "extensionId": id.extension_id,
+            "profileId": profile_id,
+            "extensionId": extension_id,
             "peerCount": mesh.peers.len(),
             "profiles": profiles,
         })
@@ -1278,7 +1288,14 @@ impl HostInner {
     ) -> Result<Value, String> {
         let clean = strip_profile_routing_param(params);
         match target {
-            TargetRef::Local { .. } => self.handle_local_ipc_action(action, &clean).await,
+            TargetRef::Local { .. } => {
+                // A peer is held to the budget by `forward_to_peer`; hold the local
+                // Chrome wait to it too.
+                let capped = timeout_override_ms
+                    .and_then(|remaining| cap_chrome_wait(action, &clean, remaining));
+                self.handle_local_ipc_action(action, capped.as_ref().unwrap_or(&clean))
+                    .await
+            }
             TargetRef::Peer {
                 conn_id,
                 profile_id,
@@ -1316,7 +1333,10 @@ impl HostInner {
     ) -> Map<String, Value> {
         let mut fallback = match target {
             TargetRef::Local { profile_id } => {
-                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                let extension_id = {
+                    let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                    id.extension_id.clone()
+                };
                 let role = {
                     let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
                     if mesh.role == HostRole::Peer {
@@ -1329,7 +1349,7 @@ impl HostInner {
                     "profileId": profile_id,
                     "role": role,
                     "pid": std::process::id(),
-                    "extensionId": id.extension_id,
+                    "extensionId": extension_id,
                 })
             }
             TargetRef::Peer { profile_id, .. } => {
@@ -2267,10 +2287,13 @@ impl HostInner {
                 return Ok(json!({ "profiles": profiles }));
             }
 
-            let (peer_count, local_profile_id) = {
+            let peer_count = {
                 let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                mesh.peers.len()
+            };
+            let local_profile_id = {
                 let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-                (mesh.peers.len(), id.profile_id.clone())
+                id.profile_id.clone()
             };
             if peer_count == 0 {
                 let res = self
@@ -3611,6 +3634,9 @@ struct TabProbeOutcome {
     reason: Option<String>,
 }
 
+/// A peer's answer to the guarded ownership probe. `None` for anything that is not
+/// a well-formed answer, including one that both claims the tab and says it cannot
+/// tell: such a peer is not trusted to own the tab.
 fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
     let obj = value.as_object()?;
     let exists = obj.get("exists").and_then(Value::as_bool)?;
@@ -3618,6 +3644,9 @@ fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
         None => false,
         Some(v) => v.as_bool()?,
     };
+    if exists && indeterminate {
+        return None;
+    }
     let reason = match obj.get("reason") {
         None => None,
         Some(v) => Some(v.as_str()?.to_string()),

@@ -330,3 +330,46 @@ fn json_safe_u64_boundary_values() {
     )
     .is_err());
 }
+
+#[test]
+fn cap_chrome_wait_lowers_only_waits_that_would_outlast_the_remaining_budget() {
+    let click = map_from(json!({ "tabId": 1, "selector": "#go" }));
+    // Enough budget left: the request goes out unchanged.
+    assert_eq!(
+        cap_chrome_wait("clickSelector", &click, DEFAULT_CHROME_WAIT_MS),
+        None
+    );
+    assert_eq!(cap_chrome_wait("clickSelector", &click, 60_000), None);
+
+    // Less left than an ordinary round trip: the host waits only what is left.
+    let capped = cap_chrome_wait("clickSelector", &click, 9_000).expect("capped");
+    assert_eq!(capped["requestTimeoutMs"], json!(9_000));
+    assert_eq!(capped["selector"], json!("#go"), "other fields are kept");
+    assert_eq!(chrome_wait_ms("clickSelector", &capped).unwrap(), 9_000);
+
+    // An exhausted budget still yields a wait the host accepts.
+    let floor = cap_chrome_wait("clickSelector", &click, 0).expect("capped");
+    assert_eq!(chrome_wait_ms("clickSelector", &floor).unwrap(), 1);
+
+    // An explicit wait above the budget is lowered too; one below it is kept.
+    let explicit = map_from(json!({ "tabId": 1, "requestTimeoutMs": 50_000 }));
+    let lowered = cap_chrome_wait("evaluateOnPage", &explicit, 20_000).expect("capped");
+    assert_eq!(lowered["requestTimeoutMs"], json!(20_000));
+    let short = map_from(json!({ "tabId": 1, "requestTimeoutMs": 4_000 }));
+    assert_eq!(cap_chrome_wait("evaluateOnPage", &short, 20_000), None);
+
+    // Guarded and host-local actions keep their own budgets; an invalid wait is
+    // left for chrome_wait_ms to refuse.
+    let guarded = map_from(json!({ "tabId": 1 }));
+    assert_eq!(
+        cap_chrome_wait("extractSecretGuarded", &guarded, 1_000),
+        None
+    );
+    assert_eq!(
+        cap_chrome_wait("injectSecretGuarded", &guarded, 1_000),
+        None
+    );
+    assert_eq!(cap_chrome_wait("hostPing", &map_from(json!({})), 1), None);
+    let invalid = map_from(json!({ "tabId": 1, "requestTimeoutMs": -5 }));
+    assert_eq!(cap_chrome_wait("queryTabs", &invalid, 1_000), None);
+}

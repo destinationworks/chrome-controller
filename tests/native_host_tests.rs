@@ -12,6 +12,7 @@ use chrome_controller::pqc::{
 };
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -993,6 +994,110 @@ fn guarded_eval_reply(id: Value, secret: &str) -> Value {
     })
 }
 
+/// Regression: `route_ipc_action` held the mesh lock while taking the identity
+/// lock, and `host_topology_snapshot` (hostStatus, the watchdog, MCP health) and
+/// the local profile summary held identity while taking mesh. Run together they
+/// deadlocked the host: alive, socket bound, answering nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topology_snapshots_never_deadlock_with_routed_requests() {
+    let _g = ENV_LOCK.lock().await;
+    let cfg = compat_client_cfg();
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("lock-order.sock");
+    let (handle, chrome_in_tx, chrome_out_rx) = spawn_compat_host_locked(
+        &sock,
+        &["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()],
+    )
+    .await;
+    let _chrome = spawn_mock_chrome_responder(chrome_out_rx, chrome_in_tx, |msg| {
+        Some(json!({ "id": msg["id"], "result": [] }))
+    });
+
+    // A deadlock wedges the runtime's workers, so no tokio timer could report it:
+    // watch progress from a plain OS thread and fail the run when it stalls.
+    let progress = Arc::new(AtomicU64::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    {
+        let progress = Arc::clone(&progress);
+        let finished = Arc::clone(&finished);
+        std::thread::spawn(move || {
+            let (mut last, mut stalled_ms) = (0u64, 0u64);
+            while !finished.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                let now = progress.load(Ordering::Relaxed);
+                stalled_ms = if now == last { stalled_ms + 100 } else { 0 };
+                last = now;
+                if stalled_ms >= 10_000 {
+                    // Written past the harness's output capture, which exit() would discard.
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "topology_snapshots_never_deadlock_with_routed_requests: no progress for 10 s \
+                         after {now} operations; identity/mesh lock-order deadlock"
+                    );
+                    std::process::exit(101);
+                }
+            }
+        });
+    }
+
+    // identity -> mesh, in a tight loop on a plain OS thread.
+    let stop = Arc::new(AtomicBool::new(false));
+    let snapshots = {
+        let handle = handle.clone();
+        let stop = Arc::clone(&stop);
+        let progress = Arc::clone(&progress);
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let topo = handle.host_topology_snapshot();
+                assert_eq!(topo["role"], "leader");
+                progress.fetch_add(1, Ordering::Relaxed);
+                n += 1;
+            }
+            n
+        })
+    };
+
+    // mesh -> identity: every routed request passes the peer-count check, and
+    // hostStatus takes the snapshot path on a runtime worker.
+    let mut workers = Vec::new();
+    for worker in 0..4u64 {
+        let sock = sock.clone();
+        let cfg = cfg.clone();
+        let progress = Arc::clone(&progress);
+        workers.push(tokio::spawn(async move {
+            for i in 0..300u64 {
+                let action = if i % 3 == 0 {
+                    "hostStatus"
+                } else {
+                    "queryTabs"
+                };
+                let res = send_ipc_request_with_config(
+                    &sock,
+                    &json!({ "id": worker * 1000 + i, "action": action }),
+                    15_000,
+                    cfg.clone(),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(res["success"], true, "{action}: {res:?}");
+                progress.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+    for w in workers {
+        w.await.unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let snapshot_count = snapshots.join().unwrap();
+    finished.store(true, Ordering::Relaxed);
+    assert!(snapshot_count > 0);
+    handle.close();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn guarded_extraction_reaches_owning_profile_while_protecting_another_tab() {
@@ -1700,8 +1805,11 @@ async fn preupgrade_peer_fallback_epoch_contention_and_late_guarded_second_owner
     let _g = ENV_LOCK.lock().await;
     let cfg = compat_client_cfg();
 
-    // Part A: Pre-upgrade peer answers "Unknown action" to __probeGuardedTarget -> falls back to hasTab;
-    // Also a mid-flight metadata hasTab loses when extractSecretGuarded bumps output_lock_epoch.
+    // Part A: an unqualified guarded extraction reaches a peer-owned tab (the peer
+    // answers the ownership probe itself, from its own hasTab). A mid-flight metadata
+    // hasTab loses when extractSecretGuarded bumps output_lock_epoch. The pre-upgrade
+    // peer fallback needs a peer that does not know the probe:
+    // preupgrade_peer_answering_unknown_action_routes_guarded_through_plain_has_tab.
     {
         let tmp = TempDir::new().unwrap();
         let empty_pqc = tmp.path().join("no-pqc");
@@ -1734,10 +1842,6 @@ async fn preupgrade_peer_fallback_epoch_contention_and_late_guarded_second_owner
         let (p_task, _p_log) = spawn_delayed_mock_chrome_responder(p_out, p_in, |msg| {
             let id = msg["id"].clone();
             match msg["action"].as_str().unwrap_or("") {
-                "__probeGuardedTarget" => Some((
-                    0,
-                    json!({ "id": id, "error": "Unknown action: __probeGuardedTarget" }),
-                )),
                 "hasTab" => Some((
                     0,
                     json!({ "id": id, "result": { "exists": msg["tabId"] == 88 } }),
@@ -1763,7 +1867,7 @@ async fn preupgrade_peer_fallback_epoch_contention_and_late_guarded_second_owner
         assert_eq!(
             ext["success"],
             json!(true),
-            "fallback extract failed: {ext:?}"
+            "peer-owned extract failed: {ext:?}"
         );
         assert_eq!(ext["result"]["value"], json!("PreUpgradePeerSecret"));
 
@@ -2188,4 +2292,738 @@ async fn inject_secret_guarded_redaction_and_quarantine_across_profiles() {
     leader_h.close();
     l_task.abort();
     p_task.abort();
+}
+
+// ── #30 parity: fake peers and fail-closed ownership answers ──────────────────
+
+const PROTECTED_TAB_LOCK: &str = "Browser output is locked while a protected secret tab is active";
+
+type PeerAnswer = Arc<dyn Fn(&str, &Value) -> (u64, Value) + Send + Sync>;
+
+/// A peer host speaking the compat peer protocol, scripted by `answer(action, params)`
+/// which returns `(delay_ms, peerResponse body)`. Records each action and its params.
+async fn register_fake_peer(
+    sock: &Path,
+    profile_id: &str,
+    answer: PeerAnswer,
+) -> Arc<Mutex<Vec<(String, Value)>>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let stream = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let (r, w) = stream.into_split();
+    let w = Arc::new(tokio::sync::Mutex::new(w));
+    w.lock()
+        .await
+        .write_all(
+            format!(
+                "{}\n",
+                json!({ "action": "__registerPeer", "profileId": profile_id, "pid": 4242 })
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut lines = BufReader::new(r).lines();
+    let first = lines.next_line().await.unwrap().unwrap();
+    assert!(first.contains("peerRegistered"), "{first}");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["type"] != "peerRequest" {
+                continue;
+            }
+            let action = msg["action"].as_str().unwrap_or("").to_string();
+            seen_c
+                .lock()
+                .unwrap()
+                .push((action.clone(), msg["params"].clone()));
+            let (delay, mut body) = answer(&action, &msg["params"]);
+            body["type"] = json!("peerResponse");
+            body["requestId"] = msg["requestId"].clone();
+            let w = Arc::clone(&w);
+            tokio::spawn(async move {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                let _ = w
+                    .lock()
+                    .await
+                    .write_all(format!("{body}\n").as_bytes())
+                    .await;
+            });
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    seen
+}
+
+fn peer_ok(result: Value) -> (u64, Value) {
+    (0, json!({ "success": true, "result": result }))
+}
+
+fn peer_actions(seen: &Arc<Mutex<Vec<(String, Value)>>>) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|(a, _)| a.clone())
+        .collect()
+}
+
+type ChromeScript = fn(&Value) -> Option<(u64, Value)>;
+
+/// A leader host (`prof_lead`) on compat IPC with scripted Chrome, plus the env it needs.
+async fn start_compat_leader(
+    tmp: &TempDir,
+    name: &str,
+    chrome: ChromeScript,
+) -> (
+    EnvReset,
+    std::path::PathBuf,
+    NativeHostHandle,
+    tokio::task::JoinHandle<Vec<Value>>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let empty_pqc = tmp.path().join("no-pqc");
+    let env = EnvReset::set(&[
+        (
+            "CHROME_CONTROLLER_IPC_POLICY",
+            Some("compatibility-local-unix"),
+        ),
+        (
+            "CHROME_CONTROLLER_PQC_DIR",
+            Some(empty_pqc.to_str().unwrap()),
+        ),
+    ]);
+    let sock = tmp.path().join(name);
+    let (handle, mut l_in, l_out) = spawn_compat_host_locked(
+        &sock,
+        &["chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".into()],
+    )
+    .await;
+    write_native_frame(
+        &mut l_in,
+        &json!({ "action": "hello", "profileId": "prof_lead" }),
+    )
+    .await;
+    let (task, log) = spawn_delayed_mock_chrome_responder(l_out, l_in, chrome);
+    (env, sock, handle, task, log)
+}
+
+async fn compat_ipc(sock: &Path, req: Value) -> Value {
+    Value::Object(
+        send_ipc_request_with_config(sock, &req, 70_000, compat_client_cfg(), None)
+            .await
+            .unwrap(),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled_answers() {
+    let _g = ENV_LOCK.lock().await;
+
+    // 1. The leader's admission acknowledges a different tab: not ownership.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (_env, sock, h, task, log) = start_compat_leader(&tmp, "ack-other.sock", |m| {
+            let id = m["id"].clone();
+            Some((
+                0,
+                match m["action"].as_str().unwrap_or("") {
+                    "hasTab" => json!({ "id": id, "error": PROTECTED_TAB_LOCK }),
+                    "preflightSecretTarget" => json!({ "id": id, "result": { "tabId": 92 } }),
+                    _ => json!({ "id": id, "error": "unexpected" }),
+                },
+            ))
+        })
+        .await;
+        let seen = register_fake_peer(
+            &sock,
+            "prof_fake",
+            Arc::new(|a: &str, _p: &Value| match a {
+                "__probeGuardedTarget" => peer_ok(json!({ "exists": false })),
+                _ => (0, json!({ "success": false, "error": "unexpected" })),
+            }),
+        )
+        .await;
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 91, "selector": "#k" }),
+        )
+        .await;
+        let err = r["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("Guarded target routing failed: tab 91")
+                && err.contains("prof_lead (locked by a protected tab; ownership unverified)"),
+            "{r}"
+        );
+        assert!(!log.lock().unwrap().iter().any(|a| a == "evaluateOnPage"));
+        assert_eq!(peer_actions(&seen), vec!["__probeGuardedTarget"]);
+        h.close();
+        task.abort();
+    }
+
+    // 2. A malformed and 3. a contradictory (doubled) peer answer are both invalid.
+    for (label, leader_owns, answer, expect) in [
+        (
+            "malformed",
+            true,
+            json!({ "exists": "yes" }),
+            "Cannot verify unique tabId 91",
+        ),
+        (
+            "doubled",
+            false,
+            json!({ "exists": true, "indeterminate": true, "reason": "busy" }),
+            "Guarded target routing failed: tab 91",
+        ),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let script: ChromeScript = if leader_owns {
+            |m| {
+                let id = m["id"].clone();
+                Some((
+                    0,
+                    match m["action"].as_str().unwrap_or("") {
+                        "hasTab" => json!({ "id": id, "result": { "exists": m["tabId"] == 91 } }),
+                        _ => json!({ "id": id, "error": "unexpected" }),
+                    },
+                ))
+            }
+        } else {
+            |m| {
+                let id = m["id"].clone();
+                Some((
+                    0,
+                    match m["action"].as_str().unwrap_or("") {
+                        "hasTab" => json!({ "id": id, "result": { "exists": false } }),
+                        _ => json!({ "id": id, "error": "unexpected" }),
+                    },
+                ))
+            }
+        };
+        let (_env, sock, h, task, log) = start_compat_leader(&tmp, "bad-answer.sock", script).await;
+        let answer_c = answer.clone();
+        let seen = register_fake_peer(
+            &sock,
+            "prof_fake",
+            Arc::new(move |a: &str, _p: &Value| match a {
+                "__probeGuardedTarget" => peer_ok(answer_c.clone()),
+                "extractSecretGuarded" => {
+                    peer_ok(json!({ "value": "SyntheticWrongPeerValue", "masked": 1 }))
+                }
+                _ => (0, json!({ "success": false, "error": "unexpected" })),
+            }),
+        )
+        .await;
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 91, "selector": "#k" }),
+        )
+        .await;
+        assert_eq!(r["success"], json!(false), "{label}: {r}");
+        let err = r["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains(expect) && err.contains("prof_fake (invalid ownership answer)"),
+            "{label}: {err}"
+        );
+        assert!(
+            !peer_actions(&seen)
+                .iter()
+                .any(|a| a == "extractSecretGuarded"),
+            "{label}"
+        );
+        assert!(
+            !log.lock().unwrap().iter().any(|a| a == "evaluateOnPage"),
+            "{label}"
+        );
+        h.close();
+        task.abort();
+    }
+
+    // 4. A host running its own guarded action answers "indeterminate" without asking Chrome.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (_env, sock, h, task, log) = start_compat_leader(&tmp, "busy.sock", |m| {
+            let id = m["id"].clone();
+            Some(match m["action"].as_str().unwrap_or("") {
+                "preflightSecretTarget" => (
+                    0,
+                    json!({ "id": id, "result": { "tabId": m["targetTabId"] } }),
+                ),
+                "evaluateOnPage" => (1500, guarded_eval_reply(id, "SyntheticBusyValue")),
+                "hasTab" => (0, json!({ "id": id, "result": { "exists": false } })),
+                _ => (0, json!({ "id": id, "result": {} })),
+            })
+        })
+        .await;
+        let _seen = register_fake_peer(
+            &sock,
+            "prof_fake",
+            Arc::new(|a: &str, _p: &Value| match a {
+                "__probeGuardedTarget" => peer_ok(json!({ "exists": true })),
+                _ => (0, json!({ "success": false, "error": "unexpected" })),
+            }),
+        )
+        .await;
+        let sock_c = sock.clone();
+        let busy = tokio::spawn(async move {
+            compat_ipc(&sock_c, json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 5, "selector": "#k", "profileId": "prof_lead" })).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = log.lock().unwrap().len();
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": 2, "action": "extractSecretGuarded", "tabId": 91, "selector": "#k" }),
+        )
+        .await;
+        let during: Vec<String> = log.lock().unwrap()[before..].to_vec();
+        let err = r["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("Cannot verify unique tabId 91")
+                && err.contains("prof_lead (a guarded action is in progress)"),
+            "{r}"
+        );
+        assert!(
+            !during
+                .iter()
+                .any(|a| a == "hasTab" || a == "preflightSecretTarget"),
+            "{during:?}"
+        );
+        assert_eq!(busy.await.unwrap()["success"], json!(true));
+        h.close();
+        task.abort();
+    }
+
+    // 5. Two locked profiles that both admit the tab are a collision.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (_env, sock, h, task, log) = start_compat_leader(&tmp, "both-admit.sock", |m| {
+            let id = m["id"].clone();
+            Some((
+                0,
+                match m["action"].as_str().unwrap_or("") {
+                    "hasTab" => json!({ "id": id, "error": PROTECTED_TAB_LOCK }),
+                    "preflightSecretTarget" => {
+                        json!({ "id": id, "result": { "tabId": m["targetTabId"] } })
+                    }
+                    _ => json!({ "id": id, "error": "unexpected" }),
+                },
+            ))
+        })
+        .await;
+        let _seen = register_fake_peer(
+            &sock,
+            "prof_fake",
+            Arc::new(|a: &str, _p: &Value| match a {
+                "__probeGuardedTarget" => peer_ok(json!({ "exists": true })),
+                _ => (0, json!({ "success": false, "error": "unexpected" })),
+            }),
+        )
+        .await;
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 91, "selector": "#k" }),
+        )
+        .await;
+        assert!(
+            r["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Tab 91 exists in multiple Chrome profiles"),
+            "{r}"
+        );
+        assert!(!log.lock().unwrap().iter().any(|a| a == "evaluateOnPage"));
+        h.close();
+        task.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preupgrade_peer_answering_unknown_action_routes_guarded_through_plain_has_tab() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "old-peer.sock", |m| {
+        let id = m["id"].clone();
+        Some((
+            0,
+            match m["action"].as_str().unwrap_or("") {
+                "hasTab" => json!({ "id": id, "result": { "exists": false } }),
+                _ => json!({ "id": id, "error": "unexpected" }),
+            },
+        ))
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_old",
+        Arc::new(|a: &str, p: &Value| match a {
+            "__probeGuardedTarget" => (
+                0,
+                json!({ "success": false, "error": "Unknown action: __probeGuardedTarget" }),
+            ),
+            "hasTab" => peer_ok(json!({ "exists": p["tabId"] == 71 })),
+            "extractSecretGuarded" => {
+                peer_ok(json!({ "value": "SyntheticOldPeerValue", "masked": 1 }))
+            }
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    let r = compat_ipc(
+        &sock,
+        json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 71, "selector": "#k" }),
+    )
+    .await;
+    assert_eq!(r["success"], json!(true), "{r}");
+    assert_eq!(r["result"]["value"], json!("SyntheticOldPeerValue"));
+    assert_eq!(
+        peer_actions(&seen),
+        vec!["__probeGuardedTarget", "hasTab", "extractSecretGuarded"]
+    );
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_routing_waits_for_every_profile_and_gives_peers_the_forward_margin() {
+    let _g = ENV_LOCK.lock().await;
+    for late_claim in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "wait-all.sock", |m| {
+            let id = m["id"].clone();
+            Some((
+                0,
+                match m["action"].as_str().unwrap_or("") {
+                    "hasTab" => json!({ "id": id, "result": { "exists": m["tabId"] == 55 } }),
+                    "preflightSecretTarget" => {
+                        json!({ "id": id, "result": { "tabId": m["targetTabId"] } })
+                    }
+                    "evaluateOnPage" => guarded_eval_reply(id, "SyntheticWaitAllValue"),
+                    _ => json!({ "id": id, "error": "unexpected" }),
+                },
+            ))
+        })
+        .await;
+        // The other profile answers well after the 800 ms collision grace.
+        let seen = register_fake_peer(
+            &sock,
+            "prof_slow",
+            Arc::new(move |a: &str, _p: &Value| match a {
+                "__probeGuardedTarget" => (
+                    2000,
+                    json!({ "success": true, "result": { "exists": late_claim } }),
+                ),
+                _ => (0, json!({ "success": false, "error": "unexpected" })),
+            }),
+        )
+        .await;
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 55, "selector": "#k" }),
+        )
+        .await;
+        if late_claim {
+            assert_eq!(r["success"], json!(false), "{r}");
+            assert!(
+                r["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Tab 55 exists in multiple Chrome profiles"),
+                "{r}"
+            );
+        } else {
+            assert_eq!(r["success"], json!(true), "{r}");
+            assert_eq!(r["result"]["value"], json!("SyntheticWaitAllValue"));
+        }
+        // The peer starts its own clock on arrival, so it gets the routing wait
+        // minus the forward margin and its definitive answer still lands in time.
+        let probe_params = seen.lock().unwrap()[0].1.clone();
+        assert_eq!(
+            probe_params["timeoutMs"],
+            json!(
+                chrome_controller::chrome_wait::ROUTING_PROBE_WAIT_MS
+                    - chrome_controller::chrome_wait::PEER_FORWARD_MARGIN_MS
+            )
+        );
+        h.close();
+        task.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_clients_cannot_send_the_guarded_ownership_probe_even_with_a_profile_id() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "probe-refused.sock", |m| {
+        Some((
+            0,
+            json!({ "id": m["id"].clone(), "error": PROTECTED_TAB_LOCK }),
+        ))
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_fake",
+        Arc::new(|_a: &str, _p: &Value| peer_ok(json!({ "exists": true }))),
+    )
+    .await;
+    for payload in [
+        json!({ "id": 1, "action": "__probeGuardedTarget", "tabId": 81 }),
+        json!({ "id": 2, "action": "__probeGuardedTarget", "tabId": 81, "profileId": "prof_fake" }),
+        json!({ "id": 3, "action": "__probeGuardedTarget", "tabId": 81, "profileId": "prof_lead" }),
+    ] {
+        let r = compat_ipc(&sock, payload.clone()).await;
+        assert_eq!(r["success"], json!(false), "{payload}");
+        assert!(
+            r["error"].as_str().unwrap_or("").contains("Unknown action"),
+            "{r}"
+        );
+    }
+    assert!(
+        peer_actions(&seen).is_empty(),
+        "the refused probe reached the peer"
+    );
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "the refused probe reached Chrome"
+    );
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn batch_routes_tab_and_create_items_in_one_phase_and_forwards_one_batch() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "batch-one-phase.sock", |m| {
+        let id = m["id"].clone();
+        Some((0, match m["action"].as_str().unwrap_or("") {
+            "hasTab" => json!({ "id": id, "result": { "exists": false } }),
+            "getProfileSummary" => json!({ "id": id, "result": { "windowCount": 1, "hasFocusedWindow": false, "tabCount": 1 } }),
+            _ => json!({ "id": id, "error": "unexpected" }),
+        }))
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_focused",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" => peer_ok(json!({ "exists": p["tabId"] == 51 })),
+            "getProfileSummary" => {
+                peer_ok(json!({ "windowCount": 1, "hasFocusedWindow": true, "tabCount": 2 }))
+            }
+            "batch" => {
+                let items = p["actions"].as_array().cloned().unwrap_or_default();
+                let results: Vec<Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| json!({ "index": i, "action": it["action"], "success": true }))
+                    .collect();
+                peer_ok(json!({ "mode": "parallel", "success": true, "results": results }))
+            }
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    let r = compat_ipc(
+        &sock,
+        json!({ "id": 1, "action": "batch", "actions": [
+            { "action": "clickSelector", "tabId": 51, "selector": "#go" },
+            { "action": "createTab", "url": "https://batch.test" }
+        ] }),
+    )
+    .await;
+    assert_eq!(r["success"], json!(true), "{r}");
+    assert_eq!(r["result"]["success"], json!(true), "{r}");
+    let peer = peer_actions(&seen);
+    assert_eq!(peer.iter().filter(|a| *a == "batch").count(), 1, "{peer:?}");
+    assert_eq!(
+        peer.iter().filter(|a| *a == "getProfileSummary").count(),
+        1,
+        "{peer:?}"
+    );
+    assert!(
+        !peer
+            .iter()
+            .any(|a| a == "clickSelector" || a == "createTab"),
+        "{peer:?}"
+    );
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|a| *a == "getProfileSummary")
+            .count(),
+        1
+    );
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_routing_reports_qualified_success_and_a_clean_zero_owner_failure() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "qualified.sock", |m| {
+        let id = m["id"].clone();
+        Some((
+            0,
+            match m["action"].as_str().unwrap_or("") {
+                "hasTab" => json!({ "id": id, "result": { "exists": m["tabId"] == 41 } }),
+                "preflightSecretTarget" => {
+                    json!({ "id": id, "result": { "tabId": m["targetTabId"] } })
+                }
+                "evaluateOnPage" => guarded_eval_reply(id, "SyntheticQualifiedValue"),
+                _ => json!({ "id": id, "error": "unexpected" }),
+            },
+        ))
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_locked",
+        Arc::new(|a: &str, p: &Value| match a {
+            "__probeGuardedTarget" if p["tabId"] == 41 => peer_ok(json!({
+                "exists": false, "indeterminate": true,
+                "reason": "locked by a protected tab; ownership unverified"
+            })),
+            "__probeGuardedTarget" => peer_ok(json!({ "exists": false })),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+
+    let refused = compat_ipc(
+        &sock,
+        json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 41, "selector": "#k" }),
+    )
+    .await;
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Cannot verify unique tabId 41"),
+        "{refused}"
+    );
+    let qualified = compat_ipc(&sock, json!({ "id": 2, "action": "extractSecretGuarded", "tabId": 41, "selector": "#k", "profileId": "prof_lead" })).await;
+    assert_eq!(qualified["success"], json!(true), "{qualified}");
+    assert_eq!(
+        qualified["result"]["value"],
+        json!("SyntheticQualifiedValue")
+    );
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|a| *a == "evaluateOnPage")
+            .count(),
+        1,
+        "the page action ran exactly once, for the qualified request"
+    );
+
+    let before = log.lock().unwrap().len();
+    let missing = compat_ipc(&sock, json!({ "id": 3, "action": "injectSecretGuarded", "tabId": 77, "selector": "#k", "value": "SyntheticNeverSent" })).await;
+    let err = missing["error"].as_str().unwrap_or("");
+    assert_eq!(
+        err,
+        "Guarded target routing failed: tab 77 was not found in any connected Chrome profile that answered; pass profileId explicitly; no secret operation started"
+    );
+    assert!(!err.contains("admission") && !err.contains("SyntheticNeverSent"));
+    let after: Vec<String> = log.lock().unwrap()[before..].to_vec();
+    assert_eq!(
+        after,
+        vec!["hasTab"],
+        "only the ownership probe reached Chrome"
+    );
+    assert!(!peer_actions(&seen)
+        .iter()
+        .any(|a| a == "injectSecretGuarded"));
+    h.close();
+    task.abort();
+}
+
+static SPLIT_BATCH_CLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A sequential batch split across profiles has one budget for all its items. A local
+/// item late in the sequence must not wait its full ordinary Chrome round trip past
+/// that budget, or the client gives up while the host is still running items.
+#[cfg(unix)]
+#[tokio::test]
+async fn split_sequential_batch_caps_late_local_items_at_the_remaining_budget() {
+    let _g = ENV_LOCK.lock().await;
+    SPLIT_BATCH_CLICKS.store(0, Ordering::SeqCst);
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "split-batch.sock", |m| {
+        let id = m["id"].clone();
+        match m["action"].as_str().unwrap_or("") {
+            "hasTab" => Some((
+                0,
+                json!({ "id": id, "result": { "exists": m["tabId"] == 10 } }),
+            )),
+            "clickSelector" => {
+                let n = SPLIT_BATCH_CLICKS.fetch_add(1, Ordering::SeqCst);
+                let echo = m.get("requestTimeoutMs").cloned().unwrap_or(Value::Null);
+                let delay = if n == 0 { 10_500 } else { 0 };
+                Some((
+                    delay,
+                    json!({ "id": id, "result": { "success": true, "requestTimeoutMs": echo } }),
+                ))
+            }
+            _ => Some((0, json!({ "id": id, "error": "unexpected" }))),
+        }
+    })
+    .await;
+    let _seen = register_fake_peer(
+        &sock,
+        "prof_peer",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" => peer_ok(json!({ "exists": p["tabId"] == 20 })),
+            "clickSelector" => (
+                10_500,
+                json!({ "success": true, "result": { "success": true } }),
+            ),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    let r = compat_ipc(
+        &sock,
+        json!({ "id": 1, "action": "batch", "mode": "sequential", "actions": [
+            { "action": "clickSelector", "tabId": 10, "selector": "#a" },
+            { "action": "clickSelector", "tabId": 20, "selector": "#b" },
+            { "action": "clickSelector", "tabId": 10, "selector": "#c" }
+        ] }),
+    )
+    .await;
+    assert_eq!(r["success"], json!(true), "{r}");
+    let results = r["result"]["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(results.len(), 3, "{r}");
+    // Over 21 s of a 34 s batch budget are spent before the third item, so its
+    // Chrome wait is capped below an ordinary 15 s round trip.
+    let capped = results[2]["result"]["requestTimeoutMs"].as_u64();
+    assert!(
+        capped.is_some_and(
+            |ms| (1..chrome_controller::chrome_wait::DEFAULT_CHROME_WAIT_MS).contains(&ms)
+        ),
+        "third item's Chrome wait was not capped: {}",
+        results[2]
+    );
+    // The first item had the whole budget left and keeps its ordinary wait.
+    assert!(
+        results[0]["result"]["requestTimeoutMs"].is_null(),
+        "{}",
+        results[0]
+    );
+    h.close();
+    task.abort();
 }

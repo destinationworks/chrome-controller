@@ -45,6 +45,11 @@ The controller supports two operational modes:
    secure-clipboard-mcp). An ownership probe refused by a profile's own output lock is
    not evidence the tab is absent there.
 
+   In `rust/native_host.rs` never hold two of the host's `std::sync::Mutex` guards at
+   once where another path may take them in the other order: copy the fields you need
+   from `identity` in its own scope before locking `mesh`. Holding both wedged the
+   host (see `docs/leanings/2026-12-18-native-host-identity-mesh-lock-order-deadlock.md`).
+
    Shut down the `NativeMessagingHost` async runtime with
    `tokio::runtime::Runtime::shutdown_timeout` so blocked stdio pipe readers do not hang
    SIGTERM exit indefinitely (see

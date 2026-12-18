@@ -338,6 +338,31 @@ pub fn chrome_wait_ms(action: &str, params: &Map<String, Value>) -> Result<u64, 
     Ok(bounded as u64)
 }
 
+/// The request to send when only `remaining_ms` of the caller's budget is left:
+/// `requestTimeoutMs` lowered to `remaining_ms` when the host would otherwise wait
+/// longer for Chrome. A routed request that runs several Chrome round trips in a
+/// row (a sequential batch split across profiles) uses it so its later items end
+/// inside the client's wait. `None` leaves the request unchanged: guarded and
+/// host-local actions keep their own budgets, and an invalid wait is left for
+/// [`chrome_wait_ms`] to refuse.
+pub fn cap_chrome_wait(
+    action: &str,
+    params: &Map<String, Value>,
+    remaining_ms: u64,
+) -> Option<Map<String, Value>> {
+    if is_guarded_action(action) || is_host_local_action(action) {
+        return None;
+    }
+    let own = chrome_wait_ms(action, params).ok()?;
+    let cap = remaining_ms.max(1);
+    if cap >= own {
+        return None;
+    }
+    let mut capped = params.clone();
+    capped.insert("requestTimeoutMs".to_string(), Value::from(cap));
+    Some(capped)
+}
+
 /// Stamps `requestTimeoutMs` onto actions that have work of their own so the
 /// HTTP relay budgets them identically to the native host.
 pub fn with_chrome_wait(
