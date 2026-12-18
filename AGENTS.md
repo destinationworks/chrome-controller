@@ -49,9 +49,10 @@ The controller supports two operational modes:
    once where another path may take them in the other order. The host's own identity
    lives in `MeshState` for that reason: an identity lock beside the mesh lock wedged
    the host (see `docs/leanings/2026-12-18-native-host-identity-mesh-lock-order-deadlock.md`).
-   A request that runs several Chrome round trips under one budget starts each only if
-   its longest wait still fits (`fits_remaining_budget`); never shorten a wait already
-   sent, which abandons a page action Chrome may still be running.
+   A request that runs several Chrome round trips under one budget (sequential or
+   parallel batch items across profiles) starts each only if its longest wait still
+   fits (`fits_remaining_budget`); never shorten a wait already sent, which abandons a
+   page action Chrome may still be running.
 
    Shut down the `NativeMessagingHost` async runtime with
    `tokio::runtime::Runtime::shutdown_timeout` so blocked stdio pipe readers do not hang

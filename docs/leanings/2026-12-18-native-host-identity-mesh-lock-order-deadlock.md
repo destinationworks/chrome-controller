@@ -37,16 +37,21 @@
   so the pair no longer exists. The same audit fixed two smaller gaps: a peer answer
   that both claims a tab and says it cannot tell is now rejected as invalid (it routed
   a guarded extraction to that peer), and a sequential batch split across profiles
-  starts each item only if its longest wait still fits the batch's remaining budget
-  (`fits_remaining_budget`); an item that does not is reported "Not started", so the
-  host answers inside the client's wait without abandoning work in Chrome. The second
-  gap was inherited from the TypeScript host.
+  starts each item, sequential or parallel, only if its longest wait still fits the
+  batch's remaining budget (`fits_remaining_budget`); an item that does not is reported
+  "Not started", so the host answers inside the client's wait without abandoning work
+  in Chrome. The second gap was inherited from the TypeScript host. With one lock, a
+  peer registering while the leader's `hello` changed its profile could no longer
+  slip between check and insert: both now run in one critical section.
 - **Verification:** `topology_snapshots_never_deadlock_with_routed_requests` stalled
   after a few hundred operations before the fix (6 of 6 runs in review) and passes
   with it; `guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled_answers`;
   `split_sequential_batch_never_starts_an_item_that_cannot_finish_in_its_budget`
   (sends with the real client wait; fails without the rule because the client times
-  out); `fits_remaining_budget_admits_only_requests_whose_longest_wait_fits`.
+  out); `split_batch_admits_forwarded_and_unresolved_items_against_the_forward_wait`;
+  `parallel_split_batch_starts_only_items_that_fit_after_routing`;
+  `fits_remaining_budget_admits_only_requests_whose_longest_wait_fits`. Independent
+  review rounds ran targeted mutations against each of these in scratch copies.
 - **Prevention/follow-up:** AGENTS.md rules on host locks and on multi-step budgets.
   Tests for the #30 behaviours the port lacked or tested vacuously were added
   alongside (pre-upgrade peer fallback with a peer that does not know the probe,

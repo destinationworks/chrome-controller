@@ -994,10 +994,12 @@ fn guarded_eval_reply(id: Value, secret: &str) -> Value {
     })
 }
 
-/// Regression: `route_ipc_action` held the mesh lock while taking the identity
-/// lock, and `host_topology_snapshot` (hostStatus, the watchdog, MCP health) and
-/// the local profile summary held identity while taking mesh. Run together they
-/// deadlocked the host: alive, socket bound, answering nothing.
+/// Regression: `route_ipc_action` held the mesh lock while taking a separate
+/// identity lock, and `host_topology_snapshot` (hostStatus, the watchdog, MCP
+/// health) and the local profile summary did the reverse. Run together they
+/// deadlocked the host: alive, socket bound, answering nothing. Identity now lives
+/// under the mesh lock; this keeps snapshots and routed requests racing so any new
+/// lock cycle or re-entrant lock on these paths stalls it.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn topology_snapshots_never_deadlock_with_routed_requests() {
@@ -1034,7 +1036,7 @@ async fn topology_snapshots_never_deadlock_with_routed_requests() {
                     let _ = writeln!(
                         std::io::stderr().lock(),
                         "topology_snapshots_never_deadlock_with_routed_requests: no progress for 10 s \
-                         after {now} operations; identity/mesh lock-order deadlock"
+                         after {now} operations; host lock cycle or re-entrant lock"
                     );
                     std::process::exit(101);
                 }
@@ -1042,7 +1044,7 @@ async fn topology_snapshots_never_deadlock_with_routed_requests() {
         });
     }
 
-    // identity -> mesh, in a tight loop on a plain OS thread.
+    // Topology snapshots in a tight loop on a plain OS thread.
     let stop = Arc::new(AtomicBool::new(false));
     // Stops both helper threads however this test ends, a failed assertion included.
     struct StopOnDrop(Vec<Arc<AtomicBool>>);
@@ -1070,8 +1072,8 @@ async fn topology_snapshots_never_deadlock_with_routed_requests() {
         })
     };
 
-    // mesh -> identity: every routed request passes the peer-count check, and
-    // hostStatus takes the snapshot path on a runtime worker.
+    // Routed requests on the runtime's workers: every one passes the peer-count
+    // check, and hostStatus takes the snapshot path there too.
     let mut workers = Vec::new();
     for worker in 0..4u64 {
         let sock = sock.clone();
@@ -3010,14 +3012,13 @@ async fn split_sequential_batch_never_starts_an_item_that_cannot_finish_in_its_b
     // Wait exactly as long as a real client would for this request.
     let client_wait =
         chrome_controller::chrome_wait::ipc_client_timeout_ms("batch", batch.as_object().unwrap());
-    let started = std::time::Instant::now();
     let r = Value::Object(
         send_ipc_request_with_config(&sock, &batch, client_wait, compat_client_cfg(), None)
             .await
             .expect("the host must answer inside the client's wait"),
     );
-    assert!(started.elapsed() < Duration::from_millis(client_wait));
     assert_eq!(r["success"], json!(true), "{r}");
+    assert_eq!(r["result"]["success"], json!(false), "{r}");
     let results = r["result"]["results"]
         .as_array()
         .cloned()
@@ -3052,6 +3053,157 @@ async fn split_sequential_batch_never_starts_an_item_that_cannot_finish_in_its_b
             .count(),
         1
     );
+    h.close();
+    task.abort();
+}
+
+/// Forwarded and unresolved items are admitted against the forward wait, and a
+/// cached routing error still wins over "Not started". A batch-level
+/// `requestTimeoutMs` shrinks the budget so the boundary is reached in well under
+/// a second: 15 s routing + 1 ms + 1 s margin = 16.001 s; after the first item
+/// (its own 2 s wait, done in 300 ms) about 15.7 s are left, enough for a fresh
+/// local wait (15 s) but not for a forward wait (16 s).
+#[cfg(unix)]
+#[tokio::test]
+async fn split_batch_admits_forwarded_and_unresolved_items_against_the_forward_wait() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "tight.sock", |m| {
+        let id = m["id"].clone();
+        match m["action"].as_str().unwrap_or("") {
+            "hasTab" => Some((
+                0,
+                json!({ "id": id, "result": { "exists": m["tabId"] == 10 } }),
+            )),
+            "clickSelector" => Some((300, json!({ "id": id, "result": { "success": true } }))),
+            "queryTabs" => Some((0, json!({ "id": id, "result": [] }))),
+            _ => Some((0, json!({ "id": id, "error": "unexpected" }))),
+        }
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_peer",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" => peer_ok(json!({ "exists": p["tabId"] == 20 })),
+            "clickSelector" => peer_ok(json!({ "success": true })),
+            "queryTabs" => peer_ok(json!([])),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    let batch = json!({ "id": 1, "action": "batch", "mode": "sequential", "stopOnError": false,
+        "requestTimeoutMs": 1, "actions": [
+        { "action": "clickSelector", "tabId": 10, "selector": "#a", "requestTimeoutMs": 2000 },
+        { "action": "clickSelector", "tabId": 20, "selector": "#b" },
+        { "action": "queryTabs", "queryInfo": {} },
+        { "action": "clickSelector", "tabId": 99, "selector": "#gone" },
+        { "action": "clickSelector", "tabId": 10, "selector": "#local" }
+    ] });
+    let client_wait =
+        chrome_controller::chrome_wait::ipc_client_timeout_ms("batch", batch.as_object().unwrap());
+    let r = Value::Object(
+        send_ipc_request_with_config(&sock, &batch, client_wait, compat_client_cfg(), None)
+            .await
+            .expect("the host must answer inside the client's wait"),
+    );
+    let results = r["result"]["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(results.len(), 5, "{r}");
+    assert_eq!(results[0]["success"], json!(true), "{}", results[0]);
+    for late in &results[1..3] {
+        let err = late["error"].as_str().unwrap_or("");
+        assert!(
+            err.starts_with("Not started: this item may need 16000 ms"),
+            "{late}"
+        );
+    }
+    assert!(
+        results[3]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("No tab with id: 99"),
+        "a cached routing error wins over Not started: {}",
+        results[3]
+    );
+    // A local item still fits where a forwarded one does not.
+    assert_eq!(results[4]["success"], json!(true), "{}", results[4]);
+    let peer = peer_actions(&seen);
+    assert!(
+        !peer
+            .iter()
+            .any(|a| a == "clickSelector" || a == "queryTabs"),
+        "{peer:?}"
+    );
+    assert!(!log.lock().unwrap().iter().any(|a| a == "queryTabs"));
+    h.close();
+    task.abort();
+}
+
+/// Parallel items start together once routing is done; each starts only if its
+/// longest wait fits what routing left of the budget. Here routing takes 3 s of a
+/// 16.001 s budget, so neither the local item (15 s) nor the forwarded one (16 s)
+/// may start, and the batch answers inside the client's wait instead of running
+/// past it or abandoning the peer's work.
+#[cfg(unix)]
+#[tokio::test]
+async fn parallel_split_batch_starts_only_items_that_fit_after_routing() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "parallel-fit.sock", |m| {
+        let id = m["id"].clone();
+        match m["action"].as_str().unwrap_or("") {
+            "hasTab" => Some((
+                3_000,
+                json!({ "id": id, "result": { "exists": m["tabId"] == 10 } }),
+            )),
+            "clickSelector" => Some((14_500, json!({ "id": id, "result": { "success": true } }))),
+            _ => Some((0, json!({ "id": id, "error": "unexpected" }))),
+        }
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_peer",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" => peer_ok(json!({ "exists": p["tabId"] == 20 })),
+            "clickSelector" => (
+                14_000,
+                json!({ "success": true, "result": { "success": true } }),
+            ),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    let batch = json!({ "id": 1, "action": "batch", "mode": "parallel", "requestTimeoutMs": 1, "actions": [
+        { "action": "clickSelector", "tabId": 10, "selector": "#a" },
+        { "action": "clickSelector", "tabId": 20, "selector": "#b" }
+    ] });
+    let client_wait =
+        chrome_controller::chrome_wait::ipc_client_timeout_ms("batch", batch.as_object().unwrap());
+    let r = Value::Object(
+        send_ipc_request_with_config(&sock, &batch, client_wait, compat_client_cfg(), None)
+            .await
+            .expect("the host must answer inside the client's wait"),
+    );
+    let results = r["result"]["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(results.len(), 2, "{r}");
+    for item in &results {
+        assert!(
+            item["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Not started:"),
+            "{item}"
+        );
+    }
+    assert!(!log.lock().unwrap().iter().any(|a| a == "clickSelector"));
+    assert!(!peer_actions(&seen).iter().any(|a| a == "clickSelector"));
     h.close();
     task.abort();
 }

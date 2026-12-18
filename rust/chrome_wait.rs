@@ -338,28 +338,31 @@ pub fn chrome_wait_ms(action: &str, params: &Map<String, Value>) -> Result<u64, 
     Ok(bounded as u64)
 }
 
+/// The longest the host may spend on a request once it starts it: its own Chrome
+/// wait on this host, or the forward wait when another host runs it. `None` for a
+/// request whose wait is invalid, which the host refuses at once.
+pub fn longest_wait_ms(action: &str, params: &Map<String, Value>, forwarded: bool) -> Option<u64> {
+    let local = chrome_wait_ms(action, params).ok()?;
+    Some(if forwarded {
+        peer_forward_timeout_ms(action, params)
+    } else {
+        local
+    })
+}
+
 /// Whether a request may still start with `remaining_ms` of its caller's budget
-/// left: the host's longest wait for it, its own Chrome wait here or the forward
-/// wait when another host runs it, must fit. A routed request that runs several
-/// round trips in a row (a sequential batch split across profiles) checks each
+/// left: its [`longest_wait_ms`] must fit. A routed request that runs several
+/// round trips under one budget (a batch split across profiles) checks each
 /// before starting it, so it never abandons a page action that is still running
 /// in Chrome and still answers inside the client's wait. A request with an
-/// invalid wait fits: the host refuses it at once.
+/// invalid wait fits, here or forwarded: the host that runs it refuses it at once.
 pub fn fits_remaining_budget(
     action: &str,
     params: &Map<String, Value>,
     remaining_ms: u64,
     forwarded: bool,
 ) -> bool {
-    let longest = if forwarded {
-        peer_forward_timeout_ms(action, params)
-    } else {
-        match chrome_wait_ms(action, params) {
-            Ok(ms) => ms,
-            Err(_) => return true,
-        }
-    };
-    longest <= remaining_ms
+    longest_wait_ms(action, params, forwarded).is_none_or(|needed| needed <= remaining_ms)
 }
 
 /// Stamps `requestTimeoutMs` onto actions that have work of their own so the

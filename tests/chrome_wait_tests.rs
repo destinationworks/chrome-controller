@@ -385,4 +385,14 @@ fn fits_remaining_budget_admits_only_requests_whose_longest_wait_fits() {
     ));
     let invalid = map_from(json!({ "tabId": 1, "requestTimeoutMs": -5 }));
     assert!(fits_remaining_budget("queryTabs", &invalid, 0, false));
+    assert!(
+        fits_remaining_budget("queryTabs", &invalid, 0, true),
+        "forwarded too: the peer refuses it with its own validation error"
+    );
+    assert_eq!(longest_wait_ms("queryTabs", &invalid, true), None);
+    assert_eq!(longest_wait_ms("clickSelector", &click, false), Some(local));
+    assert_eq!(
+        longest_wait_ms("clickSelector", &click, true),
+        Some(forwarded)
+    );
 }
