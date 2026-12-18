@@ -1,19 +1,66 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
-import {
-  DEFAULT_CHROME_WAIT_MS,
-  MAX_CHROME_WAIT_MS,
-  FRAME_CAPTURE_ALLOWANCE_MS,
-  KEYSTROKE_ALLOWANCE_MS,
-  chromeWaitMs,
-  chromeWorkMs,
-} from './chrome-wait.js';
-import { buildMouseBatch, buildTypeTextBatch } from './mcp.js';
+import { resolveChromeControllerBinary } from '../scripts/binary-path.js';
 import chromeControllerPiExtension from './index.ts';
+
+const RUST_BIN = resolveChromeControllerBinary();
+
+type WaitBridgeResult = {
+  chromeWaitMs: number;
+  chromeWorkMs: number;
+  defaultChromeWaitMs: number;
+  maxChromeWaitMs: number;
+  frameCaptureAllowanceMs: number;
+  keystrokeAllowanceMs: number;
+  allowedBatchActions: string[];
+  batchCdpMethods: string[];
+};
+
+function callWaitBridge(action: string, params: Record<string, unknown> = {}): WaitBridgeResult {
+  const out = execFileSync(RUST_BIN, ['call', '--op', 'chrome-wait'], {
+    input: JSON.stringify({ action, params }),
+    encoding: 'utf8',
+  });
+  return JSON.parse(out) as WaitBridgeResult;
+}
+
+const BRIDGE_CONSTANTS = callWaitBridge('queryTabs', {});
+const DEFAULT_CHROME_WAIT_MS = BRIDGE_CONSTANTS.defaultChromeWaitMs;
+const MAX_CHROME_WAIT_MS = BRIDGE_CONSTANTS.maxChromeWaitMs;
+const FRAME_CAPTURE_ALLOWANCE_MS = BRIDGE_CONSTANTS.frameCaptureAllowanceMs;
+const KEYSTROKE_ALLOWANCE_MS = BRIDGE_CONSTANTS.keystrokeAllowanceMs;
+const ALLOWED_BATCH_ACTIONS = BRIDGE_CONSTANTS.allowedBatchActions;
+const BATCH_CDP_METHODS = BRIDGE_CONSTANTS.batchCdpMethods;
+
+function chromeWaitMs(action: string, params: Record<string, unknown> = {}): number {
+  return callWaitBridge(action, params).chromeWaitMs;
+}
+
+function chromeWorkMs(action: string, params: Record<string, unknown> = {}): number {
+  return callWaitBridge(action, params).chromeWorkMs;
+}
+
+function callBatchHelper(kind: 'typeText' | 'mouse', args: Record<string, unknown>): Record<string, unknown> {
+  const out = execFileSync(RUST_BIN, ['call', '--op', 'batch-helper'], {
+    input: JSON.stringify({ kind, args }),
+    encoding: 'utf8',
+  });
+  return JSON.parse(out) as Record<string, unknown>;
+}
+
+function buildTypeTextBatch(args: Record<string, unknown>): Record<string, unknown> {
+  return callBatchHelper('typeText', args);
+}
+
+function buildMouseBatch(args: Record<string, unknown>): Record<string, unknown> {
+  return callBatchHelper('mouse', args);
+}
 
 const TEST_API_KEY = 'test-key-0123456789abcdef01234567';
 const backgroundPath = path.join(
@@ -860,20 +907,33 @@ async function runNativeBatch(batch: Record<string, unknown>) {
 async function piPayload(tool: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const tools: Record<string, { execute: (...args: unknown[]) => Promise<unknown> }> = {};
   chromeControllerPiExtension({ registerTool: (t: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) => { tools[t.name] = t; } } as never);
-  const saved = { url: process.env.CHROME_CONTROLLER_URL, key: process.env.CHROME_CONTROLLER_API_KEY, fetch: global.fetch };
-  process.env.CHROME_CONTROLLER_URL = 'http://127.0.0.1:8898';
-  process.env.CHROME_CONTROLLER_API_KEY = TEST_API_KEY;
+  const saved = {
+    url: process.env.CHROME_CONTROLLER_URL,
+    key: process.env.CHROME_CONTROLLER_API_KEY,
+    inst: process.env.CHROME_CONTROLLER_INSTANCE,
+  };
   let sent: Record<string, unknown> | undefined;
-  global.fetch = (async (_url: unknown, init?: RequestInit) => {
-    sent = JSON.parse(String(init?.body));
-    return { ok: true, status: 200, json: async () => ({ success: true, result: {} }) } as Response;
-  }) as typeof fetch;
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      sent = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ success: true, result: {} }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  process.env.CHROME_CONTROLLER_URL = `http://127.0.0.1:${addr.port}`;
+  process.env.CHROME_CONTROLLER_API_KEY = TEST_API_KEY;
+  process.env.CHROME_CONTROLLER_INSTANCE = `ext-bg-test-${process.pid}`;
   try {
     await tools[tool].execute('call_1', params, undefined);
   } finally {
-    global.fetch = saved.fetch;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     if (saved.url === undefined) delete process.env.CHROME_CONTROLLER_URL; else process.env.CHROME_CONTROLLER_URL = saved.url;
     if (saved.key === undefined) delete process.env.CHROME_CONTROLLER_API_KEY; else process.env.CHROME_CONTROLLER_API_KEY = saved.key;
+    if (saved.inst === undefined) delete process.env.CHROME_CONTROLLER_INSTANCE; else process.env.CHROME_CONTROLLER_INSTANCE = saved.inst;
   }
   assert.ok(sent, `${tool} sent nothing`);
   return sent;
@@ -985,8 +1045,7 @@ test('the MCP input batches carry exactly what the tools were asked for', () => 
   assert.equal(buildTypeTextBatch({ tabId: 42, text: 'hi' }).mode, 'sequential');
 });
 
-test('the extension and the relay admit the same CDP methods in batches', async () => {
-  const { BATCH_CDP_METHODS } = await import('./server.js');
+test('the extension and the relay admit the same CDP methods in batches', () => {
   const declared = backgroundSource.match(/const BATCH_CDP_METHODS = new Set\((\[[^\]]*\])\);/);
   assert.ok(declared, 'BATCH_CDP_METHODS is declared in background.js');
   const extensionMethods = JSON.parse(declared[1].replace(/'/g, '"')) as string[];
@@ -1014,8 +1073,7 @@ async function nativeBatchResponse(batch: Record<string, unknown>) {
   return (await runNativeBatch(batch)).response;
 }
 
-test('the extension and the relay admit the same batch actions', async () => {
-  const { ALLOWED_BATCH_ACTIONS } = await import('./server.js');
+test('the extension and the relay admit the same batch actions', () => {
   // No intended differences: an action one side admits and the other refuses
   // makes a batch's fate depend on the transport it took.
   assert.deepEqual(extensionBatchActions().sort(), [...ALLOWED_BATCH_ACTIONS].sort());

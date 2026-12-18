@@ -1,0 +1,419 @@
+//! Timeout budget for one browser request, shared by the native host (which
+//! waits on Chrome) and its IPC clients (which wait on the host).
+//!
+//! Five clocks run for every request and stay strictly ordered:
+//!
+//!   extension's own work < host's wait for Chrome < peer forward < routed request budget < IPC client wait
+//!
+//! Every caller and host derives its timeouts from this module so ordering holds
+//! by construction rather than by keeping constants synchronized manually.
+
+use serde_json::{Map, Number, Value};
+
+/// The host's wait for one ordinary Chrome round trip, and the slack added on
+/// top of an action's own working time.
+pub const DEFAULT_CHROME_WAIT_MS: u64 = 15_000;
+
+/// The longest wait for Chrome the host accepts. The relay uses the same cap.
+pub const MAX_CHROME_WAIT_MS: u64 = 120_000;
+
+/// How much longer an IPC client waits than the host's own deadline.
+pub const IPC_CLIENT_MARGIN_MS: u64 = 2_000;
+
+/// How much longer a leader host waits for a peer host than that peer's own
+/// Chrome deadline. Strictly less than [`IPC_CLIENT_MARGIN_MS`] so
+/// `chromeWaitMs < peerForwardTimeoutMs < ipcClientTimeoutMs` holds by construction.
+pub const PEER_FORWARD_MARGIN_MS: u64 = 1_000;
+
+/// Short bounded wait used only for `listProfiles`, which queries profile metadata
+/// and routes nothing.
+pub const PROFILE_PROBE_WAIT_MS: u64 = 3_000;
+
+/// Wait used when a leader host probes connected profiles (`hasTab`) before routing
+/// a request. Must never be capped below one ordinary Chrome round trip because a busy
+/// Chrome profile takes up to [`DEFAULT_CHROME_WAIT_MS`] to answer a probe.
+pub const ROUTING_PROBE_WAIT_MS: u64 = DEFAULT_CHROME_WAIT_MS;
+
+/// Grace window added for multi-profile routing collision handling before failing or
+/// re-resolving a routed tab claim.
+pub const ROUTING_COLLISION_GRACE_MS: u64 = 800;
+
+/// Client wait for an answer the host gives by itself without Chrome (`hostPing`).
+pub const HOST_LOCAL_WAIT_MS: u64 = 3_000;
+
+/// Host wait for Chrome during a health check.
+pub const HEALTH_CHROME_WAIT_MS: u64 = 8_000;
+
+/// Per-unit allowances measured against live Chrome.
+pub const FRAME_CAPTURE_ALLOWANCE_MS: f64 = 1_000.0;
+pub const KEYSTROKE_ALLOWANCE_MS: f64 = 300.0;
+pub const BATCH_ITEM_ALLOWANCE_MS: f64 = 1_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bound {
+    Worst,
+    Least,
+}
+
+fn is_guarded_action(action: &str) -> bool {
+    matches!(action, "extractSecretGuarded" | "injectSecretGuarded")
+}
+
+fn is_host_local_action(action: &str) -> bool {
+    action == "hostPing"
+}
+
+fn work_ms_clamp(ms: f64) -> f64 {
+    if ms.is_nan() {
+        0.0
+    } else {
+        ms.max(0.0)
+    }
+}
+
+fn clamp_f64(value: f64, min: f64, max: f64) -> f64 {
+    if value.is_nan() {
+        f64::NAN
+    } else {
+        value.max(min).min(max)
+    }
+}
+
+/// JavaScript `Math.round` semantics for finite/infinite floats.
+fn js_round(x: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    (x + 0.5).floor()
+}
+
+/// JavaScript `Number(val)` coercion.
+fn js_to_number(val: Option<&Value>) -> f64 {
+    match val {
+        None | Some(Value::Null) => 0.0,
+        Some(Value::Bool(b)) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                0.0
+            } else if trimmed == "Infinity" || trimmed == "+Infinity" {
+                f64::INFINITY
+            } else if trimmed == "-Infinity" {
+                f64::NEG_INFINITY
+            } else {
+                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        Some(Value::Array(arr)) => match arr.len() {
+            0 => 0.0,
+            1 => js_to_number(arr.first()),
+            _ => f64::NAN,
+        },
+        Some(Value::Object(_)) => f64::NAN,
+    }
+}
+
+fn is_js_truthy(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn js_to_string(val: Option<&Value>) -> String {
+    match val {
+        None => "undefined".to_string(),
+        Some(Value::Null) => "null".to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(_)) => String::new(),
+        Some(Value::Object(_)) => "[object Object]".to_string(),
+    }
+}
+
+fn number_or_default_after_number(val: Option<&Value>, default: f64) -> f64 {
+    let n = js_to_number(val);
+    if n == 0.0 || n.is_nan() {
+        default
+    } else {
+        n
+    }
+}
+
+fn number_after_truthy_default(val: Option<&Value>, default: f64) -> f64 {
+    if is_js_truthy(val) {
+        js_to_number(val)
+    } else {
+        default
+    }
+}
+
+fn explicit_wait<'a>(action: &str, params: &'a Map<String, Value>) -> Option<&'a Value> {
+    if let Some(v) = params.get("requestTimeoutMs") {
+        if !v.is_null() {
+            return Some(v);
+        }
+    }
+    if action != "getConsoleLogs" {
+        if let Some(v) = params.get("timeoutMs") {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn work_ms(action: &str, params: &Map<String, Value>, bound: Bound) -> f64 {
+    let worst = bound == Bound::Worst;
+
+    if action == "captureVideo" {
+        let fps = number_or_default_after_number(params.get("fps"), 5.0);
+        let duration = number_or_default_after_number(params.get("duration"), 3.0);
+        if fps <= 0.0 || fps.is_nan() || duration <= 0.0 || duration.is_nan() {
+            return 0.0;
+        }
+        let frames = js_round(duration * fps);
+        if frames <= 0.0 || frames.is_nan() {
+            return 0.0;
+        }
+        if !frames.is_finite() {
+            return f64::INFINITY;
+        }
+        let interval_ms = work_ms_clamp(js_round(1000.0 / fps));
+        return if worst {
+            frames * (interval_ms + FRAME_CAPTURE_ALLOWANCE_MS)
+        } else {
+            work_ms_clamp((frames - 1.0) * interval_ms)
+        };
+    }
+
+    if action == "getConsoleLogs" {
+        return work_ms_clamp(number_after_truthy_default(params.get("timeoutMs"), 2000.0));
+    }
+
+    if action == "sendCommand" {
+        let command = params.get("commandParams").and_then(Value::as_object);
+        let method = params.get("method").and_then(Value::as_str);
+        if method != Some("Input.insertText") {
+            return 0.0;
+        }
+        let Some(cmd) = command else {
+            return 0.0;
+        };
+        if cmd.get("animateTyping") != Some(&Value::Bool(true)) {
+            return 0.0;
+        }
+        let text = if is_js_truthy(cmd.get("text")) {
+            js_to_string(cmd.get("text"))
+        } else {
+            String::new()
+        };
+        let keystrokes = text.chars().count() as f64;
+        let delay_raw = number_after_truthy_default(cmd.get("typingDelayMs"), 65.0);
+        let delay_ms = work_ms_clamp(clamp_f64(delay_raw, 12.0, 240.0));
+        if !worst {
+            return keystrokes * delay_ms;
+        }
+        let raw_jitter = match cmd.get("typingJitterMs") {
+            Some(Value::Number(n)) if n.as_f64() == Some(0.0) => 0.0,
+            other => number_after_truthy_default(other, 24.0),
+        };
+        let jitter_ms = work_ms_clamp(clamp_f64(raw_jitter, 0.0, 80.0));
+        let per_key_ms = delay_ms + jitter_ms + js_round(delay_ms * 0.65) + KEYSTROKE_ALLOWANCE_MS;
+        return keystrokes * per_key_ms;
+    }
+
+    if action == "batch" {
+        let items = params
+            .get("actions")
+            .filter(|v| is_js_truthy(Some(*v)))
+            .or_else(|| params.get("commands"))
+            .and_then(Value::as_array);
+        let Some(items) = items else {
+            return 0.0;
+        };
+        let mut item_ms = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(obj) = item.as_object() else {
+                item_ms.push(if worst { BATCH_ITEM_ALLOWANCE_MS } else { 0.0 });
+                continue;
+            };
+            let Some(item_action) = obj.get("action").and_then(Value::as_str) else {
+                item_ms.push(if worst { BATCH_ITEM_ALLOWANCE_MS } else { 0.0 });
+                continue;
+            };
+            if item_action == "batch" {
+                item_ms.push(if worst { BATCH_ITEM_ALLOWANCE_MS } else { 0.0 });
+                continue;
+            }
+            let own_ms = work_ms(item_action, obj, bound);
+            if !worst {
+                item_ms.push(own_ms);
+            } else {
+                let wait_ms = match explicit_wait(item_action, obj) {
+                    Some(Value::Number(n)) => {
+                        let f = n.as_f64().unwrap_or(f64::NAN);
+                        if f.is_finite() {
+                            work_ms_clamp(f)
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => 0.0,
+                };
+                item_ms.push(BATCH_ITEM_ALLOWANCE_MS + own_ms.max(wait_ms));
+            }
+        }
+        if !worst && params.get("mode").and_then(Value::as_str) != Some("sequential") {
+            return item_ms.into_iter().fold(0.0_f64, f64::max);
+        }
+        return item_ms.into_iter().sum();
+    }
+
+    0.0
+}
+
+/// The most time the extension may spend on an action beyond one ordinary round trip.
+pub fn chrome_work_ms(action: &str, params: &Map<String, Value>) -> f64 {
+    work_ms(action, params, Bound::Worst)
+}
+
+fn format_least_ms(least_ms: f64) -> String {
+    if least_ms.is_infinite() {
+        "Infinity".to_string()
+    } else if least_ms.fract() == 0.0 {
+        format!("{:.0}", least_ms)
+    } else {
+        format!("{}", least_ms)
+    }
+}
+
+pub fn json_safe_u64(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= 9_007_199_254_740_991.0 {
+            return Some(f as u64);
+        }
+    }
+    None
+}
+
+/// Computes the host's wait for Chrome's answer to one request.
+///
+/// Uses the caller's explicit wait (`requestTimeoutMs`, or `timeoutMs` except on
+/// `getConsoleLogs`), otherwise `DEFAULT_CHROME_WAIT_MS + chrome_work_ms`, capped at
+/// [`MAX_CHROME_WAIT_MS`]. Fails closed for invalid explicit waits or actions whose
+/// minimum required sleeps already meet or exceed [`MAX_CHROME_WAIT_MS`].
+pub fn chrome_wait_ms(action: &str, params: &Map<String, Value>) -> Result<u64, String> {
+    if let Some(explicit) = explicit_wait(action, params) {
+        let valid = json_safe_u64(explicit).filter(|&v| (1..=MAX_CHROME_WAIT_MS).contains(&v));
+        return valid.ok_or_else(|| {
+            format!(
+                "Native Messaging request timeout must be an integer from 1 to {MAX_CHROME_WAIT_MS} milliseconds"
+            )
+        });
+    }
+
+    let least_ms = work_ms(action, params, Bound::Least);
+    if least_ms >= MAX_CHROME_WAIT_MS as f64 {
+        return Err(format!(
+            "{action} needs at least {}ms of Chrome time, beyond the {MAX_CHROME_WAIT_MS}ms limit for one request; split it into shorter requests",
+            format_least_ms(least_ms)
+        ));
+    }
+    let total = (DEFAULT_CHROME_WAIT_MS as f64 + chrome_work_ms(action, params)).ceil();
+    let bounded = total.min(MAX_CHROME_WAIT_MS as f64);
+    Ok(bounded as u64)
+}
+
+/// Stamps `requestTimeoutMs` onto actions that have work of their own so the
+/// HTTP relay budgets them identically to the native host.
+pub fn with_chrome_wait(
+    action: &str,
+    params: &Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    if explicit_wait(action, params).is_some() {
+        let _ = chrome_wait_ms(action, params)?;
+        return Ok(params.clone());
+    }
+    if action != "getConsoleLogs" && chrome_work_ms(action, params) == 0.0 {
+        return Ok(params.clone());
+    }
+    let wait = chrome_wait_ms(action, params)?;
+    let mut sent = params.clone();
+    sent.insert(
+        "requestTimeoutMs".to_string(),
+        Value::Number(Number::from(wait)),
+    );
+    if action == "batch" {
+        let key = if is_js_truthy(params.get("actions")) {
+            "actions"
+        } else {
+            "commands"
+        };
+        if let Some(Value::Array(items)) = params.get(key) {
+            let mut mapped = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    if let Some(item_action) = obj.get("action").and_then(Value::as_str) {
+                        if item_action != "batch" {
+                            let updated = with_chrome_wait(item_action, obj)?;
+                            mapped.push(Value::Object(updated));
+                            continue;
+                        }
+                    }
+                }
+                mapped.push(item.clone());
+            }
+            sent.insert(key.to_string(), Value::Array(mapped));
+        }
+    }
+    Ok(sent)
+}
+
+fn host_deadline_ms_for_request(action: &str, params: &Map<String, Value>) -> u64 {
+    if is_guarded_action(action) {
+        return 3 * DEFAULT_CHROME_WAIT_MS;
+    }
+    chrome_wait_ms(action, params).unwrap_or(DEFAULT_CHROME_WAIT_MS)
+}
+
+/// How long a leader host waits for a peer host to execute a forwarded request:
+/// strictly above the peer's Chrome deadline and strictly below [`routed_request_budget_ms`]
+/// and [`ipc_client_timeout_ms`].
+pub fn peer_forward_timeout_ms(action: &str, params: &Map<String, Value>) -> u64 {
+    if is_host_local_action(action) {
+        return HOST_LOCAL_WAIT_MS;
+    }
+    host_deadline_ms_for_request(action, params) + PEER_FORWARD_MARGIN_MS
+}
+
+/// How long a leader host budgets for routing one request across connected profiles:
+/// the probe budget plus the peer forward wait, strictly below [`ipc_client_timeout_ms`].
+pub fn routed_request_budget_ms(action: &str, params: &Map<String, Value>) -> u64 {
+    if is_host_local_action(action) {
+        return HOST_LOCAL_WAIT_MS;
+    }
+    ROUTING_PROBE_WAIT_MS + peer_forward_timeout_ms(action, params)
+}
+
+/// How long an IPC client waits for the host: the routing probe budget plus the host's
+/// deadline plus delivery margin.
+pub fn ipc_client_timeout_ms(action: &str, params: &Map<String, Value>) -> u64 {
+    if is_host_local_action(action) {
+        return HOST_LOCAL_WAIT_MS;
+    }
+    ROUTING_PROBE_WAIT_MS + host_deadline_ms_for_request(action, params) + IPC_CLIENT_MARGIN_MS
+}

@@ -1,5 +1,3 @@
-import { WebSocket } from 'ws';
-
 async function main() {
   const res = await fetch('http://127.0.0.1:9222/json/version');
   const data = await res.json();
@@ -8,13 +6,13 @@ async function main() {
 
   const ws = new WebSocket(wsUrl);
 
-  ws.on('open', () => {
+  ws.addEventListener('open', () => {
     console.log('Connected to CDP browser target');
     ws.send(JSON.stringify({ id: 1, method: 'Target.setDiscoverTargets', params: { discover: true } }));
   });
 
-  ws.on('message', async (message) => {
-    const msg = JSON.parse(message.toString('utf8'));
+  ws.addEventListener('message', async (event) => {
+    const msg = JSON.parse(String(event.data));
 
     if (msg.method === 'Target.targetCreated') {
       const info = msg.params.targetInfo;
@@ -47,7 +45,7 @@ async function main() {
     }
   });
 
-  ws.on('error', console.error);
+  ws.addEventListener('error', console.error);
 }
 
 main().catch(console.error);

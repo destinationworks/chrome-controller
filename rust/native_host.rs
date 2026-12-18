@@ -1,0 +1,4134 @@
+//! Chrome Native Messaging host with CNSA 2.0 PQC IPC, multi-profile leader-peer mesh,
+//! guarded secret extraction/injection, and browser output quarantine.
+
+use crate::chrome_wait::{
+    chrome_wait_ms, peer_forward_timeout_ms, routed_request_budget_ms, HOST_LOCAL_WAIT_MS,
+    PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS, ROUTING_COLLISION_GRACE_MS,
+    ROUTING_PROBE_WAIT_MS,
+};
+use crate::constants::{
+    is_allowed_batch_action, is_allowed_batch_cdp_method, is_tab_targeted_action,
+    MAX_IPC_LINE_BYTES, MAX_NATIVE_MESSAGE_BYTES,
+};
+use crate::discovery::{normalize_instance_name, read_discovery};
+use crate::guarded::{
+    build_guarded_extraction_expression, build_guarded_injection_expression,
+    strip_internal_sensitive_params, validate_guard_ttl, SensitiveGuardRegistry,
+    MAX_SENSITIVE_VALUE_BYTES,
+};
+use crate::ipc_client::{IncrementalLineReader, MAX_IPC_RESPONSE_LINE_BYTES};
+use crate::paths::{get_socket_path, pid_file_path_for_socket};
+use crate::pqc::policy::IpcTransportPolicy;
+use crate::pqc::primitives::random_bytes;
+use crate::pqc::session::{
+    PqcClientConfig, PqcFrameReader, PqcFrameWriter, PqcIpcClientSession, PqcIpcServerSession,
+    PqcServerConfig,
+};
+use crate::pqc::store::{load_pqc_client_config, load_pqc_server_config};
+use crate::tool_helpers::finite_number_or_default;
+use futures_util::future::BoxFuture;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinHandle;
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+const PEER_RECONNECT_BASE_MS: u64 = 20;
+const PEER_RECONNECT_MAX_MS: u64 = 2000;
+
+/// Leader-to-peer request, never sent to Chrome or accepted from IPC clients:
+/// the peer answers "is this tab yours?" for a guarded action, falling back to
+/// metadata-only admission when its own output lock refuses `hasTab`.
+const GUARDED_OWNERSHIP_PROBE: &str = "__probeGuardedTarget";
+const OUTPUT_LOCK_PREFIX: &str = "Browser output is locked";
+
+fn is_metadata_only_action(action: &str) -> bool {
+    matches!(
+        action,
+        "hasTab" | "getProfileSummary" | "preflightSecretTarget"
+    )
+}
+
+fn create_target_score(summary: &Map<String, Value>) -> u8 {
+    if summary.get("hasFocusedWindow").and_then(Value::as_bool) == Some(true) {
+        3
+    } else if finite_number_or_default(summary.get("windowCount"), 0.0) > 0.0 {
+        2
+    } else if finite_number_or_default(summary.get("tabCount"), 0.0) > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Runs routing probes concurrently; resolves when all answer or `grace_ms` after
+/// the first answer matching `is_decisive`. Unanswered probes yield `None` while
+/// spawned probe tasks run to their own timeout so `pending_requests` clears cleanly.
+async fn settle_routing_probes<T, Fut, F>(
+    probes: Vec<Fut>,
+    is_decisive: Option<F>,
+    grace_ms: u64,
+) -> Vec<Option<T>>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    F: Fn(&T) -> bool,
+{
+    let total = probes.len();
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    if total == 0 {
+        return results;
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel::<(usize, T)>();
+    for (idx, probe) in probes.into_iter().enumerate() {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let val = probe.await;
+            let _ = tx.send((idx, val));
+        });
+    }
+    drop(tx);
+
+    let mut remaining = total;
+    let mut grace_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    loop {
+        tokio::select! {
+            biased;
+            msg = rx.recv() => {
+                let Some((idx, val)) = msg else { break; };
+                let decisive = is_decisive.as_ref().is_some_and(|pred| pred(&val));
+                results[idx] = Some(val);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+                if decisive && grace_sleep.is_none() {
+                    grace_sleep = Some(Box::pin(tokio::time::sleep(Duration::from_millis(grace_ms))));
+                }
+            }
+            _ = async {
+                if let Some(ref mut sleep) = grace_sleep {
+                    sleep.as_mut().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break;
+            }
+        }
+    }
+    results
+}
+
+/// Current role of a native messaging host instance within the multi-profile mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRole {
+    Starting,
+    Leader,
+    Peer,
+    Closed,
+}
+
+impl HostRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Leader => "leader",
+            Self::Peer => "peer",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SocketIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone)]
+struct ConnectionWriter {
+    tx: mpsc::UnboundedSender<Value>,
+}
+
+impl ConnectionWriter {
+    fn send(&self, payload: Value) {
+        let _ = self.tx.send(payload);
+    }
+}
+
+struct PeerConnection {
+    conn_id: u64,
+    profile_id: String,
+    pid: u64,
+    extension_id: Option<String>,
+    started_at: u64,
+    writer: ConnectionWriter,
+    abort_tx: Option<oneshot::Sender<()>>,
+    pending: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
+}
+
+#[derive(Clone)]
+enum TargetRef {
+    Local {
+        profile_id: String,
+    },
+    Peer {
+        conn_id: u64,
+        profile_id: String,
+        writer: ConnectionWriter,
+    },
+}
+
+impl TargetRef {
+    fn profile_id(&self) -> &str {
+        match self {
+            Self::Local { profile_id } | Self::Peer { profile_id, .. } => profile_id,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GuardState {
+    guards: SensitiveGuardRegistry,
+    sensitive_extraction_in_progress: bool,
+    browser_output_quarantined: bool,
+    output_lock_epoch: u64,
+    in_flight_ordinary_ops: usize,
+}
+
+struct HostIdentity {
+    profile_id: String,
+    extension_id: Option<String>,
+    chrome_connected: bool,
+    last_chrome_message_at: Option<u64>,
+}
+
+struct MeshState {
+    role: HostRole,
+    peers: HashMap<u64, PeerConnection>,
+    peer_conn_seq: u64,
+    leader_writer: Option<ConnectionWriter>,
+    leader_abort_tx: Option<oneshot::Sender<()>>,
+    reconnect_attempt: u32,
+    reconnect_scheduled: bool,
+    socket_identity: Option<SocketIdentity>,
+    pid_file_written: bool,
+    accept_task: Option<JoinHandle<()>>,
+}
+
+struct PendingRequestEntry {
+    action: String,
+    tx: oneshot::Sender<Result<Value, String>>,
+}
+
+struct HostInner {
+    socket_path: PathBuf,
+    pqc_dir: Option<PathBuf>,
+    auto_provision_pqc: bool,
+    started_at_ms: u64,
+    chrome_out_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    pending_requests: Mutex<HashMap<u64, PendingRequestEntry>>,
+    request_id_counter: AtomicU64,
+    peer_request_id_counter: AtomicU64,
+    identity: Mutex<HostIdentity>,
+    guard_state: Mutex<GuardState>,
+    mesh: Mutex<MeshState>,
+    pqc_server_cfg: Mutex<Option<PqcServerConfig>>,
+    close_lock: Mutex<()>,
+    closed: AtomicBool,
+    cleanup_finished: AtomicBool,
+    close_notify: Notify,
+}
+
+type ReadyReceiverSlot = Arc<Mutex<Option<oneshot::Receiver<Result<(), String>>>>>;
+
+/// Handle to a running [`NativeMessagingHost`].
+#[derive(Clone)]
+pub struct NativeHostHandle {
+    inner: Arc<HostInner>,
+    ready_rx: ReadyReceiverSlot,
+}
+
+impl NativeHostHandle {
+    /// Awaits initial leader socket bind or peer registration.
+    pub async fn ready(&self) -> Result<(), String> {
+        let rx = {
+            let mut guard = self.ready_rx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        match rx {
+            Some(r) => r
+                .await
+                .unwrap_or_else(|_| Err("Native Host startup cancelled".to_string())),
+            None => Ok(()),
+        }
+    }
+
+    pub fn liveness_snapshot(&self) -> Value {
+        self.inner.liveness_snapshot()
+    }
+
+    pub fn host_topology_snapshot(&self) -> Value {
+        self.inner.host_topology_snapshot()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire)
+    }
+
+    /// Waits until the host closes and finishes socket/PID cleanup.
+    pub async fn wait_until_closed(&self) {
+        loop {
+            let notified = self.inner.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.inner.cleanup_finished.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Gracefully shuts down listeners, peer links, Chrome stdio, and owned socket/PID files.
+    pub fn close(&self) {
+        self.inner.close();
+    }
+}
+
+/// Starts the native messaging host bound to OS stdin/stdout and the configured IPC socket.
+pub fn start_native_host(
+    custom_socket_path: Option<PathBuf>,
+    pqc_dir: Option<PathBuf>,
+    argv: &[String],
+) -> NativeHostHandle {
+    let stdin = tokio::io::stdin();
+    let stdout = tokio::io::stdout();
+    start_native_host_with_stdio(custom_socket_path, pqc_dir, argv, stdin, stdout)
+}
+
+/// Starts the native messaging host over arbitrary async Chrome streams (for production & tests).
+pub fn start_native_host_with_stdio<R, W>(
+    custom_socket_path: Option<PathBuf>,
+    pqc_dir: Option<PathBuf>,
+    argv: &[String],
+    chrome_in: R,
+    chrome_out: W,
+) -> NativeHostHandle
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let env_socket = std::env::var("CHROME_CONTROLLER_SOCKET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_pqc = std::env::var("CHROME_CONTROLLER_PQC_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let auto_provision_pqc = custom_socket_path.is_none()
+        && env_socket.is_none()
+        && env_pqc.is_none()
+        && pqc_dir.is_none();
+
+    let socket_path = custom_socket_path.unwrap_or_else(get_socket_path);
+    let rand_suffix = random_bytes::<4>()
+        .map(|b| crate::pqc::primitives::encode_hex(&*b))
+        .unwrap_or_else(|_| "00000000".to_string());
+    let profile_id = format!("host-{}-{rand_suffix}", std::process::id());
+    let extension_id = extract_extension_id_from_argv(argv);
+
+    let (chrome_out_tx, chrome_out_rx) = mpsc::unbounded_channel();
+    let inner = Arc::new(HostInner {
+        socket_path,
+        pqc_dir,
+        auto_provision_pqc,
+        started_at_ms: now_ms(),
+        chrome_out_tx: Mutex::new(Some(chrome_out_tx)),
+        pending_requests: Mutex::new(HashMap::new()),
+        request_id_counter: AtomicU64::new(1),
+        peer_request_id_counter: AtomicU64::new(1),
+        identity: Mutex::new(HostIdentity {
+            profile_id,
+            extension_id,
+            chrome_connected: true,
+            last_chrome_message_at: None,
+        }),
+        guard_state: Mutex::new(GuardState::default()),
+        mesh: Mutex::new(MeshState {
+            role: HostRole::Starting,
+            peers: HashMap::new(),
+            peer_conn_seq: 1,
+            leader_writer: None,
+            leader_abort_tx: None,
+            reconnect_attempt: 0,
+            reconnect_scheduled: false,
+            socket_identity: None,
+            pid_file_written: false,
+            accept_task: None,
+        }),
+        pqc_server_cfg: Mutex::new(None),
+        close_lock: Mutex::new(()),
+        closed: AtomicBool::new(false),
+        cleanup_finished: AtomicBool::new(false),
+        close_notify: Notify::new(),
+    });
+
+    spawn_chrome_writer(chrome_out, chrome_out_rx, Arc::clone(&inner));
+    spawn_chrome_reader(chrome_in, Arc::clone(&inner));
+
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let startup_inner = Arc::clone(&inner);
+    tokio::spawn(async move {
+        let res = startup_inner.setup_ipc_or_join_leader(true).await;
+        if let Err(ref msg) = res {
+            eprintln!("Native Messaging host startup failed: {msg}");
+        }
+        let _ = ready_tx.send(res);
+    });
+
+    NativeHostHandle {
+        inner,
+        ready_rx: Arc::new(Mutex::new(Some(ready_rx))),
+    }
+}
+
+fn spawn_chrome_writer<W>(
+    mut chrome_out: W,
+    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    inner: Arc<HostInner>,
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+            if let Err(err) = chrome_out.write_all(&frame).await {
+                eprintln!("Chrome Native Messaging stdout write error: {err}");
+                break;
+            }
+            let _ = chrome_out.flush().await;
+        }
+    });
+}
+
+fn spawn_chrome_reader<R>(mut chrome_in: R, inner: Arc<HostInner>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut len_buf = [0u8; 4];
+        loop {
+            if inner.closed.load(Ordering::Acquire) {
+                break;
+            }
+            match chrome_in.read_exact(&mut len_buf).await {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
+                    eprintln!("Chrome Native Messaging stdin closed");
+                    inner.close();
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("Chrome Native Messaging stdin error: {err}");
+                    inner.close();
+                    break;
+                }
+            }
+            let frame_len = u32::from_le_bytes(len_buf) as usize;
+            if frame_len > MAX_NATIVE_MESSAGE_BYTES {
+                eprintln!(
+                    "Chrome Native Messaging frame exceeds maximum size ({frame_len} > {MAX_NATIVE_MESSAGE_BYTES} bytes)"
+                );
+                inner.close();
+                break;
+            }
+            let mut body = zeroize::Zeroizing::new(vec![0u8; frame_len]);
+            if let Err(err) = chrome_in.read_exact(&mut body).await {
+                if err.kind() == ErrorKind::UnexpectedEof {
+                    eprintln!("Chrome Native Messaging stdin closed");
+                } else {
+                    eprintln!("Chrome Native Messaging stdin error: {err}");
+                }
+                inner.close();
+                break;
+            }
+            match serde_json::from_slice::<Value>(&body) {
+                Ok(Value::Object(obj)) => inner.handle_message_from_chrome(obj),
+                Ok(_) => eprintln!("Ignoring non-object Native Messaging payload from Chrome"),
+                Err(err) => eprintln!("Failed to parse JSON from Chrome: {err}"),
+            }
+        }
+    });
+}
+
+struct ExtractionLockGuard {
+    inner: Arc<HostInner>,
+    armed: bool,
+}
+
+impl ExtractionLockGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExtractionLockGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self
+                .inner
+                .guard_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.sensitive_extraction_in_progress = false;
+            g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+        }
+    }
+}
+
+struct OrdinaryOpGuard {
+    inner: Arc<HostInner>,
+    armed: bool,
+}
+
+impl OrdinaryOpGuard {
+    fn finish(&mut self, g: &mut GuardState) {
+        if self.armed {
+            g.in_flight_ordinary_ops = g.in_flight_ordinary_ops.saturating_sub(1);
+            self.armed = false;
+        }
+    }
+}
+
+impl Drop for OrdinaryOpGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut g = self
+                .inner
+                .guard_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            g.in_flight_ordinary_ops = g.in_flight_ordinary_ops.saturating_sub(1);
+            self.armed = false;
+        }
+    }
+}
+
+impl HostInner {
+    fn send_to_chrome(&self, payload: &Value) -> Result<(), String> {
+        let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        if body.len() > MAX_NATIVE_MESSAGE_BYTES {
+            return Err("Native Messaging payload exceeds 64MB limit".to_string());
+        }
+        let mut frame = Vec::with_capacity(4 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        let tx = {
+            let guard = self.chrome_out_tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .cloned()
+                .ok_or_else(|| "Native Messaging host is closing".to_string())?
+        };
+        tx.send(frame)
+            .map_err(|_| "Chrome stdout channel is closed".to_string())
+    }
+
+    fn handle_message_from_chrome(&self, mut msg: Map<String, Value>) {
+        let now = now_ms();
+        {
+            let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            id.last_chrome_message_at = Some(now);
+        }
+        if let Some(id_val) = msg.get("id").and_then(|v| v.as_u64()) {
+            let entry = {
+                let mut pending = self
+                    .pending_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                pending.remove(&id_val)
+            };
+            if let Some(entry) = entry {
+                if let Some(err) = msg.get("error").filter(|v| {
+                    !v.is_null()
+                        && **v != Value::Bool(false)
+                        && !matches!(v, Value::String(s) if s.is_empty())
+                }) {
+                    let msg_str = err
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| err.to_string());
+                    let _ = entry.tx.send(Err(msg_str));
+                } else {
+                    let result = msg.remove("result").unwrap_or(Value::Null);
+                    let _ = entry.tx.send(Ok(result));
+                }
+            }
+            return;
+        }
+
+        let action = msg.get("action").and_then(Value::as_str).unwrap_or("");
+        if action == "getRelayConfig" {
+            self.send_relay_config_to_chrome();
+            return;
+        }
+        if action == "hello" {
+            let requested_profile = msg
+                .get("profileId")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_profile_id(s))
+                .map(|s| s.to_string());
+            let requested_ext = msg
+                .get("extensionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let (new_pid, new_ext) = {
+                let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref pid) = requested_profile {
+                    id.profile_id = pid.clone();
+                }
+                if let Some(ref ext) = requested_ext {
+                    id.extension_id = Some(ext.clone());
+                }
+                (id.profile_id.clone(), id.extension_id.clone())
+            };
+
+            if let Some(ref pid) = requested_profile {
+                let (role, conflict_ids) = {
+                    let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    let conflicts: Vec<u64> = if mesh.role != HostRole::Peer {
+                        mesh.peers
+                            .values()
+                            .filter(|p| p.profile_id == *pid)
+                            .map(|p| p.conn_id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (mesh.role, conflicts)
+                };
+                if role != HostRole::Peer {
+                    for cid in conflict_ids {
+                        self.close_peer(
+                            cid,
+                            &format!("Peer {pid} conflicts with leader profileId"),
+                        );
+                    }
+                }
+            }
+
+            let leader_writer = {
+                let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                if mesh.role == HostRole::Peer {
+                    mesh.leader_writer.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(writer) = leader_writer {
+                writer.send(json!({
+                    "type": "peerUpdate",
+                    "profileId": new_pid,
+                    "extensionId": new_ext,
+                }));
+            }
+            return;
+        }
+
+        let (locked, quarantined) = {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.sensitive_extraction_in_progress,
+                g.browser_output_quarantined,
+            )
+        };
+        if locked || quarantined {
+            return;
+        }
+        let sanitized = self.sanitize_sensitive_output(Value::Object(msg));
+        eprintln!("Received event from Chrome Extension: {sanitized}");
+    }
+
+    fn send_relay_config_to_chrome(&self) {
+        let instance_raw =
+            std::env::var("CHROME_CONTROLLER_INSTANCE").unwrap_or_else(|_| "default".into());
+        let instance = normalize_instance_name(&instance_raw).unwrap_or_else(|_| "default".into());
+        let Some(discovery) = read_discovery(&instance) else {
+            let _ = self.send_to_chrome(&json!({ "event": "relayConfigUnavailable" }));
+            return;
+        };
+        let _ = self.send_to_chrome(&json!({
+            "event": "relayConfig",
+            "relay": {
+                "instance": instance,
+                "wsPort": discovery.ws_port,
+                "apiKey": discovery.api_key,
+                "pid": discovery.pid,
+                "startedAt": discovery.started_at,
+            }
+        }));
+    }
+
+    async fn request_from_chrome(
+        &self,
+        action: &str,
+        params: &Map<String, Value>,
+        internal_sensitive: bool,
+    ) -> Result<Value, String> {
+        let mut forwarded = if internal_sensitive {
+            let mut m = params.clone();
+            m.insert("sensitive".to_string(), Value::Bool(true));
+            m
+        } else {
+            strip_internal_sensitive_params(params)
+        };
+
+        let timeout_ms = chrome_wait_ms(action, &forwarded)?;
+        let id = self.request_id_counter.fetch_add(1, Ordering::Relaxed);
+        forwarded.insert("id".to_string(), Value::from(id));
+        forwarded.insert("action".to_string(), Value::String(action.to_string()));
+
+        struct PendingRequestGuard<'a> {
+            pending: &'a Mutex<HashMap<u64, PendingRequestEntry>>,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for PendingRequestGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    p.remove(&self.id);
+                }
+            }
+        }
+
+        let (tx, rx) = oneshot::channel();
+        {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("Native Messaging host is closing".to_string());
+            }
+            let mut pending = self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.insert(
+                id,
+                PendingRequestEntry {
+                    action: action.to_string(),
+                    tx,
+                },
+            );
+        }
+        let mut pending_guard = PendingRequestGuard {
+            pending: &self.pending_requests,
+            id,
+            armed: true,
+        };
+
+        self.send_to_chrome(&Value::Object(forwarded))?;
+
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(res)) => {
+                pending_guard.armed = false;
+                res
+            }
+            Ok(Err(_)) => {
+                pending_guard.armed = false;
+                Err("Native Messaging host is closing".to_string())
+            }
+            Err(_) => Err(format!(
+                "Native Messaging request timed out after {timeout_ms}ms"
+            )),
+        }
+    }
+
+    fn sanitize_sensitive_output(&self, value: Value) -> Value {
+        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+        g.guards.sanitize_value(value)
+    }
+
+    fn sanitize_sensitive_error(&self, msg: &str) -> String {
+        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+        g.guards.sanitize_str(msg)
+    }
+
+    fn try_begin_guarded_op(
+        self: &Arc<Self>,
+        lock_msg: &str,
+    ) -> Result<ExtractionLockGuard, String> {
+        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.browser_output_quarantined {
+            return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+        }
+        let has_pending_page = {
+            let p = self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            p.values()
+                .any(|entry| !is_metadata_only_action(&entry.action))
+        };
+        if g.sensitive_extraction_in_progress || g.in_flight_ordinary_ops > 0 || has_pending_page {
+            return Err(lock_msg.to_string());
+        }
+        g.sensitive_extraction_in_progress = true;
+        g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+        Ok(ExtractionLockGuard {
+            inner: Arc::clone(self),
+            armed: true,
+        })
+    }
+
+    async fn admit_secret_target(&self, tab_id: u64) -> Result<(), String> {
+        let mut params = Map::new();
+        params.insert("targetTabId".to_string(), Value::from(tab_id));
+        params.insert("sensitive".to_string(), Value::Bool(true));
+        match self
+            .request_from_chrome("preflightSecretTarget", &params, true)
+            .await
+        {
+            Ok(Value::Object(obj))
+                if obj.get("tabId").and_then(crate::chrome_wait::json_safe_u64) == Some(tab_id) =>
+            {
+                Ok(())
+            }
+            _ => Err("Guarded target admission failed; no secret operation started".to_string()),
+        }
+    }
+
+    async fn extract_secret_guarded(
+        self: &Arc<Self>,
+        params: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.browser_output_quarantined {
+                return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+            }
+        }
+        let tab_id = extract_positive_int(params.get("tabId"))
+            .ok_or_else(|| "Guarded extraction requires a valid tabId".to_string())?;
+        let ttl = validate_guard_ttl(params.get("ttlSeconds"))?;
+        {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            g.guards.assert_capacity()?;
+        }
+        let expression = build_guarded_extraction_expression(params)?;
+        let mut lock = self.try_begin_guarded_op(
+            "A guarded extraction or browser request is already in progress",
+        )?;
+
+        if let Err(err) = self.admit_secret_target(tab_id).await {
+            drop(lock);
+            return Err(err);
+        }
+
+        let mut eval_params = Map::new();
+        eval_params.insert("tabId".to_string(), Value::from(tab_id));
+        eval_params.insert("expression".to_string(), Value::String(expression));
+        eval_params.insert("returnByValue".to_string(), Value::Bool(true));
+        eval_params.insert("awaitPromise".to_string(), Value::Bool(true));
+        eval_params.insert("sensitive".to_string(), Value::Bool(true));
+        eval_params.insert("guardTtlSeconds".to_string(), Value::from(ttl));
+
+        let attempt: Result<Value, String> = async {
+            let runtime_res = self
+                .request_from_chrome("evaluateOnPage", &eval_params, true)
+                .await?;
+            let payload = runtime_res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .or_else(|| runtime_res.get("value"))
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    "Guarded extraction returned an invalid response; no handle was created"
+                        .to_string()
+                })?;
+
+            if payload.get("beforeSecret").and_then(Value::as_bool) == Some(true) {
+                return Err(
+                    "Guarded extraction failed before a secret was captured; no handle was created"
+                        .to_string(),
+                );
+            }
+            let secret = payload
+                .get("secret")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Guarded extraction did not return a non-empty string; no handle was created"
+                        .to_string()
+                })?;
+
+            // Register before validating remaining page metadata so subsequent errors/events are redacted.
+            {
+                let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                g.guards.register(secret, params.get("ttlSeconds"))?;
+            }
+
+            let guard_obj = payload.get("guard").and_then(Value::as_object);
+            let guarded = guard_obj
+                .and_then(|o| o.get("guarded"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let residual = guard_obj
+                .and_then(|o| o.get("residual"))
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            if !guarded || residual != 0 {
+                return Err(
+                    "Post-extraction page guard could not verify reachable DOM/AX masking; no handle was created"
+                        .to_string(),
+                );
+            }
+            let masked = guard_obj
+                .and_then(|o| o.get("masked"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Ok(json!({ "value": secret, "masked": masked }))
+        }
+        .await;
+
+        let out = match attempt {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let mut rm_params = Map::new();
+                rm_params.insert("tabId".to_string(), Value::from(tab_id));
+                rm_params.insert("sensitive".to_string(), Value::Bool(true));
+                rm_params.insert(
+                    "reason".to_string(),
+                    Value::String("guardedExtractionFailure".to_string()),
+                );
+                if self
+                    .request_from_chrome("removeTab", &rm_params, true)
+                    .await
+                    .is_ok()
+                {
+                    Err("Guarded extraction failed; the source tab was closed and no handle was created".to_string())
+                } else {
+                    {
+                        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.browser_output_quarantined = true;
+                        g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+                    }
+                    Err("Guarded extraction failed and the source tab could not be closed; browser output is quarantined until the tab is closed manually".to_string())
+                }
+            }
+        };
+
+        {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            g.sensitive_extraction_in_progress = false;
+            g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+        }
+        lock.disarm();
+        out
+    }
+
+    async fn inject_secret_guarded(
+        self: &Arc<Self>,
+        params: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.browser_output_quarantined {
+                return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+            }
+        }
+        let tab_id = extract_positive_int(params.get("tabId"))
+            .ok_or_else(|| "Guarded injection requires a valid tabId".to_string())?;
+        let selector = params
+            .get("selector")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Guarded injection requires a non-empty selector".to_string())?;
+        let value = params
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Guarded injection requires a non-empty string value".to_string())?;
+        if value.len() > MAX_SENSITIVE_VALUE_BYTES {
+            return Err("Guarded injection value exceeds the maximum size".to_string());
+        }
+        let ttl = validate_guard_ttl(params.get("ttlSeconds"))?;
+        {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = std::time::Instant::now();
+            g.guards.remove_expired(now);
+            if !g.guards.contains_value(value) {
+                g.guards.assert_capacity()?;
+            }
+        }
+        let expression = build_guarded_injection_expression(selector, value)?;
+        let mut lock = self.try_begin_guarded_op(
+            "A guarded secret operation or browser request is already in progress",
+        )?;
+
+        if let Err(err) = self.admit_secret_target(tab_id).await {
+            drop(lock);
+            return Err(err);
+        }
+
+        let attempt: Result<Value, String> = async {
+            {
+                let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                g.guards.register(value, params.get("ttlSeconds"))?;
+            }
+            let mut eval_params = Map::new();
+            eval_params.insert("tabId".to_string(), Value::from(tab_id));
+            eval_params.insert("expression".to_string(), Value::String(expression));
+            eval_params.insert("returnByValue".to_string(), Value::Bool(true));
+            eval_params.insert("awaitPromise".to_string(), Value::Bool(true));
+            eval_params.insert("sensitive".to_string(), Value::Bool(true));
+            eval_params.insert("guardTtlSeconds".to_string(), Value::from(ttl));
+
+            let runtime_res = self
+                .request_from_chrome("evaluateOnPage", &eval_params, true)
+                .await?;
+            let payload = runtime_res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .or_else(|| runtime_res.get("value"))
+                .and_then(Value::as_object);
+            if payload
+                .and_then(|p| p.get("injected"))
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
+                return Err("Guarded injection could not verify the target value".to_string());
+            }
+            Ok(json!({ "injected": true }))
+        }
+        .await;
+
+        let out = match attempt {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let mut rm_params = Map::new();
+                rm_params.insert("tabId".to_string(), Value::from(tab_id));
+                rm_params.insert("sensitive".to_string(), Value::Bool(true));
+                rm_params.insert(
+                    "reason".to_string(),
+                    Value::String("guardedInjectionFailure".to_string()),
+                );
+                if self
+                    .request_from_chrome("removeTab", &rm_params, true)
+                    .await
+                    .is_ok()
+                {
+                    Err("Guarded injection failed; the target tab was closed".to_string())
+                } else {
+                    {
+                        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.browser_output_quarantined = true;
+                        g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+                    }
+                    Err("Guarded injection failed and the target tab could not be closed; browser output is quarantined until restart".to_string())
+                }
+            }
+        };
+
+        {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            g.sensitive_extraction_in_progress = false;
+            g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+        }
+        lock.disarm();
+        out
+    }
+
+    fn liveness_snapshot(&self) -> Value {
+        let now = now_ms();
+        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_count = self
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "pong": true,
+            "pid": std::process::id(),
+            "startedAt": self.started_at_ms,
+            "uptimeMs": now.saturating_sub(self.started_at_ms),
+            "chromeConnected": id.chrome_connected,
+            "lastChromeMessageAt": id.last_chrome_message_at,
+            "pendingRequests": pending_count,
+            "sensitiveExtractionInProgress": g.sensitive_extraction_in_progress,
+            "browserOutputQuarantined": g.browser_output_quarantined,
+        })
+    }
+
+    fn host_topology_snapshot(&self) -> Value {
+        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+        let mut profiles = vec![json!({
+            "profileId": id.profile_id,
+            "role": if mesh.role == HostRole::Peer { "peer" } else { "leader" },
+            "pid": std::process::id(),
+            "extensionId": id.extension_id,
+            "startedAt": self.started_at_ms,
+        })];
+        for peer in mesh.peers.values() {
+            profiles.push(json!({
+                "profileId": peer.profile_id,
+                "role": "peer",
+                "pid": peer.pid,
+                "extensionId": peer.extension_id,
+                "startedAt": peer.started_at,
+            }));
+        }
+        json!({
+            "role": mesh.role.as_str(),
+            "profileId": id.profile_id,
+            "extensionId": id.extension_id,
+            "peerCount": mesh.peers.len(),
+            "profiles": profiles,
+        })
+    }
+
+    fn get_all_targets(&self) -> Vec<TargetRef> {
+        let local_id = {
+            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            id.profile_id.clone()
+        };
+        let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+        let mut targets = Vec::with_capacity(1 + mesh.peers.len());
+        targets.push(TargetRef::Local {
+            profile_id: local_id,
+        });
+        for peer in mesh.peers.values() {
+            targets.push(TargetRef::Peer {
+                conn_id: peer.conn_id,
+                profile_id: peer.profile_id.clone(),
+                writer: peer.writer.clone(),
+            });
+        }
+        targets
+    }
+
+    fn resolve_explicit_target(&self, profile_id_val: Option<&Value>) -> Result<TargetRef, String> {
+        let Some(pid) = profile_id_val
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_profile_id(s))
+        else {
+            return Err("Invalid profileId".to_string());
+        };
+        self.get_all_targets()
+            .into_iter()
+            .find(|t| t.profile_id() == pid)
+            .ok_or_else(|| format!("Unknown Chrome profileId: {pid}"))
+    }
+
+    async fn handle_local_ipc_action(
+        self: &Arc<Self>,
+        action: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        if action == "hostPing" {
+            return Ok(self.liveness_snapshot());
+        }
+        if action == "hostStatus" {
+            return Ok(self.sanitize_sensitive_output(self.host_topology_snapshot()));
+        }
+        if action == "extractSecretGuarded" {
+            return self.extract_secret_guarded(params).await;
+        }
+        if action == "injectSecretGuarded" {
+            return self.inject_secret_guarded(params).await;
+        }
+        let track_page_op = !is_metadata_only_action(action);
+        let (entry_epoch, mut ordinary_guard) = {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.browser_output_quarantined {
+                return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+            }
+            if g.sensitive_extraction_in_progress {
+                return Err("Browser output is locked during guarded extraction".to_string());
+            }
+            if track_page_op {
+                g.in_flight_ordinary_ops += 1;
+            }
+            (
+                g.output_lock_epoch,
+                OrdinaryOpGuard {
+                    inner: Arc::clone(self),
+                    armed: track_page_op,
+                },
+            )
+        };
+        let cleaned = strip_internal_sensitive_params(params);
+        let chrome_res = self.request_from_chrome(action, &cleaned, false).await;
+        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+        ordinary_guard.finish(&mut g);
+        if g.browser_output_quarantined {
+            return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+        }
+        if g.sensitive_extraction_in_progress {
+            return Err("Browser output is locked during guarded extraction".to_string());
+        }
+        if g.output_lock_epoch != entry_epoch {
+            return Err(
+                "Browser output is locked because a guarded action ran during this request"
+                    .to_string(),
+            );
+        }
+        match chrome_res {
+            Ok(result) => Ok(g.guards.sanitize_value(result)),
+            Err(err) => Err(g.guards.sanitize_str(&err)),
+        }
+    }
+
+    async fn forward_to_peer(
+        &self,
+        conn_id: u64,
+        profile_id: &str,
+        writer: &ConnectionWriter,
+        action: &str,
+        params: &Map<String, Value>,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        struct PeerPendingGuard<'a> {
+            mesh: &'a Mutex<MeshState>,
+            conn_id: u64,
+            request_id: u64,
+            armed: bool,
+        }
+        impl Drop for PeerPendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut m = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(peer) = m.peers.get_mut(&self.conn_id) {
+                        peer.pending.remove(&self.request_id);
+                    }
+                }
+            }
+        }
+
+        let base_timeout = peer_forward_timeout_ms(action, params);
+        let timeout_ms = timeout_override_ms
+            .map(|ov| ov.min(base_timeout).max(1))
+            .unwrap_or(base_timeout);
+        let request_id = self.peer_request_id_counter.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(peer) = mesh.peers.get_mut(&conn_id) else {
+                return Err(format!("Peer profile {profile_id} is not connected"));
+            };
+            peer.pending.insert(request_id, tx);
+        }
+        let mut peer_guard = PeerPendingGuard {
+            mesh: &self.mesh,
+            conn_id,
+            request_id,
+            armed: true,
+        };
+
+        if writer
+            .tx
+            .send(json!({
+                "type": "peerRequest",
+                "requestId": request_id,
+                "action": action,
+                "params": Value::Object(params.clone()),
+            }))
+            .is_err()
+        {
+            return Err(format!("Peer profile {profile_id} is not connected"));
+        }
+
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(res)) => {
+                peer_guard.armed = false;
+                res
+            }
+            Ok(Err(_)) => {
+                peer_guard.armed = false;
+                Err(format!("Peer profile {profile_id} disconnected"))
+            }
+            Err(_) => Err(format!(
+                "Peer profile {profile_id} timed out after {timeout_ms}ms"
+            )),
+        }
+    }
+
+    async fn invoke_on_target(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        action: &str,
+        params: &Map<String, Value>,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        let clean = strip_profile_routing_param(params);
+        match target {
+            TargetRef::Local { .. } => self.handle_local_ipc_action(action, &clean).await,
+            TargetRef::Peer {
+                conn_id,
+                profile_id,
+                writer,
+            } => {
+                self.forward_to_peer(
+                    *conn_id,
+                    profile_id,
+                    writer,
+                    action,
+                    &clean,
+                    timeout_override_ms,
+                )
+                .await
+            }
+        }
+    }
+
+    /// A routing probe's two clocks: what the profile's host waits for Chrome, and
+    /// what the leader waits for the answer. A peer starts its clock only once the
+    /// request arrives, so it gets less, and its definitive answer still lands in time.
+    fn probe_waits(&self, target: &TargetRef, budget_ms: u64) -> (u64, u64) {
+        let answer_ms = budget_ms.max(50);
+        let chrome_ms = match target {
+            TargetRef::Peer { .. } => answer_ms.saturating_sub(PEER_FORWARD_MARGIN_MS).max(50),
+            TargetRef::Local { .. } => answer_ms,
+        };
+        (chrome_ms, answer_ms)
+    }
+
+    async fn probe_profile_summary(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        probe_timeout_ms: u64,
+    ) -> Map<String, Value> {
+        let mut fallback = match target {
+            TargetRef::Local { profile_id } => {
+                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                let role = {
+                    let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    if mesh.role == HostRole::Peer {
+                        "peer"
+                    } else {
+                        "leader"
+                    }
+                };
+                json!({
+                    "profileId": profile_id,
+                    "role": role,
+                    "pid": std::process::id(),
+                    "extensionId": id.extension_id,
+                })
+            }
+            TargetRef::Peer { profile_id, .. } => {
+                let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                let peer_info = mesh.peers.values().find(|p| p.profile_id == *profile_id);
+                json!({
+                    "profileId": profile_id,
+                    "role": "peer",
+                    "pid": peer_info.map_or(0, |p| p.pid),
+                    "extensionId": peer_info.and_then(|p| p.extension_id.clone()),
+                })
+            }
+        };
+        let fallback_map = fallback.as_object_mut().expect("fallback must be object");
+
+        let started = std::time::Instant::now();
+        let (first_chrome_ms, first_answer_ms) = self.probe_waits(target, probe_timeout_ms);
+        let mut probe_params = Map::new();
+        probe_params.insert("timeoutMs".to_string(), Value::from(first_chrome_ms));
+
+        match self
+            .invoke_on_target(
+                target,
+                "getProfileSummary",
+                &probe_params,
+                Some(first_answer_ms),
+            )
+            .await
+        {
+            Ok(Value::Object(summary)) => {
+                let mut merged = fallback_map.clone();
+                for (k, v) in summary {
+                    merged.insert(k, v);
+                }
+                merged.insert(
+                    "profileId".to_string(),
+                    Value::String(target.profile_id().to_string()),
+                );
+                merged.insert("responsive".to_string(), Value::Bool(true));
+                return merged;
+            }
+            Ok(_) => {}
+            Err(msg) if !is_unknown_action_error(&msg) => {
+                fallback_map.insert("responsive".to_string(), Value::Bool(false));
+                fallback_map.insert("error".to_string(), Value::String(msg));
+                return fallback_map.clone();
+            }
+            Err(_) => {}
+        }
+
+        let elapsed = started.elapsed().as_millis() as u64;
+        let (rest_chrome_ms, rest_answer_ms) =
+            self.probe_waits(target, probe_timeout_ms.saturating_sub(elapsed));
+        let mut qt_params = Map::new();
+        qt_params.insert("timeoutMs".to_string(), Value::from(rest_chrome_ms));
+        match self
+            .invoke_on_target(target, "queryTabs", &qt_params, Some(rest_answer_ms))
+            .await
+        {
+            Ok(tabs_val) => {
+                let list = tabs_val.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let mut window_ids = HashSet::new();
+                let mut has_focused = false;
+                for tab in list {
+                    if let Some(obj) = tab.as_object() {
+                        if let Some(wid) = obj.get("windowId").and_then(Value::as_i64) {
+                            window_ids.insert(wid);
+                        }
+                        if obj.get("active").and_then(Value::as_bool) == Some(true) {
+                            has_focused = true;
+                        }
+                    }
+                }
+                fallback_map.insert("windowCount".to_string(), Value::from(window_ids.len()));
+                fallback_map.insert("hasFocusedWindow".to_string(), Value::Bool(has_focused));
+                fallback_map.insert("tabCount".to_string(), Value::from(list.len()));
+                fallback_map.insert("responsive".to_string(), Value::Bool(true));
+                fallback_map.clone()
+            }
+            Err(msg) => {
+                fallback_map.insert("responsive".to_string(), Value::Bool(false));
+                fallback_map.insert("error".to_string(), Value::String(msg));
+                fallback_map.clone()
+            }
+        }
+    }
+
+    async fn probe_has_tab_plain(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        tab_id: u64,
+        probe_timeout_ms: u64,
+    ) -> TabProbeOutcome {
+        let started = std::time::Instant::now();
+        let (first_chrome_ms, first_answer_ms) = self.probe_waits(target, probe_timeout_ms);
+        let mut p = Map::new();
+        p.insert("tabId".to_string(), Value::from(tab_id));
+        p.insert("timeoutMs".to_string(), Value::from(first_chrome_ms));
+
+        match self
+            .invoke_on_target(target, "hasTab", &p, Some(first_answer_ms))
+            .await
+        {
+            Ok(Value::Object(obj)) => {
+                if let Some(exists) = obj.get("exists").and_then(Value::as_bool) {
+                    return TabProbeOutcome {
+                        exists,
+                        indeterminate: false,
+                        reason: None,
+                    };
+                }
+            }
+            Ok(_) => {}
+            Err(msg) if !is_unknown_action_error(&msg) => {
+                return TabProbeOutcome {
+                    exists: false,
+                    indeterminate: true,
+                    reason: Some(msg),
+                };
+            }
+            Err(_) => {}
+        }
+
+        let (rest_chrome_ms, rest_answer_ms) = self.probe_waits(
+            target,
+            probe_timeout_ms.saturating_sub(started.elapsed().as_millis() as u64),
+        );
+        let mut qt = Map::new();
+        qt.insert("timeoutMs".to_string(), Value::from(rest_chrome_ms));
+        match self
+            .invoke_on_target(target, "queryTabs", &qt, Some(rest_answer_ms))
+            .await
+        {
+            Ok(Value::Array(tabs)) => {
+                let exists = tabs.iter().any(|tab| {
+                    tab.as_object().is_some_and(|o| {
+                        extract_positive_int(o.get("id")) == Some(tab_id)
+                            || extract_positive_int(o.get("tabId")) == Some(tab_id)
+                    })
+                });
+                TabProbeOutcome {
+                    exists,
+                    indeterminate: false,
+                    reason: None,
+                }
+            }
+            Ok(_) => TabProbeOutcome {
+                exists: false,
+                indeterminate: false,
+                reason: None,
+            },
+            Err(msg) => TabProbeOutcome {
+                exists: false,
+                indeterminate: true,
+                reason: Some(msg),
+            },
+        }
+    }
+
+    /// This host's own answer to "is this tab yours?" for a guarded action. A
+    /// protected tab anywhere in the profile makes the extension refuse `hasTab`,
+    /// so a refusal by the output lock is followed by metadata-only target
+    /// admission, which answers while other protected tabs coexist and refuses
+    /// while a guarded action runs. Admission reserves nothing and reads no page data.
+    async fn probe_guarded_tab_local(
+        self: &Arc<Self>,
+        tab_id: u64,
+        timeout_ms: u64,
+    ) -> TabProbeOutcome {
+        {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.browser_output_quarantined {
+                return TabProbeOutcome {
+                    exists: false,
+                    indeterminate: true,
+                    reason: Some("browser output is quarantined".to_string()),
+                };
+            }
+            if g.sensitive_extraction_in_progress {
+                return TabProbeOutcome {
+                    exists: false,
+                    indeterminate: true,
+                    reason: Some("a guarded action is in progress".to_string()),
+                };
+            }
+        }
+        let local_pid = {
+            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            id.profile_id.clone()
+        };
+        let started = std::time::Instant::now();
+        let plain = self
+            .probe_has_tab_plain(
+                &TargetRef::Local {
+                    profile_id: local_pid,
+                },
+                tab_id,
+                timeout_ms,
+            )
+            .await;
+        if !plain.indeterminate
+            || !plain
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(OUTPUT_LOCK_PREFIX))
+        {
+            return plain;
+        }
+        let remaining_ms = timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
+        let still_clear = {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            !g.sensitive_extraction_in_progress && !g.browser_output_quarantined
+        };
+        if remaining_ms >= 1 && still_clear {
+            let mut pf = Map::new();
+            pf.insert("targetTabId".to_string(), Value::from(tab_id));
+            pf.insert("sensitive".to_string(), Value::Bool(true));
+            pf.insert(
+                "timeoutMs".to_string(),
+                Value::from(remaining_ms.min(crate::chrome_wait::MAX_CHROME_WAIT_MS)),
+            );
+            if let Ok(Value::Object(obj)) = self
+                .request_from_chrome("preflightSecretTarget", &pf, true)
+                .await
+            {
+                if obj.get("tabId").and_then(crate::chrome_wait::json_safe_u64) == Some(tab_id) {
+                    return TabProbeOutcome {
+                        exists: true,
+                        indeterminate: false,
+                        reason: None,
+                    };
+                }
+            }
+        }
+        TabProbeOutcome {
+            exists: false,
+            indeterminate: true,
+            reason: Some("locked by a protected tab; ownership unverified".to_string()),
+        }
+    }
+
+    async fn probe_has_tab(
+        self: &Arc<Self>,
+        target: &TargetRef,
+        tab_id: u64,
+        probe_timeout_ms: u64,
+        guarded: bool,
+    ) -> TabProbeOutcome {
+        if !guarded {
+            return self
+                .probe_has_tab_plain(target, tab_id, probe_timeout_ms)
+                .await;
+        }
+        let started = std::time::Instant::now();
+        let (chrome_ms, answer_ms) = self.probe_waits(target, probe_timeout_ms);
+        match target {
+            TargetRef::Local { .. } => self.probe_guarded_tab_local(tab_id, chrome_ms).await,
+            TargetRef::Peer {
+                conn_id,
+                profile_id,
+                writer,
+            } => {
+                let mut params = Map::new();
+                params.insert("tabId".to_string(), Value::from(tab_id));
+                params.insert("timeoutMs".to_string(), Value::from(chrome_ms));
+                match self
+                    .forward_to_peer(
+                        *conn_id,
+                        profile_id,
+                        writer,
+                        GUARDED_OWNERSHIP_PROBE,
+                        &params,
+                        Some(answer_ms),
+                    )
+                    .await
+                {
+                    Ok(val) => parse_tab_probe(&val).unwrap_or_else(|| TabProbeOutcome {
+                        exists: false,
+                        indeterminate: true,
+                        reason: Some("invalid ownership answer".to_string()),
+                    }),
+                    Err(msg) if !is_unknown_action_error(&msg) => TabProbeOutcome {
+                        exists: false,
+                        indeterminate: true,
+                        reason: Some(msg),
+                    },
+                    Err(_) => {
+                        // A peer host from before this probe existed: ask it the plain question.
+                        let rem = answer_ms.saturating_sub(started.elapsed().as_millis() as u64);
+                        self.probe_has_tab_plain(target, tab_id, rem).await
+                    }
+                }
+            }
+        }
+    }
+
+    async fn resolve_unique_tab_target(
+        self: &Arc<Self>,
+        targets: Vec<TargetRef>,
+        tab_id: u64,
+        probe_timeout_ms: u64,
+        is_guarded: bool,
+    ) -> Result<TargetRef, String> {
+        // An ordinary action needs one owner and only a short chance for a collision
+        // to show; a guarded action waits for every profile to answer.
+        let futures: Vec<_> = targets
+            .iter()
+            .cloned()
+            .map(|t| {
+                let this = Arc::clone(self);
+                async move {
+                    this.probe_has_tab(&t, tab_id, probe_timeout_ms, is_guarded)
+                        .await
+                }
+            })
+            .collect();
+        let answers = settle_routing_probes(
+            futures,
+            if is_guarded {
+                None::<fn(&TabProbeOutcome) -> bool>
+            } else {
+                Some(|p: &TabProbeOutcome| p.exists)
+            },
+            ROUTING_COLLISION_GRACE_MS,
+        )
+        .await;
+
+        let mut matches = Vec::new();
+        let mut indeterminate = Vec::new();
+        for (target, maybe_probe) in targets.into_iter().zip(answers) {
+            let probe = maybe_probe.unwrap_or_else(|| TabProbeOutcome {
+                exists: false,
+                indeterminate: true,
+                reason: Some(format!(
+                    "no answer within {ROUTING_COLLISION_GRACE_MS}ms after another profile claimed the tab"
+                )),
+            });
+            if probe.exists {
+                matches.push(target);
+            } else if probe.indeterminate {
+                indeterminate.push((target, probe.reason));
+            }
+        }
+
+        if matches.len() > 1 {
+            let ids: Vec<&str> = matches.iter().map(|t| t.profile_id()).collect();
+            return Err(format!(
+                "Tab {tab_id} exists in multiple Chrome profiles ({}); pass profileId explicitly",
+                ids.join(", ")
+            ));
+        }
+        if matches.len() == 1 {
+            if is_guarded && !indeterminate.is_empty() {
+                let desc: Vec<String> = indeterminate
+                    .iter()
+                    .map(|(t, r)| {
+                        format!(
+                            "{} ({})",
+                            t.profile_id(),
+                            r.as_deref().unwrap_or("unavailable")
+                        )
+                    })
+                    .collect();
+                return Err(format!(
+                    "Cannot verify unique tabId {tab_id} while profile(s) {} are locked, quarantined, or unresponsive; pass profileId explicitly",
+                    desc.join(", ")
+                ));
+            }
+            return Ok(matches.into_iter().next().unwrap());
+        }
+        if is_guarded {
+            let unanswered = if indeterminate.is_empty() {
+                String::new()
+            } else {
+                let desc: Vec<String> = indeterminate
+                    .iter()
+                    .map(|(t, r)| {
+                        format!(
+                            "{} ({})",
+                            t.profile_id(),
+                            r.as_deref().unwrap_or("unavailable")
+                        )
+                    })
+                    .collect();
+                format!(" (unverified: {})", desc.join(", "))
+            };
+            return Err(format!(
+                "Guarded target routing failed: tab {tab_id} was not found in any connected Chrome profile that answered{unanswered}; pass profileId explicitly; no secret operation started"
+            ));
+        }
+        if !indeterminate.is_empty() {
+            let desc: Vec<String> = indeterminate
+                .iter()
+                .map(|(t, r)| {
+                    format!(
+                        "{} ({})",
+                        t.profile_id(),
+                        r.as_deref().unwrap_or("unavailable")
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "Tab {tab_id} was not found and could not be checked on {}",
+                desc.join(", ")
+            ));
+        }
+        Err(format!("No tab with id: {tab_id}"))
+    }
+
+    async fn route_tab_action(
+        self: &Arc<Self>,
+        action: &str,
+        params: &Map<String, Value>,
+        tab_id: i64,
+    ) -> Result<Value, String> {
+        if tab_id <= 0 {
+            return self
+                .handle_local_ipc_action(action, &strip_profile_routing_param(params))
+                .await;
+        }
+        let started = std::time::Instant::now();
+        let overall = routed_request_budget_ms(action, params);
+        let is_guarded = action == "extractSecretGuarded" || action == "injectSecretGuarded";
+        let target = self
+            .resolve_unique_tab_target(
+                self.get_all_targets(),
+                tab_id as u64,
+                ROUTING_PROBE_WAIT_MS,
+                is_guarded,
+            )
+            .await?;
+        let remaining = overall
+            .saturating_sub(started.elapsed().as_millis() as u64)
+            .max(1);
+        self.invoke_on_target(&target, action, params, Some(remaining))
+            .await
+    }
+
+    /// Which profile should open a new tab or window. The profile that has the
+    /// requested window wins; otherwise the best-placed responsive profile (focused
+    /// window, then any window, then any tab). Stops early only on a focused
+    /// profile, so a fast but windowless profile never beats a slow focused one.
+    /// Window and summary probes run together inside one routing deadline.
+    async fn choose_create_target(
+        self: &Arc<Self>,
+        targets: Vec<TargetRef>,
+        action: &str,
+        params: &Map<String, Value>,
+        routing_deadline: std::time::Instant,
+    ) -> Result<TargetRef, String> {
+        let budget_ms = || -> u64 {
+            routing_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .max(50) as u64
+        };
+        let summary_budget_ms = budget_ms();
+        let summary_futs: Vec<_> = targets
+            .iter()
+            .cloned()
+            .map(|t| {
+                let this = Arc::clone(self);
+                async move { this.probe_profile_summary(&t, summary_budget_ms).await }
+            })
+            .collect();
+        let summaries_handle = tokio::spawn(settle_routing_probes(
+            summary_futs,
+            Some(|summary: &Map<String, Value>| {
+                summary.get("responsive").and_then(Value::as_bool) == Some(true)
+                    && create_target_score(summary) == 3
+            }),
+            ROUTING_COLLISION_GRACE_MS,
+        ));
+
+        if action == "createTab" {
+            if let Some(wid) = params
+                .get("windowId")
+                .and_then(crate::chrome_wait::json_safe_u64)
+            {
+                let window_budget_ms = budget_ms();
+                let wid_futs: Vec<_> = targets
+                    .iter()
+                    .cloned()
+                    .map(|t| {
+                        let this = Arc::clone(self);
+                        async move {
+                            let (chrome_ms, answer_ms) = this.probe_waits(&t, window_budget_ms);
+                            let mut qp = Map::new();
+                            qp.insert("queryInfo".to_string(), json!({ "windowId": wid }));
+                            qp.insert("timeoutMs".to_string(), Value::from(chrome_ms));
+                            matches!(
+                                this.invoke_on_target(&t, "queryTabs", &qp, Some(answer_ms))
+                                    .await,
+                                Ok(Value::Array(arr)) if !arr.is_empty()
+                            )
+                        }
+                    })
+                    .collect();
+                let flags = settle_routing_probes(
+                    wid_futs,
+                    Some(|found: &bool| *found),
+                    ROUTING_COLLISION_GRACE_MS,
+                )
+                .await;
+                let window_matches: Vec<&TargetRef> = targets
+                    .iter()
+                    .zip(flags)
+                    .filter_map(|(t, has)| (has == Some(true)).then_some(t))
+                    .collect();
+                if window_matches.len() == 1 {
+                    return Ok(window_matches[0].clone());
+                }
+                if window_matches.len() > 1 {
+                    let ids: Vec<&str> = window_matches.iter().map(|t| t.profile_id()).collect();
+                    return Err(format!(
+                        "Window {wid} exists in multiple Chrome profiles ({}); pass profileId explicitly",
+                        ids.join(", ")
+                    ));
+                }
+            }
+        }
+
+        let answers = summaries_handle
+            .await
+            .map_err(|e| format!("Profile summary routing failed: {e}"))?;
+        let mut responsive: Vec<(usize, TargetRef, u8)> = targets
+            .into_iter()
+            .zip(answers)
+            .enumerate()
+            .filter_map(|(idx, (t, maybe_summary))| {
+                let s = maybe_summary?;
+                (s.get("responsive").and_then(Value::as_bool) == Some(true))
+                    .then(|| (idx, t, create_target_score(&s)))
+            })
+            .collect();
+
+        if responsive.is_empty() {
+            return Err("No responsive Chrome profile is available".to_string());
+        }
+        responsive.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        Ok(responsive.into_iter().next().unwrap().1)
+    }
+
+    async fn route_create_action(
+        self: &Arc<Self>,
+        action: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let overall = routed_request_budget_ms(action, params);
+        let routing_deadline = started + Duration::from_millis(ROUTING_PROBE_WAIT_MS);
+        let chosen = self
+            .choose_create_target(self.get_all_targets(), action, params, routing_deadline)
+            .await?;
+        let rem = overall
+            .saturating_sub(started.elapsed().as_millis() as u64)
+            .max(1);
+        let res = self
+            .invoke_on_target(&chosen, action, params, Some(rem))
+            .await?;
+        Ok(annotate_tab_result(action, res, chosen.profile_id()))
+    }
+
+    async fn route_batch_action(
+        self: &Arc<Self>,
+        params: &Map<String, Value>,
+    ) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        let overall = routed_request_budget_ms("batch", params);
+        let items = batch_items_of("batch", params)?;
+        let mode = if params.get("mode").and_then(Value::as_str) == Some("sequential") {
+            "sequential"
+        } else {
+            "parallel"
+        };
+        let stop_on_error = params.get("stopOnError").and_then(Value::as_bool) != Some(false);
+        let default_target = if params.contains_key("profileId") {
+            Some(self.resolve_explicit_target(params.get("profileId"))?)
+        } else {
+            None
+        };
+
+        struct NormalizedItem {
+            action: String,
+            params: Map<String, Value>,
+        }
+
+        let mut normalized = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return Err(format!("Batch item {idx} is missing action"));
+            };
+            let Some(item_action) = obj.get("action").and_then(Value::as_str) else {
+                return Err(format!("Batch item {idx} is missing action"));
+            };
+            if item_action == "batch" {
+                return Err(format!("Batch item {idx} cannot be a nested batch"));
+            }
+            if obj.contains_key("actions") || obj.contains_key("commands") {
+                return Err("Only a batch can carry actions or commands".to_string());
+            }
+            if !is_allowed_batch_action(item_action) {
+                return Err(format!(
+                    "Batch item {idx} specifies disallowed action \"{item_action}\""
+                ));
+            }
+            if item_action == "sendCommand" {
+                let method_ok = obj
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_allowed_batch_cdp_method);
+                if !method_ok {
+                    let m = obj
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| format!("<{}>", json_typeof(obj.get("method"))));
+                    return Err(format!(
+                        "Batch item {idx} sends CDP method \"{m}\", which batches do not allow"
+                    ));
+                }
+            }
+            let mut item_params = obj.clone();
+            item_params.remove("action");
+            if let Some(def) = default_target.as_ref() {
+                if item_params.contains_key("profileId") {
+                    let item_target = self.resolve_explicit_target(item_params.get("profileId"))?;
+                    if item_target.profile_id() != def.profile_id() {
+                        return Err(format!(
+                            "Batch item {idx} targets profile {}, conflicting with top-level profileId {}",
+                            item_target.profile_id(),
+                            def.profile_id()
+                        ));
+                    }
+                }
+            }
+            normalized.push(NormalizedItem {
+                action: item_action.to_string(),
+                params: item_params,
+            });
+        }
+
+        let build_clean_batch = |list: &[NormalizedItem]| -> Map<String, Value> {
+            let clean_items: Vec<Value> = list
+                .iter()
+                .map(|it| {
+                    let mut m =
+                        strip_internal_sensitive_params(&strip_profile_routing_param(&it.params));
+                    m.insert("action".to_string(), Value::String(it.action.clone()));
+                    Value::Object(m)
+                })
+                .collect();
+            let mut clean_batch =
+                strip_internal_sensitive_params(&strip_profile_routing_param(params));
+            clean_batch.insert("actions".to_string(), Value::Array(clean_items));
+            clean_batch.remove("commands");
+            clean_batch
+        };
+
+        if let Some(def) = default_target.as_ref() {
+            let clean_batch = build_clean_batch(&normalized);
+            return self
+                .invoke_on_target(def, "batch", &clean_batch, Some(overall))
+                .await;
+        }
+
+        let peer_count = {
+            let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            mesh.peers.len()
+        };
+        if peer_count == 0 {
+            let clean_batch = build_clean_batch(&normalized);
+            return self.handle_local_ipc_action("batch", &clean_batch).await;
+        }
+
+        let targets = self.get_all_targets();
+        let mut unique_tabs = HashSet::new();
+        for item in &normalized {
+            if item.params.contains_key("profileId") {
+                continue;
+            }
+            if let Some(tid) = extract_tab_id(&item.params) {
+                if tid > 0 {
+                    unique_tabs.insert(tid as u64);
+                }
+            }
+        }
+
+        // Every item that needs routing is routed here, in one phase with one
+        // deadline, so the batch never starts a second routing phase the client's
+        // wait does not cover.
+        let routing_deadline = started + Duration::from_millis(ROUTING_PROBE_WAIT_MS);
+        let tab_futs = futures_util::future::join_all(unique_tabs.into_iter().map(|tid| {
+            let this = Arc::clone(self);
+            let targets_clone = targets.clone();
+            async move {
+                let res = this
+                    .resolve_unique_tab_target(targets_clone, tid, ROUTING_PROBE_WAIT_MS, false)
+                    .await;
+                (tid, res)
+            }
+        }));
+        let create_futs = futures_util::future::join_all(normalized.iter().enumerate().filter_map(
+            |(idx, item)| {
+                if item.params.contains_key("profileId")
+                    || (item.action != "createTab" && item.action != "createWindow")
+                {
+                    return None;
+                }
+                let this = Arc::clone(self);
+                let targets_clone = targets.clone();
+                let act = item.action.clone();
+                let iparams = item.params.clone();
+                Some(async move {
+                    let res = this
+                        .choose_create_target(targets_clone, &act, &iparams, routing_deadline)
+                        .await;
+                    (idx, res)
+                })
+            },
+        ));
+        let (resolved_list, resolved_creates) =
+            futures_util::future::join(tab_futs, create_futs).await;
+        let tab_cache: HashMap<u64, Result<TargetRef, String>> =
+            resolved_list.into_iter().collect();
+        let create_cache: HashMap<usize, Result<TargetRef, String>> =
+            resolved_creates.into_iter().collect();
+
+        let mut resolved_profiles = HashSet::new();
+        let mut has_cross_or_broadcast = false;
+        let mut item_targets: Vec<Option<TargetRef>> = Vec::with_capacity(normalized.len());
+        let mut first_target_sample: Option<TargetRef> = None;
+
+        for (idx, item) in normalized.iter().enumerate() {
+            if item.params.contains_key("profileId") {
+                let t = self.resolve_explicit_target(item.params.get("profileId"))?;
+                resolved_profiles.insert(t.profile_id().to_string());
+                if first_target_sample.is_none() {
+                    first_target_sample = Some(t.clone());
+                }
+                item_targets.push(Some(t));
+                continue;
+            }
+            if let Some(created) = create_cache.get(&idx) {
+                if let Ok(t) = created {
+                    resolved_profiles.insert(t.profile_id().to_string());
+                    if first_target_sample.is_none() {
+                        first_target_sample = Some(t.clone());
+                    }
+                    item_targets.push(Some(t.clone()));
+                } else {
+                    has_cross_or_broadcast = true;
+                    item_targets.push(None);
+                }
+                continue;
+            }
+            if let Some(tid) = extract_tab_id(&item.params).filter(|&id| id > 0) {
+                if let Some(Ok(t)) = tab_cache.get(&(tid as u64)) {
+                    resolved_profiles.insert(t.profile_id().to_string());
+                    if first_target_sample.is_none() {
+                        first_target_sample = Some(t.clone());
+                    }
+                    item_targets.push(Some(t.clone()));
+                    continue;
+                }
+            }
+            has_cross_or_broadcast = true;
+            item_targets.push(None);
+        }
+
+        if !has_cross_or_broadcast && resolved_profiles.len() == 1 {
+            if let Some(single) = first_target_sample {
+                let clean_batch = build_clean_batch(&normalized);
+                let rem = overall
+                    .saturating_sub(started.elapsed().as_millis() as u64)
+                    .max(1);
+                return self
+                    .invoke_on_target(&single, "batch", &clean_batch, Some(rem))
+                    .await;
+            }
+        }
+
+        if mode == "sequential" {
+            let mut results = Vec::new();
+            let mut all_ok = true;
+            for (idx, item) in normalized.iter().enumerate() {
+                let outcome = match &item_targets[idx] {
+                    Some(pre) => {
+                        let rem = overall
+                            .saturating_sub(started.elapsed().as_millis() as u64)
+                            .max(1);
+                        self.invoke_on_target(pre, &item.action, &item.params, Some(rem))
+                            .await
+                            .map(|r| annotate_tab_result(&item.action, r, pre.profile_id()))
+                    }
+                    None => {
+                        if let Some(Err(msg)) = create_cache.get(&idx) {
+                            Err(msg.clone())
+                        } else if let Some(tid) = extract_tab_id(&item.params).filter(|&id| id > 0)
+                        {
+                            if let Some(Err(msg)) = tab_cache.get(&(tid as u64)) {
+                                Err(msg.clone())
+                            } else {
+                                self.route_ipc_action(&item.action, &item.params).await
+                            }
+                        } else {
+                            self.route_ipc_action(&item.action, &item.params).await
+                        }
+                    }
+                };
+                match outcome {
+                    Ok(res) => results.push(json!({
+                        "index": idx,
+                        "action": item.action,
+                        "success": true,
+                        "result": res,
+                    })),
+                    Err(err) => {
+                        all_ok = false;
+                        results.push(json!({
+                            "index": idx,
+                            "action": item.action,
+                            "success": false,
+                            "error": err,
+                        }));
+                        if stop_on_error {
+                            break;
+                        }
+                    }
+                }
+            }
+            return Ok(json!({ "mode": mode, "results": results, "success": all_ok }));
+        }
+
+        let item_futs =
+            normalized
+                .into_iter()
+                .zip(item_targets)
+                .enumerate()
+                .map(|(idx, (item, pre))| {
+                    let this = Arc::clone(self);
+                    let create_err = create_cache
+                        .get(&idx)
+                        .and_then(|res| res.as_ref().err())
+                        .cloned();
+                    let tab_err = extract_tab_id(&item.params)
+                        .filter(|&id| id > 0)
+                        .and_then(|tid| tab_cache.get(&(tid as u64)))
+                        .and_then(|res| res.as_ref().err())
+                        .cloned();
+                    async move {
+                        let outcome = match pre {
+                            Some(target) => {
+                                let rem = overall
+                                    .saturating_sub(started.elapsed().as_millis() as u64)
+                                    .max(1);
+                                this.invoke_on_target(
+                                    &target,
+                                    &item.action,
+                                    &item.params,
+                                    Some(rem),
+                                )
+                                .await
+                                .map(|r| annotate_tab_result(&item.action, r, target.profile_id()))
+                            }
+                            None => {
+                                if let Some(err) = create_err.or(tab_err) {
+                                    Err(err)
+                                } else {
+                                    this.route_ipc_action(&item.action, &item.params).await
+                                }
+                            }
+                        };
+                        match outcome {
+                            Ok(res) => json!({
+                                "index": idx,
+                                "action": item.action,
+                                "success": true,
+                                "result": res,
+                            }),
+                            Err(err) => json!({
+                                "index": idx,
+                                "action": item.action,
+                                "success": false,
+                                "error": err,
+                            }),
+                        }
+                    }
+                });
+        let results = futures_util::future::join_all(item_futs).await;
+        let all_ok = results
+            .iter()
+            .all(|entry| entry.get("success").and_then(Value::as_bool) == Some(true));
+        Ok(json!({ "mode": mode, "results": results, "success": all_ok }))
+    }
+
+    fn route_ipc_action<'a>(
+        self: &'a Arc<Self>,
+        action: &'a str,
+        params: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async move {
+            if action == GUARDED_OWNERSHIP_PROBE {
+                // Leader-to-peer only: it answers past the output lock.
+                return Err(format!("Unknown action: {action}"));
+            }
+            if action == "hostPing" {
+                return Ok(self.liveness_snapshot());
+            }
+            if action == "hostStatus" {
+                return Ok(self.sanitize_sensitive_output(self.host_topology_snapshot()));
+            }
+            if action != "batch"
+                && (params.contains_key("actions") || params.contains_key("commands"))
+            {
+                return Err("Only a batch can carry actions or commands".to_string());
+            }
+            if action == "batch" {
+                return self.route_batch_action(params).await;
+            }
+            if params.contains_key("profileId") {
+                let target = self.resolve_explicit_target(params.get("profileId"))?;
+                let res = self.invoke_on_target(&target, action, params, None).await?;
+                return Ok(annotate_tab_result(action, res, target.profile_id()));
+            }
+            if action == "listProfiles" {
+                let targets = self.get_all_targets();
+                let profiles = futures_util::future::join_all(targets.iter().map(|t| {
+                    let this = Arc::clone(self);
+                    async move {
+                        Value::Object(this.probe_profile_summary(t, PROFILE_PROBE_WAIT_MS).await)
+                    }
+                }))
+                .await;
+                return Ok(json!({ "profiles": profiles }));
+            }
+
+            let (peer_count, local_profile_id) = {
+                let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                (mesh.peers.len(), id.profile_id.clone())
+            };
+            if peer_count == 0 {
+                let res = self
+                    .handle_local_ipc_action(action, &strip_profile_routing_param(params))
+                    .await?;
+                return Ok(annotate_tab_result(action, res, &local_profile_id));
+            }
+
+            if action == "queryTabs" {
+                let targets = self.get_all_targets();
+                let results = futures_util::future::join_all(targets.iter().map(|t| {
+                    let this = Arc::clone(self);
+                    async move {
+                        (
+                            t.profile_id().to_string(),
+                            this.invoke_on_target(t, "queryTabs", params, None).await,
+                        )
+                    }
+                }))
+                .await;
+                let mut merged = Vec::new();
+                let mut fulfilled = 0usize;
+                let mut first_err: Option<String> = None;
+                for (pid, outcome) in results {
+                    match outcome {
+                        Ok(val) => {
+                            fulfilled += 1;
+                            if let Value::Array(arr) = annotate_tab_result("queryTabs", val, &pid) {
+                                merged.extend(arr);
+                            }
+                        }
+                        Err(err) if first_err.is_none() => first_err = Some(err),
+                        Err(_) => {}
+                    }
+                }
+                if fulfilled == 0 {
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                }
+                return Ok(Value::Array(merged));
+            }
+
+            if action == "createTab" || action == "createWindow" {
+                return self.route_create_action(action, params).await;
+            }
+
+            if action == "cleanupManagedTabs" {
+                let targets = self.get_all_targets();
+                let settled = futures_util::future::join_all(targets.iter().map(|t| {
+                    let this = Arc::clone(self);
+                    async move {
+                        (
+                            t.profile_id().to_string(),
+                            this.invoke_on_target(t, "cleanupManagedTabs", params, None)
+                                .await,
+                        )
+                    }
+                }))
+                .await;
+                let mut group_count = 0u64;
+                let mut tab_count = 0u64;
+                let mut closed_tabs = Vec::new();
+                let mut released_tabs = Vec::new();
+                let mut by_profile = Map::new();
+                let mut errors = Map::new();
+                let mut fulfilled = 0usize;
+                let mut failed = 0usize;
+                let mut first_err = None;
+                for (pid, res) in settled {
+                    match res {
+                        Ok(val) => {
+                            fulfilled += 1;
+                            if let Some(obj) = val.as_object() {
+                                group_count +=
+                                    obj.get("groupCount").and_then(Value::as_u64).unwrap_or(0);
+                                tab_count +=
+                                    obj.get("tabCount").and_then(Value::as_u64).unwrap_or(0);
+                                if let Some(arr) = obj.get("closedTabs").and_then(Value::as_array) {
+                                    closed_tabs.extend(arr.iter().cloned());
+                                }
+                                if let Some(arr) = obj.get("releasedTabs").and_then(Value::as_array)
+                                {
+                                    released_tabs.extend(arr.iter().cloned());
+                                }
+                            }
+                            by_profile.insert(pid, val);
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            if first_err.is_none() {
+                                first_err = Some(err.clone());
+                            }
+                            errors.insert(pid.clone(), Value::String(err.clone()));
+                            by_profile.insert(pid, json!({ "success": false, "error": err }));
+                        }
+                    }
+                }
+                if fulfilled == 0 {
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                }
+                let mut out = json!({
+                    "success": failed == 0,
+                    "groupCount": group_count,
+                    "tabCount": tab_count,
+                    "closedTabs": closed_tabs,
+                    "releasedTabs": released_tabs,
+                    "byProfile": Value::Object(by_profile),
+                });
+                if failed > 0 {
+                    out.as_object_mut()
+                        .unwrap()
+                        .insert("errors".to_string(), Value::Object(errors));
+                }
+                return Ok(out);
+            }
+
+            if action == "setOverlayHidden" {
+                let targets = self.get_all_targets();
+                let settled = futures_util::future::join_all(targets.iter().map(|t| {
+                    let this = Arc::clone(self);
+                    async move {
+                        (
+                            t.profile_id().to_string(),
+                            this.invoke_on_target(t, "setOverlayHidden", params, None)
+                                .await,
+                        )
+                    }
+                }))
+                .await;
+                let mut first_ok: Option<Map<String, Value>> = None;
+                let mut errors = Map::new();
+                let mut fulfilled = 0usize;
+                let mut first_err = None;
+                for (pid, res) in settled {
+                    match res {
+                        Ok(val) => {
+                            fulfilled += 1;
+                            if first_ok.is_none() {
+                                if let Value::Object(m) = val {
+                                    first_ok = Some(m);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err.clone());
+                            }
+                            errors.insert(pid, Value::String(err));
+                        }
+                    }
+                }
+                if fulfilled == 0 {
+                    return Err(
+                        first_err.unwrap_or_else(|| "Failed to set overlay state".to_string())
+                    );
+                }
+                let mut out = first_ok.unwrap_or_default();
+                let err_empty = errors.is_empty();
+                out.insert("success".to_string(), Value::Bool(err_empty));
+                if !err_empty {
+                    out.insert("errors".to_string(), Value::Object(errors));
+                }
+                return Ok(Value::Object(out));
+            }
+
+            if action == "getOverlayState" {
+                let targets = self.get_all_targets();
+                let settled = futures_util::future::join_all(targets.iter().map(|t| {
+                    let this = Arc::clone(self);
+                    async move {
+                        (
+                            t.profile_id().to_string(),
+                            this.invoke_on_target(t, "getOverlayState", params, None)
+                                .await,
+                        )
+                    }
+                }))
+                .await;
+                let mut fulfilled = 0usize;
+                let mut failed = 0usize;
+                let mut first_ok: Option<Map<String, Value>> = None;
+                let mut merged_tab_ids = Vec::new();
+                let mut profiles = Vec::new();
+                for (pid, res) in settled {
+                    match res {
+                        Ok(val) => {
+                            fulfilled += 1;
+                            let rec = val.as_object().cloned().unwrap_or_default();
+                            if let Some(arr) = rec.get("controlledTabIds").and_then(Value::as_array)
+                            {
+                                for tid in arr {
+                                    if tid.is_number() {
+                                        merged_tab_ids.push(tid.clone());
+                                    }
+                                }
+                            }
+                            if first_ok.is_none() {
+                                first_ok = Some(rec.clone());
+                            }
+                            let mut entry = rec;
+                            entry.insert("profileId".to_string(), Value::String(pid));
+                            profiles.push(Value::Object(entry));
+                        }
+                        Err(err) => {
+                            failed += 1;
+                            profiles
+                                .push(json!({ "profileId": pid, "success": false, "error": err }));
+                        }
+                    }
+                }
+                if fulfilled == 0 {
+                    let msg = profiles
+                        .first()
+                        .and_then(|p| p.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Failed to read overlay state");
+                    return Err(msg.to_string());
+                }
+                let ok_map = first_ok.unwrap_or_default();
+                return Ok(json!({
+                    "success": failed == 0,
+                    "overlayHidden": ok_map.get("overlayHidden").and_then(Value::as_bool) == Some(true),
+                    "controlledTabId": ok_map.get("controlledTabId").cloned().unwrap_or(Value::Null),
+                    "controlledTabIds": merged_tab_ids,
+                    "profiles": profiles,
+                }));
+            }
+
+            if let Some(tid) = extract_tab_id(params) {
+                return self.route_tab_action(action, params, tid).await;
+            }
+            if is_tab_targeted_action(action) {
+                return self.route_tab_action(action, params, -1).await;
+            }
+            self.handle_local_ipc_action(action, &strip_profile_routing_param(params))
+                .await
+        })
+    }
+
+    fn close_peer(&self, conn_id: u64, reason: &str) {
+        let removed = {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            mesh.peers.remove(&conn_id)
+        };
+        let Some(mut peer) = removed else {
+            return;
+        };
+        for (_, tx) in peer.pending.drain() {
+            let _ = tx.send(Err(reason.to_string()));
+        }
+        if let Some(abort_tx) = peer.abort_tx.take() {
+            let _ = abort_tx.send(());
+        }
+    }
+
+    fn accept_peer_registration(
+        &self,
+        writer: &ConnectionWriter,
+        req: &Map<String, Value>,
+        abort_tx: Option<oneshot::Sender<()>>,
+    ) -> Option<u64> {
+        let Some(requested_pid) = req
+            .get("profileId")
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_profile_id(s))
+        else {
+            writer.send(json!({
+                "type": "peerRejected",
+                "success": false,
+                "error": "Invalid peer profileId",
+            }));
+            return None;
+        };
+
+        let leader_pid = {
+            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            id.profile_id.clone()
+        };
+        if requested_pid == leader_pid {
+            writer.send(json!({
+                "type": "peerRejected",
+                "success": false,
+                "error": "Peer profileId conflicts with leader profileId",
+            }));
+            return None;
+        }
+
+        let conflict_ids: Vec<u64> = {
+            let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            mesh.peers
+                .values()
+                .filter(|p| p.profile_id == requested_pid)
+                .map(|p| p.conn_id)
+                .collect()
+        };
+        for cid in conflict_ids {
+            self.close_peer(
+                cid,
+                &format!("Peer {requested_pid} replaced by a newer connection"),
+            );
+        }
+
+        let pid = req
+            .get("pid")
+            .and_then(Value::as_u64)
+            .filter(|&p| p > 0)
+            .unwrap_or(0);
+        let extension_id = req
+            .get("extensionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let started_at = finite_number_or_default(req.get("startedAt"), now_ms() as f64) as u64;
+
+        let conn_id = {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let cid = mesh.peer_conn_seq;
+            mesh.peer_conn_seq += 1;
+            mesh.peers.insert(
+                cid,
+                PeerConnection {
+                    conn_id: cid,
+                    profile_id: requested_pid.to_string(),
+                    pid,
+                    extension_id,
+                    started_at,
+                    writer: writer.clone(),
+                    abort_tx,
+                    pending: HashMap::new(),
+                },
+            );
+            cid
+        };
+
+        writer.send(json!({
+            "type": "peerRegistered",
+            "profileId": requested_pid,
+            "leaderProfileId": leader_pid,
+        }));
+        Some(conn_id)
+    }
+
+    fn handle_peer_control_frame(&self, conn_id: u64, frame: &Map<String, Value>) {
+        let ftype = frame.get("type").and_then(Value::as_str).unwrap_or("");
+        if ftype == "peerUpdate" {
+            if let Some(new_pid) = frame
+                .get("profileId")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_profile_id(s))
+            {
+                let leader_pid = {
+                    let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                    id.profile_id.clone()
+                };
+                if new_pid == leader_pid {
+                    let writer = {
+                        let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                        mesh.peers.get(&conn_id).map(|p| p.writer.clone())
+                    };
+                    if let Some(w) = writer {
+                        w.send(json!({
+                            "type": "peerRejected",
+                            "success": false,
+                            "error": "Peer profileId conflicts with leader profileId",
+                        }));
+                    }
+                    self.close_peer(
+                        conn_id,
+                        &format!("Peer {new_pid} conflicts with leader profileId"),
+                    );
+                    return;
+                }
+                let dup_ids: Vec<u64> = {
+                    let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    mesh.peers
+                        .values()
+                        .filter(|p| p.conn_id != conn_id && p.profile_id == new_pid)
+                        .map(|p| p.conn_id)
+                        .collect()
+                };
+                for cid in dup_ids {
+                    self.close_peer(
+                        cid,
+                        &format!("Peer {new_pid} replaced by updated connection"),
+                    );
+                }
+                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(peer) = mesh.peers.get_mut(&conn_id) {
+                    peer.profile_id = new_pid.to_string();
+                }
+            }
+            if let Some(ext) = frame
+                .get("extensionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(peer) = mesh.peers.get_mut(&conn_id) {
+                    peer.extension_id = Some(ext.to_string());
+                }
+            }
+            return;
+        }
+
+        if ftype == "peerResponse" {
+            let Some(request_id) = frame.get("requestId").and_then(Value::as_u64) else {
+                return;
+            };
+            let tx = {
+                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                mesh.peers
+                    .get_mut(&conn_id)
+                    .and_then(|p| p.pending.remove(&request_id))
+            };
+            if let Some(tx) = tx {
+                if frame.get("success").and_then(Value::as_bool) == Some(true) {
+                    let res = frame.get("result").cloned().unwrap_or(Value::Null);
+                    let _ = tx.send(Ok(res));
+                } else {
+                    let msg = frame
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Peer request failed")
+                        .to_string();
+                    let _ = tx.send(Err(msg));
+                }
+            }
+        }
+    }
+
+    async fn handle_external_ipc_request(
+        self: &Arc<Self>,
+        writer: &ConnectionWriter,
+        req: Map<String, Value>,
+    ) {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let action = req
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let mut params = req;
+        params.remove("action");
+        params.remove("id");
+
+        if action.is_empty() {
+            writer.send(json!({
+                "id": id,
+                "success": false,
+                "error": "IPC request requires a non-empty string action",
+            }));
+            return;
+        }
+
+        match self.route_ipc_action(&action, &params).await {
+            Ok(result) => {
+                writer.send(json!({
+                    "id": id,
+                    "success": true,
+                    "result": result,
+                }));
+            }
+            Err(err) => {
+                let sanitized = self.sanitize_sensitive_error(&err);
+                writer.send(json!({
+                    "id": id,
+                    "success": false,
+                    "error": sanitized,
+                }));
+            }
+        }
+    }
+
+    async fn execute_peer_request(
+        self: &Arc<Self>,
+        writer: &ConnectionWriter,
+        request_id: Value,
+        action: Option<&str>,
+        params: &Map<String, Value>,
+    ) {
+        let Some(act) = action.map(str::trim).filter(|s| !s.is_empty()) else {
+            writer.send(json!({
+                "type": "peerResponse",
+                "requestId": request_id,
+                "success": false,
+                "error": "Peer request requires a non-empty string action",
+            }));
+            return;
+        };
+        if act == GUARDED_OWNERSHIP_PROBE {
+            let result = match extract_positive_int(params.get("tabId")) {
+                Some(tab_id) => {
+                    let timeout_ms = params
+                        .get("timeoutMs")
+                        .and_then(crate::chrome_wait::json_safe_u64)
+                        .filter(|&v| v > 0)
+                        .map(|v| v.min(ROUTING_PROBE_WAIT_MS))
+                        .unwrap_or(ROUTING_PROBE_WAIT_MS);
+                    self.probe_guarded_tab_local(tab_id, timeout_ms).await
+                }
+                None => TabProbeOutcome {
+                    exists: false,
+                    indeterminate: true,
+                    reason: Some("invalid tabId".to_string()),
+                },
+            };
+            let mut obj = Map::new();
+            obj.insert("exists".to_string(), Value::Bool(result.exists));
+            if result.indeterminate {
+                obj.insert("indeterminate".to_string(), Value::Bool(true));
+            }
+            if let Some(reason) = result.reason {
+                obj.insert("reason".to_string(), Value::String(reason));
+            }
+            writer.send(json!({
+                "type": "peerResponse",
+                "requestId": request_id,
+                "success": true,
+                "result": self.sanitize_sensitive_output(Value::Object(obj)),
+            }));
+            return;
+        }
+        match self.handle_local_ipc_action(act, params).await {
+            Ok(result) => {
+                writer.send(json!({
+                    "type": "peerResponse",
+                    "requestId": request_id,
+                    "success": true,
+                    "result": result,
+                }));
+            }
+            Err(err) => {
+                let sanitized = self.sanitize_sensitive_error(&err);
+                writer.send(json!({
+                    "type": "peerResponse",
+                    "requestId": request_id,
+                    "success": false,
+                    "error": sanitized,
+                }));
+            }
+        }
+    }
+
+    fn schedule_leader_reelection(self: &Arc<Self>) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let delay_ms = {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            if mesh.reconnect_scheduled {
+                return;
+            }
+            mesh.role = HostRole::Starting;
+            mesh.reconnect_scheduled = true;
+            let base = PEER_RECONNECT_BASE_MS
+                .saturating_mul(1u64 << mesh.reconnect_attempt.min(8))
+                .min(PEER_RECONNECT_MAX_MS);
+            mesh.reconnect_attempt = (mesh.reconnect_attempt + 1).min(8);
+            let jitter = random_bytes::<1>()
+                .map(|b| (b[0] as u64) % 100)
+                .unwrap_or(17);
+            base + jitter
+        };
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            {
+                let mut mesh = this.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                mesh.reconnect_scheduled = false;
+            }
+            if this.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if this.setup_ipc_or_join_leader(true).await.is_err()
+                && !this.closed.load(Ordering::Acquire)
+            {
+                this.schedule_leader_reelection();
+            }
+        });
+    }
+
+    fn setup_ipc_or_join_leader<'a>(
+        self: &'a Arc<Self>,
+        retry_on_gone_leader: bool,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if self.closed.load(Ordering::Acquire) {
+                return Err("Native Host IPC startup was cancelled before binding".to_string());
+            }
+            let has_srv_cfg = {
+                self.pqc_server_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some()
+            };
+            if !has_srv_cfg {
+                let pqc_dir = self.pqc_dir.clone();
+                let auto = self.auto_provision_pqc;
+                let cfg = tokio::task::spawn_blocking(move || {
+                    load_pqc_server_config(pqc_dir.as_deref(), auto)
+                })
+                .await
+                .map_err(|e| format!("Failed loading PQC server config: {e}"))?
+                .map_err(|e| e.to_string())?;
+                *self
+                    .pqc_server_cfg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(cfg);
+            }
+
+            ensure_socket_dir(&self.socket_path)?;
+            let mode = prepare_socket_path(&self.socket_path).await?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err("Native Host IPC startup was cancelled before binding".to_string());
+            }
+
+            if mode == SocketMode::Join {
+                match self.join_leader().await {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        if retry_on_gone_leader
+                            && !self.closed.load(Ordering::Acquire)
+                            && (err.contains("Connection refused")
+                                || err.contains("No such file")
+                                || err.contains("ENOENT")
+                                || err.contains("ECONNREFUSED")
+                                || err.contains("closed peer registration")
+                                || err.contains("Connection reset")
+                                || err.contains("Broken pipe"))
+                        {
+                            return self.setup_ipc_or_join_leader(false).await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            match self.bind_leader_ipc_server().await {
+                Ok(()) => Ok(()),
+                Err(BindError::AddrInUse(orig)) if !self.closed.load(Ordering::Acquire) => {
+                    match self.join_leader().await {
+                        Ok(()) => Ok(()),
+                        Err(err) => {
+                            if retry_on_gone_leader
+                                && !self.closed.load(Ordering::Acquire)
+                                && (err.contains("Connection refused")
+                                    || err.contains("No such file")
+                                    || err.contains("ENOENT")
+                                    || err.contains("ECONNREFUSED")
+                                    || err.contains("closed peer registration")
+                                    || err.contains("Connection reset")
+                                    || err.contains("Broken pipe"))
+                            {
+                                return self.setup_ipc_or_join_leader(false).await;
+                            }
+                            Err(format!("{orig}; join retry failed: {err}"))
+                        }
+                    }
+                }
+                Err(BindError::Other(msg)) | Err(BindError::AddrInUse(msg)) => Err(msg),
+            }
+        })
+    }
+
+    async fn join_leader(self: &Arc<Self>) -> Result<(), String> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err("Native Host IPC startup was cancelled before joining leader".to_string());
+        }
+        let pqc_dir = self.pqc_dir.clone();
+        let client_cfg: PqcClientConfig =
+            tokio::task::spawn_blocking(move || load_pqc_client_config(pqc_dir.as_deref()))
+                .await
+                .map_err(|e| format!("Failed loading PQC client config: {e}"))?
+                .map_err(|e| e.to_string())?;
+
+        let socket_path = self.socket_path.clone();
+        let handshake_res = tokio::time::timeout(Duration::from_millis(HOST_LOCAL_WAIT_MS), async {
+            let stream = connect_ipc_stream(&socket_path)
+                .await
+                .map_err(|e| format!("Native Host socket is already active ({e}): {}", socket_path.display()))?;
+            let (mut reader_half, mut writer_half) = tokio::io::split(stream);
+            let mut line_reader = IncrementalLineReader::new(MAX_IPC_LINE_BYTES);
+
+            let (sent_pid, sent_ext) = {
+                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                (id.profile_id.clone(), id.extension_id.clone())
+            };
+            let reg_payload = json!({
+                "action": "__registerPeer",
+                "profileId": sent_pid,
+                "pid": std::process::id(),
+                "extensionId": sent_ext,
+                "startedAt": self.started_at_ms,
+            });
+
+            let split_crypto = if client_cfg.policy == IpcTransportPolicy::CompatibilityLocalUnix {
+                let mut reg_bytes = serde_json::to_vec(&reg_payload).map_err(|e| e.to_string())?;
+                reg_bytes.push(b'\n');
+                writer_half
+                    .write_all(&reg_bytes)
+                    .await
+                    .map_err(|e| format!("Native Host socket is already active ({e}): {}", socket_path.display()))?;
+                writer_half.flush().await.ok();
+                None
+            } else {
+                let mut sess = PqcIpcClientSession::new(client_cfg, None).map_err(|e| {
+                    format!(
+                        "Native Host socket is already active ({e}): {}",
+                        socket_path.display()
+                    )
+                })?;
+                let hello = sess.start_handshake().map_err(|e| {
+                    format!(
+                        "Native Host socket is already active ({e}): {}",
+                        socket_path.display()
+                    )
+                })?;
+                let mut hello_bytes = serde_json::to_vec(&hello).map_err(|e| e.to_string())?;
+                hello_bytes.push(b'\n');
+                writer_half
+                    .write_all(&hello_bytes)
+                    .await
+                    .map_err(|e| format!("Native Host socket is already active ({e}): {}", socket_path.display()))?;
+                writer_half.flush().await.ok();
+
+                let Some(sh_line) = line_reader.read_next_line(&mut reader_half).await.map_err(|e| e.to_string())? else {
+                    return Err(format!(
+                        "Native Host socket is already active and closed peer registration: {}",
+                        socket_path.display()
+                    ));
+                };
+                let sh_val: Value = serde_json::from_slice(&sh_line).map_err(|_| {
+                    format!(
+                        "Native Host socket is already active and returned invalid registration JSON: {}",
+                        socket_path.display()
+                    )
+                })?;
+                if !sh_val.is_object() {
+                    return Err(format!(
+                        "Native Host socket is already active and returned invalid registration JSON: {}",
+                        socket_path.display()
+                    ));
+                }
+
+                let (mut sess, finish) = tokio::task::spawn_blocking(move || {
+                    let finish = sess.process_server_hello(&sh_val)?;
+                    Ok::<_, crate::error::PqcError>((sess, finish))
+                })
+                .await
+                .map_err(|e| format!("Peer handshake join error: {e}"))?
+                .map_err(|e| {
+                    format!(
+                        "Native Host socket is already active ({e}): {}",
+                        socket_path.display()
+                    )
+                })?;
+
+                let mut finish_bytes = serde_json::to_vec(&finish).map_err(|e| e.to_string())?;
+                finish_bytes.push(b'\n');
+                let reg_line = sess.encrypt_outgoing_frame_line(&reg_payload).map_err(|e| e.to_string())?;
+                writer_half
+                    .write_all(&finish_bytes)
+                    .await
+                    .map_err(|e| format!("Native Host socket is already active ({e}): {}", socket_path.display()))?;
+                writer_half
+                    .write_all(&reg_line)
+                    .await
+                    .map_err(|e| format!("Native Host socket is already active ({e}): {}", socket_path.display()))?;
+                writer_half.flush().await.ok();
+                Some(sess.into_split_authenticated().map_err(|e| e.to_string())?)
+            };
+
+            let Some(reg_line) = line_reader.read_next_line(&mut reader_half).await.map_err(|e| e.to_string())? else {
+                return Err(format!(
+                    "Native Host socket is already active and closed peer registration: {}",
+                    socket_path.display()
+                ));
+            };
+            let raw_reg: Value = serde_json::from_slice(&reg_line).map_err(|_| {
+                format!(
+                    "Native Host socket is already active and returned invalid registration JSON: {}",
+                    socket_path.display()
+                )
+            })?;
+            let (mut rx_crypto, tx_crypto) = match split_crypto {
+                Some((r, w)) => (Some(r), Some(w)),
+                None => (None, None),
+            };
+            let reg_msg = match rx_crypto.as_mut() {
+                Some(rx) => Value::Object(rx.decrypt_incoming_frame(&raw_reg).map_err(|e| {
+                    format!(
+                        "Native Host socket is already active ({e}): {}",
+                        socket_path.display()
+                    )
+                })?),
+                None => raw_reg,
+            };
+            if reg_msg.get("type").and_then(Value::as_str) != Some("peerRegistered") {
+                let err_msg = reg_msg
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unexpected registration response");
+                return Err(format!(
+                    "Native Host socket is already active ({err_msg}): {}",
+                    socket_path.display()
+                ));
+            }
+            Ok((reader_half, writer_half, line_reader, rx_crypto, tx_crypto, sent_pid, sent_ext))
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "Native Host socket is already active and did not answer peer registration: {}",
+                self.socket_path.display()
+            )
+        })??;
+
+        let (
+            mut reader_half,
+            writer_half,
+            mut line_reader,
+            mut rx_crypto,
+            tx_crypto,
+            sent_pid,
+            sent_ext,
+        ) = handshake_res;
+        if rx_crypto.is_some() {
+            line_reader.set_max_bytes(MAX_IPC_RESPONSE_LINE_BYTES);
+        }
+
+        if self.closed.load(Ordering::Acquire) {
+            return Err(
+                "Native Host IPC startup was cancelled during peer registration".to_string(),
+            );
+        }
+
+        let (abort_tx, mut abort_rx) = oneshot::channel();
+        let (writer, writer_rx) = mpsc::unbounded_channel::<Value>();
+        let conn_writer = ConnectionWriter { tx: writer };
+
+        {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return Err(
+                    "Native Host IPC startup was cancelled during peer registration".to_string(),
+                );
+            }
+            mesh.role = HostRole::Peer;
+            mesh.leader_writer = Some(conn_writer.clone());
+            mesh.leader_abort_tx = Some(abort_tx);
+            mesh.reconnect_attempt = 0;
+        }
+        spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto);
+
+        let (cur_pid, cur_ext) = {
+            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            (id.profile_id.clone(), id.extension_id.clone())
+        };
+        if cur_pid != sent_pid || cur_ext != sent_ext {
+            conn_writer.send(json!({
+                "type": "peerUpdate",
+                "profileId": cur_pid,
+                "extensionId": cur_ext,
+            }));
+        }
+
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut abort_rx => break,
+                    read_res = line_reader.read_next_line(&mut reader_half) => {
+                        match read_res {
+                            Ok(Some(line)) => {
+                                if line.iter().all(|b| b.is_ascii_whitespace()) {
+                                    continue;
+                                }
+                                let msg_map = match rx_crypto.as_mut() {
+                                    Some(rx) => match rx.decrypt_incoming_frame_bytes(&line) {
+                                        Ok(m) => m,
+                                        Err(err) => {
+                                            eprintln!("Peer frame decryption error: {err}");
+                                            break;
+                                        }
+                                    },
+                                    None => match serde_json::from_slice::<Value>(&line) {
+                                        Ok(Value::Object(m)) => m,
+                                        _ => continue,
+                                    },
+                                };
+                                if msg_map.get("type").and_then(Value::as_str) == Some("peerRequest") {
+                                    let req_id = msg_map.get("requestId").cloned().unwrap_or(Value::Null);
+                                    let action = msg_map.get("action").and_then(Value::as_str).map(str::to_string);
+                                    let params = msg_map
+                                        .get("params")
+                                        .and_then(Value::as_object)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let peer_this = Arc::clone(&this);
+                                    let w = conn_writer.clone();
+                                    tokio::spawn(async move {
+                                        peer_this.execute_peer_request(&w, req_id, action.as_deref(), &params).await;
+                                    });
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+            {
+                let mut mesh = this.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                mesh.leader_writer = None;
+                mesh.leader_abort_tx = None;
+            }
+            if !this.closed.load(Ordering::Acquire) {
+                this.schedule_leader_reelection();
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn bind_leader_ipc_server(self: &Arc<Self>) -> Result<(), BindError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(BindError::Other(
+                "Native Host IPC startup was cancelled before binding".to_string(),
+            ));
+        }
+        let srv_cfg = {
+            let guard = self
+                .pqc_server_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        }
+        .ok_or_else(|| BindError::Other("Missing PQC server config".to_string()))?;
+
+        #[cfg(unix)]
+        {
+            let listener = tokio::net::UnixListener::bind(&self.socket_path).map_err(|e| {
+                if e.kind() == ErrorKind::AddrInUse {
+                    BindError::AddrInUse(format!("Native Host IPC listener failed: {e}"))
+                } else {
+                    BindError::Other(format!("Native Host IPC listener failed: {e}"))
+                }
+            })?;
+
+            fs_set_socket_permissions(&self.socket_path).map_err(BindError::Other)?;
+            let identity = inspect_socket_identity(&self.socket_path).map_err(BindError::Other)?;
+
+            if self.closed.load(Ordering::Acquire) {
+                drop(listener);
+                remove_socket_if_owned(&self.socket_path, Some(identity));
+                return Err(BindError::Other(
+                    "Native Host IPC startup was cancelled after binding".to_string(),
+                ));
+            }
+
+            if let Err(err) = self.write_pid_file() {
+                drop(listener);
+                remove_socket_if_owned(&self.socket_path, Some(identity));
+                return Err(BindError::Other(format!(
+                    "Native Host PID file write failed: {err}"
+                )));
+            }
+
+            let this = Arc::clone(self);
+            let accept_task = tokio::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((stream, _)) => {
+                            let client_this = Arc::clone(&this);
+                            let cfg = srv_cfg.clone();
+                            tokio::spawn(async move {
+                                client_this.serve_ipc_connection(stream, cfg).await;
+                            });
+                        }
+                        Err(err) => {
+                            if this.closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            eprintln!("Native Host IPC accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            });
+
+            let cancelled = {
+                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                if self.closed.load(Ordering::Acquire) {
+                    accept_task.abort();
+                    true
+                } else {
+                    mesh.socket_identity = Some(identity);
+                    mesh.role = HostRole::Leader;
+                    mesh.reconnect_attempt = 0;
+                    mesh.accept_task = Some(accept_task);
+                    false
+                }
+            };
+            if cancelled {
+                remove_socket_if_owned(&self.socket_path, Some(identity));
+                self.remove_pid_file();
+                return Err(BindError::Other(
+                    "Native Host IPC startup was cancelled after binding".to_string(),
+                ));
+            }
+            eprintln!(
+                "Native Host IPC listening on {}",
+                self.socket_path.display()
+            );
+            Ok(())
+        }
+
+        #[cfg(windows)]
+        {
+            let pipe_path = self.socket_path.clone();
+            let first_server = windows_pipe::bind_first_instance(&pipe_path)?;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(BindError::Other(
+                    "Native Host IPC startup was cancelled after binding".to_string(),
+                ));
+            }
+            if let Err(err) = self.write_pid_file() {
+                return Err(BindError::Other(format!(
+                    "Native Host PID file write failed: {err}"
+                )));
+            }
+            let this = Arc::clone(self);
+            let accept_task = tokio::spawn(async move {
+                windows_pipe::accept_loop(this, pipe_path, first_server, srv_cfg).await;
+            });
+            let cancelled = {
+                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                if self.closed.load(Ordering::Acquire) {
+                    accept_task.abort();
+                    true
+                } else {
+                    mesh.role = HostRole::Leader;
+                    mesh.reconnect_attempt = 0;
+                    mesh.accept_task = Some(accept_task);
+                    false
+                }
+            };
+            if cancelled {
+                self.remove_pid_file();
+                return Err(BindError::Other(
+                    "Native Host IPC startup was cancelled after binding".to_string(),
+                ));
+            }
+            eprintln!(
+                "Native Host IPC listening on {}",
+                self.socket_path.display()
+            );
+            Ok(())
+        }
+    }
+
+    pub(crate) async fn serve_ipc_connection<S>(
+        self: Arc<Self>,
+        stream: S,
+        srv_cfg: PqcServerConfig,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut reader_half, mut writer_half) = tokio::io::split(stream);
+        let mut line_reader = IncrementalLineReader::new(MAX_IPC_LINE_BYTES);
+
+        let (rx_crypto, tx_crypto): (Option<PqcFrameReader>, Option<PqcFrameWriter>) =
+            if srv_cfg.policy == IpcTransportPolicy::CompatibilityLocalUnix {
+                (None, None)
+            } else {
+                let mut sess = PqcIpcServerSession::new(
+                    srv_cfg
+                        .server_auth_kp
+                        .expect("server_auth_kp required in strict mode"),
+                    srv_cfg.floor,
+                    srv_cfg.pinned_client_vks,
+                    srv_cfg.policy_manifest,
+                );
+                tokio::time::timeout(Duration::from_millis(HOST_LOCAL_WAIT_MS), async {
+                    loop {
+                        let line = match line_reader.read_next_line(&mut reader_half).await {
+                            Ok(Some(l)) => l,
+                            Ok(None) | Err(_) => return None,
+                        };
+                        if line.iter().all(|b| b.is_ascii_whitespace()) {
+                            continue;
+                        }
+                        let Ok(parsed) = serde_json::from_slice::<Value>(&line) else {
+                            let _ = write_plain_json_line(
+                                &mut writer_half,
+                                &json!({ "success": false, "error": "Invalid IPC JSON payload" }),
+                            )
+                            .await;
+                            return None;
+                        };
+                        if !parsed.is_object() {
+                            let _ = write_plain_json_line(
+                                &mut writer_half,
+                                &json!({ "success": false, "error": "Invalid IPC JSON payload" }),
+                            )
+                            .await;
+                            return None;
+                        }
+
+                        let step = tokio::task::spawn_blocking(move || {
+                            let reply = sess.handle_handshake_object(&parsed);
+                            (sess, reply)
+                        })
+                        .await;
+                        let Ok((returned_sess, reply_res)) = step else {
+                            return None;
+                        };
+                        sess = returned_sess;
+
+                        match reply_res {
+                            Ok(Some(reply_val)) => {
+                                if write_plain_json_line(&mut writer_half, &reply_val)
+                                    .await
+                                    .is_err()
+                                {
+                                    return None;
+                                }
+                            }
+                            Ok(None) => {
+                                if sess.is_authenticated() {
+                                    return sess
+                                        .into_split_authenticated()
+                                        .ok()
+                                        .map(|(r, w)| (Some(r), Some(w)));
+                                }
+                            }
+                            Err(err) => {
+                                let _ = write_plain_json_line(
+                                    &mut writer_half,
+                                    &json!({ "success": false, "error": err.to_string() }),
+                                )
+                                .await;
+                                return None;
+                            }
+                        }
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or((None, None))
+            };
+        if srv_cfg.policy != IpcTransportPolicy::CompatibilityLocalUnix {
+            if rx_crypto.is_none() || tx_crypto.is_none() {
+                return;
+            }
+            line_reader.set_max_bytes(MAX_IPC_RESPONSE_LINE_BYTES);
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel::<Value>();
+        let writer = ConnectionWriter { tx };
+        let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
+        let mut abort_tx_opt = Some(abort_tx);
+        spawn_ipc_writer_task(writer_half, rx, tx_crypto);
+
+        let mut rx_crypto = rx_crypto;
+        let mut peer_conn_id: Option<u64> = None;
+
+        loop {
+            tokio::select! {
+                _ = &mut abort_rx => break,
+                read_res = line_reader.read_next_line(&mut reader_half) => {
+                    let line = match read_res {
+                        Ok(Some(l)) => l,
+                        Ok(None) | Err(_) => break,
+                    };
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    let msg_map = match rx_crypto.as_mut() {
+                        Some(rx) => match rx.decrypt_incoming_frame_bytes(&line) {
+                            Ok(m) => m,
+                            Err(_) => break,
+                        },
+                        None => match serde_json::from_slice::<Value>(&line) {
+                            Ok(Value::Object(m)) => m,
+                            _ => {
+                                writer.send(json!({ "success": false, "error": "Invalid IPC JSON payload" }));
+                                continue;
+                            }
+                        },
+                    };
+
+                    if let Some(cid) = peer_conn_id {
+                        self.handle_peer_control_frame(cid, &msg_map);
+                        continue;
+                    }
+
+                    if msg_map.get("action").and_then(Value::as_str) == Some("__registerPeer") {
+                        peer_conn_id = self.accept_peer_registration(&writer, &msg_map, abort_tx_opt.take());
+                        if peer_conn_id.is_none() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let req_this = Arc::clone(&self);
+                    let w = writer.clone();
+                    tokio::spawn(async move {
+                        req_this.handle_external_ipc_request(&w, msg_map).await;
+                    });
+                }
+            }
+        }
+
+        if let Some(cid) = peer_conn_id {
+            let pid_name = {
+                let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                mesh.peers
+                    .get(&cid)
+                    .map(|p| p.profile_id.clone())
+                    .unwrap_or_else(|| "unknown".to_string())
+            };
+            self.close_peer(cid, &format!("Peer profile {pid_name} disconnected"));
+        }
+    }
+
+    fn write_pid_file(&self) -> Result<(), String> {
+        let pid_path = pid_file_path_for_socket(&self.socket_path);
+        match std::fs::remove_file(&pid_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        use std::io::Write;
+        let mut file = opts.open(&pid_path).map_err(|e| e.to_string())?;
+        writeln!(file, "{}", std::process::id()).map_err(|e| e.to_string())?;
+        let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+        mesh.pid_file_written = true;
+        Ok(())
+    }
+
+    fn remove_pid_file(&self) {
+        let should_remove = {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = mesh.pid_file_written;
+            mesh.pid_file_written = false;
+            prev
+        };
+        if !should_remove {
+            return;
+        }
+        let pid_path = pid_file_path_for_socket(&self.socket_path);
+        if let Ok(raw) = std::fs::read_to_string(&pid_path) {
+            if raw.trim().parse::<u32>().ok() == Some(std::process::id()) {
+                let _ = std::fs::remove_file(&pid_path);
+            }
+        }
+    }
+
+    fn close(&self) {
+        let _close_guard = self.close_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut pending = self
+                .pending_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (_, entry) in pending.drain() {
+                let _ = entry
+                    .tx
+                    .send(Err("Native Messaging host is closing".to_string()));
+            }
+        }
+        {
+            let mut tx_slot = self.chrome_out_tx.lock().unwrap_or_else(|e| e.into_inner());
+            *tx_slot = None;
+        }
+        {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            g.guards.clear();
+        }
+        let (peer_ids, socket_identity) = {
+            let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            mesh.role = HostRole::Closed;
+            if let Some(abort_tx) = mesh.leader_abort_tx.take() {
+                let _ = abort_tx.send(());
+            }
+            mesh.leader_writer = None;
+            if let Some(handle) = mesh.accept_task.take() {
+                handle.abort();
+            }
+            let pids: Vec<u64> = mesh.peers.keys().copied().collect();
+            (pids, mesh.socket_identity.take())
+        };
+        for cid in peer_ids {
+            self.close_peer(cid, "Native Messaging leader is closing");
+        }
+        {
+            let mut cfg = self
+                .pqc_server_cfg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *cfg = None;
+        }
+        remove_socket_if_owned(&self.socket_path, socket_identity);
+        self.remove_pid_file();
+        self.cleanup_finished.store(true, Ordering::Release);
+        self.close_notify.notify_waiters();
+    }
+}
+
+enum BindError {
+    AddrInUse(String),
+    Other(String),
+}
+
+#[derive(PartialEq, Eq)]
+enum SocketMode {
+    Bind,
+    Join,
+}
+
+#[derive(Clone)]
+struct TabProbeOutcome {
+    exists: bool,
+    indeterminate: bool,
+    reason: Option<String>,
+}
+
+fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
+    let obj = value.as_object()?;
+    let exists = obj.get("exists").and_then(Value::as_bool)?;
+    let indeterminate = match obj.get("indeterminate") {
+        None => false,
+        Some(v) => v.as_bool()?,
+    };
+    let reason = match obj.get("reason") {
+        None => None,
+        Some(v) => Some(v.as_str()?.to_string()),
+    };
+    Some(TabProbeOutcome {
+        exists,
+        indeterminate,
+        reason,
+    })
+}
+
+fn spawn_ipc_writer_task<W>(
+    mut writer_half: W,
+    mut rx: mpsc::UnboundedReceiver<Value>,
+    mut tx_crypto: Option<PqcFrameWriter>,
+) where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            let bytes = match tx_crypto.as_mut() {
+                Some(tx) => match tx.encrypt_outgoing_frame_line(&payload) {
+                    Ok(line) => line,
+                    Err(_) => break,
+                },
+                None => match serde_json::to_vec(&payload) {
+                    Ok(mut v) => {
+                        v.push(b'\n');
+                        v
+                    }
+                    Err(_) => break,
+                },
+            };
+            if writer_half.write_all(&bytes).await.is_err() {
+                break;
+            }
+            let _ = writer_half.flush().await;
+        }
+        let _ = writer_half.shutdown().await;
+    });
+}
+
+async fn write_plain_json_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    val: &Value,
+) -> Result<(), std::io::Error> {
+    let mut bytes = serde_json::to_vec(val)
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await?;
+    writer.flush().await
+}
+
+#[cfg(unix)]
+async fn connect_ipc_stream(socket_path: &Path) -> Result<tokio::net::UnixStream, std::io::Error> {
+    tokio::net::UnixStream::connect(socket_path).await
+}
+
+#[cfg(windows)]
+async fn connect_ipc_stream(
+    socket_path: &Path,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, std::io::Error> {
+    tokio::net::windows::named_pipe::ClientOptions::new().open(socket_path)
+}
+
+pub fn ensure_socket_dir(socket_path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let Some(dir) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir).map_err(|e| e.to_string())?;
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "Native Host socket directory must be a real directory: {}",
+                dir.display()
+            ));
+        }
+        if meta.uid() != crate::pqc::store::current_uid() {
+            return Err(format!(
+                "Native Host socket directory is not owned by the current user: {}",
+                dir.display()
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = socket_path;
+    Ok(())
+}
+
+/// Removes a stale IPC socket only if it is owned by the current user.
+pub fn cleanup_stale_socket(socket_path: &Path) {
+    #[cfg(unix)]
+    {
+        match std::fs::symlink_metadata(socket_path) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_socket() || ft.is_file() {
+                    let cur = crate::pqc::store::current_uid();
+                    if meta.uid() != cur {
+                        eprintln!(
+                            "Socket at {} is owned by UID {}, not current UID {cur}",
+                            socket_path.display(),
+                            meta.uid()
+                        );
+                        return;
+                    }
+                    let _ = std::fs::remove_file(socket_path);
+                }
+            }
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                eprintln!(
+                    "Error cleaning up stale socket {}: {err}",
+                    socket_path.display()
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = socket_path;
+}
+
+#[cfg(unix)]
+fn fs_set_socket_permissions(socket_path: &Path) -> Result<(), String> {
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Native Host IPC permission setup failed: {e}"))
+}
+
+#[cfg(unix)]
+fn inspect_socket_identity(socket_path: &Path) -> Result<SocketIdentity, String> {
+    let meta = std::fs::symlink_metadata(socket_path)
+        .map_err(|e| format!("Native Host IPC permission setup failed: {e}"))?;
+    if !meta.file_type().is_socket() {
+        return Err(
+            "Native Host IPC permission setup failed: Native Host IPC path is not a socket"
+                .to_string(),
+        );
+    }
+    Ok(SocketIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+fn remove_socket_if_owned(socket_path: &Path, identity: Option<SocketIdentity>) {
+    #[cfg(unix)]
+    {
+        let Some(id) = identity else {
+            return;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+            let ft = meta.file_type();
+            if ft.is_symlink() || (!ft.is_socket() && !ft.is_file()) {
+                return;
+            }
+            if meta.dev() != id.dev || meta.ino() != id.ino {
+                return;
+            }
+            let _ = std::fs::remove_file(socket_path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (socket_path, identity);
+}
+
+async fn prepare_socket_path(socket_path: &Path) -> Result<SocketMode, String> {
+    #[cfg(not(unix))]
+    {
+        let _ = socket_path;
+        Ok(SocketMode::Bind)
+    }
+    #[cfg(unix)]
+    {
+        let initial = match std::fs::symlink_metadata(socket_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SocketMode::Bind),
+            Err(err) => return Err(err.to_string()),
+        };
+        if initial.file_type().is_symlink() || !initial.file_type().is_socket() {
+            return Err(format!(
+                "Refusing to replace unexpected Native Host socket path: {}",
+                socket_path.display()
+            ));
+        }
+        if initial.uid() != crate::pqc::store::current_uid() {
+            return Err(format!(
+                "Native Host socket is not owned by the current user: {}",
+                socket_path.display()
+            ));
+        }
+
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::net::UnixStream::connect(socket_path),
+        )
+        .await
+        {
+            Ok(Ok(_stream)) => Ok(SocketMode::Join),
+            Ok(Err(err))
+                if err.kind() == ErrorKind::ConnectionRefused
+                    || err.kind() == ErrorKind::NotFound =>
+            {
+                match std::fs::symlink_metadata(socket_path) {
+                    Ok(cur) => {
+                        if cur.dev() != initial.dev() || cur.ino() != initial.ino() {
+                            return Err(format!(
+                                "Native Host socket changed during stale-path validation: {}",
+                                socket_path.display()
+                            ));
+                        }
+                        if let Err(unlk) = std::fs::remove_file(socket_path) {
+                            if unlk.kind() != ErrorKind::NotFound {
+                                return Err(unlk.to_string());
+                            }
+                        }
+                    }
+                    Err(st) if st.kind() == ErrorKind::NotFound => {}
+                    Err(st) => return Err(st.to_string()),
+                }
+                Ok(SocketMode::Bind)
+            }
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err(format!(
+                "Native Host socket state is indeterminate: {}",
+                socket_path.display()
+            )),
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows_pipe {
+    use super::*;
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    pub fn bind_first_instance(pipe_path: &Path) -> Result<NamedPipeServer, BindError> {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(pipe_path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(5) || e.kind() == ErrorKind::PermissionDenied {
+                    BindError::AddrInUse(format!("Native Host IPC listener failed: {e}"))
+                } else {
+                    BindError::Other(format!("Native Host IPC listener failed: {e}"))
+                }
+            })
+    }
+
+    pub async fn accept_loop(
+        host: Arc<HostInner>,
+        pipe_path: PathBuf,
+        mut current: NamedPipeServer,
+        srv_cfg: PqcServerConfig,
+    ) {
+        loop {
+            if current.connect().await.is_err() {
+                break;
+            }
+            let connected = current;
+            let host_conn = Arc::clone(&host);
+            let cfg_conn = srv_cfg.clone();
+            tokio::spawn(async move {
+                host_conn.serve_ipc_connection(connected, cfg_conn).await;
+            });
+            current = match ServerOptions::new().create(&pipe_path) {
+                Ok(next) => next,
+                Err(_) => break,
+            };
+        }
+    }
+}
+
+pub(crate) fn is_valid_profile_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+pub fn extract_extension_id_from_argv(argv: &[String]) -> Option<String> {
+    for arg in argv {
+        if let Some(rest) = arg.strip_prefix("chrome-extension://") {
+            let trimmed = rest.trim_end_matches('/');
+            if trimmed.len() == 32
+                && trimmed
+                    .bytes()
+                    .all(|b| matches!(b.to_ascii_lowercase(), b'a'..=b'p'))
+            {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn is_unknown_action_error(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("unknown action")
+}
+
+fn extract_positive_int(val: Option<&Value>) -> Option<u64> {
+    val.and_then(crate::chrome_wait::json_safe_u64)
+        .filter(|&n| n > 0)
+}
+
+fn extract_tab_id(params: &Map<String, Value>) -> Option<i64> {
+    let raw = params.get("tabId").or_else(|| params.get("targetTabId"))?;
+    match crate::chrome_wait::json_safe_u64(raw) {
+        Some(n) if n > 0 && n <= i64::MAX as u64 => Some(n as i64),
+        _ => Some(-1),
+    }
+}
+
+fn strip_profile_routing_param(params: &Map<String, Value>) -> Map<String, Value> {
+    if !params.contains_key("profileId") {
+        return params.clone();
+    }
+    let mut cleaned = params.clone();
+    cleaned.remove("profileId");
+    cleaned
+}
+
+fn annotate_tab_result(action: &str, result: Value, profile_id: &str) -> Value {
+    if action == "queryTabs" {
+        if let Value::Array(arr) = result {
+            return Value::Array(
+                arr.into_iter()
+                    .map(|item| match item {
+                        Value::Object(mut obj) => {
+                            obj.entry("profileId".to_string())
+                                .or_insert_with(|| Value::String(profile_id.to_string()));
+                            Value::Object(obj)
+                        }
+                        other => other,
+                    })
+                    .collect(),
+            );
+        }
+        return result;
+    }
+
+    if action == "createTab" || action == "createWindow" {
+        if let Value::Object(mut obj) = result {
+            if let Some(Value::Array(tabs)) = obj.get("tabs").cloned() {
+                obj.entry("profileId".to_string())
+                    .or_insert_with(|| Value::String(profile_id.to_string()));
+                let mapped: Vec<Value> = tabs
+                    .into_iter()
+                    .map(|tab| match tab {
+                        Value::Object(mut t) => {
+                            t.entry("profileId".to_string())
+                                .or_insert_with(|| Value::String(profile_id.to_string()));
+                            Value::Object(t)
+                        }
+                        other => other,
+                    })
+                    .collect();
+                obj.insert("tabs".to_string(), Value::Array(mapped));
+                return Value::Object(obj);
+            }
+            let has_id = obj.get("id").is_some_and(Value::is_number)
+                || obj.get("tabId").is_some_and(Value::is_number);
+            if has_id {
+                obj.entry("profileId".to_string())
+                    .or_insert_with(|| Value::String(profile_id.to_string()));
+                return Value::Object(obj);
+            }
+            return Value::Object(obj);
+        }
+    }
+    result
+}
+
+fn batch_items_of<'a>(action: &str, params: &'a Map<String, Value>) -> Result<&'a [Value], String> {
+    let has_actions = params.contains_key("actions");
+    let has_commands = params.contains_key("commands");
+    if action != "batch" {
+        if has_actions || has_commands {
+            return Err("Only a batch can carry actions or commands".to_string());
+        }
+        return Ok(&[]);
+    }
+    if !has_actions && !has_commands {
+        return Err("Batch payload must include an actions array".to_string());
+    }
+    if has_actions && has_commands {
+        return Err("Batch payload must use either actions or commands, not both".to_string());
+    }
+    let items_val = if has_actions {
+        params.get("actions")
+    } else {
+        params.get("commands")
+    };
+    items_val
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or_else(|| "Batch payload must include an actions array".to_string())
+}
+
+fn json_typeof(val: Option<&Value>) -> &'static str {
+    match val {
+        None => "undefined",
+        Some(Value::Null) => "object",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "object",
+        Some(Value::Object(_)) => "object",
+    }
+}
+
+/// Runs the native host until stdin closes or `SIGINT`/`SIGTERM` is received.
+pub async fn run_native_host_cli(argv: &[String]) -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+
+        let handle = start_native_host(None, None, argv);
+        let ready_res = tokio::select! {
+            res = handle.ready() => Some(res),
+            _ = handle.wait_until_closed() => None,
+            _ = async {
+                if let Some(ref mut s) = sigint { s.recv().await; }
+                else { std::future::pending::<()>().await; }
+            } => {
+                handle.close();
+                return 0;
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm { s.recv().await; }
+                else { std::future::pending::<()>().await; }
+            } => {
+                handle.close();
+                return 0;
+            }
+        };
+        match ready_res {
+            Some(Err(err)) => {
+                eprintln!("Native Messaging host startup failed: {err}");
+                handle.close();
+                return 1;
+            }
+            None => {
+                handle.close();
+                return 0;
+            }
+            Some(Ok(())) => {}
+        }
+
+        tokio::select! {
+            _ = handle.wait_until_closed() => {}
+            _ = async {
+                if let Some(ref mut s) = sigint { s.recv().await; }
+                else { std::future::pending::<()>().await; }
+            } => {
+                handle.close();
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm { s.recv().await; }
+                else { std::future::pending::<()>().await; }
+            } => {
+                handle.close();
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let handle = start_native_host(None, None, argv);
+        let ready_res = tokio::select! {
+            res = handle.ready() => Some(res),
+            _ = handle.wait_until_closed() => None,
+            _ = tokio::signal::ctrl_c() => {
+                handle.close();
+                return 0;
+            }
+        };
+        match ready_res {
+            Some(Err(err)) => {
+                eprintln!("Native Messaging host startup failed: {err}");
+                handle.close();
+                return 1;
+            }
+            None => {
+                handle.close();
+                return 0;
+            }
+            Some(Ok(())) => {}
+        }
+
+        tokio::select! {
+            _ = handle.wait_until_closed() => {}
+            _ = tokio::signal::ctrl_c() => {
+                handle.close();
+            }
+        }
+    }
+    0
+}

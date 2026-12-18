@@ -1,7 +1,7 @@
 
 export default [
   {
-    files: ['src/**/*.ts', 'test/**/*.ts'],
+    files: ['src/**/*.ts'],
     languageOptions: {
       parser: await import('@typescript-eslint/parser'),
       parserOptions: {

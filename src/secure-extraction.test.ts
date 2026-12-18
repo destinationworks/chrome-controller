@@ -1,11 +1,32 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import test from 'node:test';
 import { chromium, type Browser } from 'playwright-core';
-import {
-  buildGuardedExtractionExpression,
-  buildGuardedInjectionExpression,
-} from './secure-extraction.js';
+import { resolveChromeControllerBinary } from '../scripts/binary-path.js';
+
+const RUST_BIN = resolveChromeControllerBinary();
+
+function guardedExprBridge(kind: 'extract' | 'inject', params: Record<string, unknown>): string {
+  try {
+    const out = execFileSync(RUST_BIN, ['call', '--op', 'guarded-expr'], {
+      input: JSON.stringify({ kind, params }),
+      encoding: 'utf8',
+    });
+    return (JSON.parse(out) as { expression: string }).expression;
+  } catch (err) {
+    const stderr = (err as { stderr?: string }).stderr?.trim();
+    throw new Error(stderr || (err instanceof Error ? err.message : String(err)));
+  }
+}
+
+function buildGuardedExtractionExpression(params: Record<string, unknown>): string {
+  return guardedExprBridge('extract', params);
+}
+
+function buildGuardedInjectionExpression(params: Record<string, unknown>): string {
+  return guardedExprBridge('inject', params);
+}
 
 const CHROME_EXECUTABLES = [
   process.env['CHROME_PATH'],

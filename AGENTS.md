@@ -7,8 +7,10 @@ This file contains instructions for automated coding agents.
 The controller supports two operational modes:
 
 1. **Native Messaging (Primary — Zero Ports):**
-   Ensure the host manifest is registered with the active extension ID:
+   Build, smoke-test, and install the stable release binary to `~/.chrome-controller/bin/chrome-controller` (also cleaning `target/` automatically unless `--keep-target` is passed; `--binary ~/.chrome-controller/bin/chrome-controller.previous` rolls back) and register the active extension ID:
    ```bash
+   npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca
+   # Or register without reinstalling:
    npm run install-host gocbenlgkgeaiifofilndbnaeigpplca
    ```
    Chrome connects automatically over stdio/IPC (`~/.chrome-controller/run/chrome-controller.sock`, or
@@ -28,20 +30,25 @@ The controller supports two operational modes:
    refusing to script `chromewebstore.google.com`). Confirm host state with `npm run watchdog`
    before reporting it.
 
-   Request timeouts come only from `src/chrome-wait.ts`: the extension's work < the host's wait for
-   Chrome < the client's wait for the host. Never hardcode a per-command IPC client timeout or host wait; the
+   Request timeouts come only from `rust/chrome_wait.rs`: the extension's work < the host's wait for
+   Chrome < peer forward < the client's wait for the host. Never hardcode a per-command IPC client timeout or host wait; the
    only fixed waits are there, for answers the host gives itself (`HOST_LOCAL_WAIT_MS`) and health
    checks (`HEALTH_CHROME_WAIT_MS`). The clients' `ipcTimeoutMs` overrides exist for transport tests only. A client that gives up first
    replaces the host's definitive answer with an ambiguous timeout. When an extension action gains
-   working time (a loop, a sleep, a collection window), update `chromeWorkMs` and its
-   virtual-clock test in `src/extension-background.test.ts`.
+   working time (a loop, a sleep, a collection window), update `chrome_work_ms` in `rust/chrome_wait.rs`, its
+   test in `tests/chrome_wait_tests.rs`, and its virtual-clock test in `src/extension-background.test.ts`.
 
    With several Chrome profiles connected the leader probes each one (`hasTab`) before
    routing. A probe is an ordinary Chrome round trip: never cap it below
    `ROUTING_PROBE_WAIT_MS`, and keep the routing round trip in every client wait
-   (`ipcClientTimeoutMs`, and `ipc_response_timeout` in secure-clipboard-mcp). An
-   ownership probe refused by a profile's own output lock is not evidence the tab is
-   absent there.
+   (`ipc_client_timeout_ms` in `rust/chrome_wait.rs`, and `ipc_response_timeout` in
+   secure-clipboard-mcp). An ownership probe refused by a profile's own output lock is
+   not evidence the tab is absent there.
+
+   Shut down the `NativeMessagingHost` async runtime with
+   `tokio::runtime::Runtime::shutdown_timeout` so blocked stdio pipe readers do not hang
+   SIGTERM exit indefinitely (see
+   `docs/leanings/2026-12-18-native-host-sigterm-runtime-drop-hang.md`).
 
 2. **Standalone Relay Server (Fallback / Tests):**
    If Native Messaging is unavailable, run:
@@ -78,13 +85,13 @@ While actively working, reread `user-updates.md` for new instructions at least o
 - Never use coverage bypass comments (e.g. `/* v8 ignore */`, `#[cfg(not(coverage))]`, `# pragma: no cover`) to bypass coverage gates. All code in the repository must be reachable and exercised by tests; dead or unreachable code must be deleted rather than kept or suppressed (except rare compiler/type-exhaustiveness edge cases where a branch is syntactically required but provably unreachable at runtime).
 - If you create or modify a test file, run it and iterate on test or implementation until it passes.
 - Never switch a production transport off in tests (e.g. `NODE_ENV === 'test'` gates). Inject its endpoint and timeouts (IPC tests use a fake `net.Server` via `CHROME_CONTROLLER_SOCKET`) so the real code path runs.
-- Only a failed connect proves an IPC request was never delivered. Timeouts and protocol errors must never be replayed over the HTTP relay (`src/ipc-client.ts`).
+- Only a failed connect proves an IPC request was never delivered. Timeouts and protocol errors must never be replayed over the HTTP relay (`rust/ipc_client.rs`).
 - Guarded operations must admit the target through metadata-only `targetTabId` preflight before capture/reservation; unsupported or inaccessible targets fail closed without fallback or quarantine reset.
-- The worker's protected-tab lock is checked on entry, between sequential batch items, and before any non-sensitive reply (`browserOutputLock` in `Chrome Extension/background.js`). A new code path that acts or answers after an await must re-check it, with the request's entry `outputLockEpoch`.
-- `src/ipc-client.ts` is the only IPC client; the Pi extension and the MCP server both wrap it. Do not add another copy: a transport fix landed in one copy and not the other.
-- Never rest-destructure (`const { ...params } = parsed`) the result of `JSON.parse` before verifying `parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)`: spreading a JSON string or array enumerates every indexed character or element.
+- The worker's protected-tab lock is checked on entry, between sequential batch items, and before any non-sensitive reply (`browserOutputLock` in `Chrome Extension/background.js`, mirrored via `output_lock_epoch` and `in_flight_ordinary_ops` in `rust/native_host.rs`). A new code path that acts or answers after an await must re-check it, with the request's entry `outputLockEpoch`.
+- `rust/ipc_client.rs` (inside the single `chrome-controller` binary) is the only IPC client; `mcp`, `pi_bridge` (invoked by `src/index.ts`), `watchdog`, and peer routing all reuse it. Do not add another copy: a transport fix landed in one copy and not the other.
+- Never rest-destructure (`const { ...params } = parsed`) the result of `JSON.parse` before verifying `parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)` (or `Value::Object` in Rust `serde_json`): spreading a JSON string or array enumerates every indexed character or element.
 - When converting a `right`- or `bottom`-anchored DOM element into `left`/`top` coordinates on `mousedown` for dragging, disable CSS transitions before calling `getBoundingClientRect()` so mid-transition dimensions cannot corrupt the drag origin.
-- Every MCP tool `inputSchema` in `src/mcp.ts` must stay within Gemini's OpenAPI schema subset (every `type: 'array'` declares `items`, every nested `type: 'object'` declares non-empty `properties`, and no unsupported JSON Schema keywords are used), as enforced by the recursive `tools/list` regression test in `src/mcp.test.ts`.
+- Every MCP tool `inputSchema` in `rust/mcp.rs` must stay within Gemini's OpenAPI schema subset (every `type: 'array'` declares `items`, every nested `type: 'object'` declares non-empty `properties`, `required` keys exist in `properties`, and no unsupported JSON Schema keywords are used), as enforced by the recursive `tools/list` regression test in `tests/mcp_tests.rs`.
 
 ## Chrome Web Store
 

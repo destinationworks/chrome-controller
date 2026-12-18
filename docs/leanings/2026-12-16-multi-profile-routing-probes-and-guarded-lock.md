@@ -51,6 +51,8 @@
   asked for metadata-only admission (`__probeGuardedTarget`, leader-to-peer only,
   refused from IPC clients). Client waits include one routing round trip (62 s guarded,
   32 s ordinary). Routing failures say so. secure-clipboard-mcp accepts `profile_id`.
+  In the single-binary Rust port, this routing and timeout logic lives in
+  `rust/native_host.rs` and `rust/chrome_wait.rs`.
 - **Verification:** Regression tests in `src/native-host.test.ts` (owner locked, other
   locked stays strict, routing-vs-admission message, slow owner for tab/guarded/batch/
   createTab, pre-upgrade peer, internal probe refused), `src/chrome-wait.test.ts`
@@ -67,5 +69,6 @@
   evidence of absence. A probe abandoned early is still pending: anything that counts
   pending requests must know which ones can carry page data, and tests for it must
   script Chrome below `requestFromChrome`.
-- **References:** `src/native-host.ts` (`resolveUniqueTabTarget`, `probeGuardedTabLocal`),
-  `src/chrome-wait.ts` (`ROUTING_PROBE_WAIT_MS`, `routedRequestBudgetMs`), `docs/user-guide.md`.
+- **References:** `rust/native_host.rs`, `rust/chrome_wait.rs`, `src/native-host.ts`
+  (`resolveUniqueTabTarget`, `probeGuardedTabLocal`), `src/chrome-wait.ts`
+  (`ROUTING_PROBE_WAIT_MS`, `routedRequestBudgetMs`), `docs/user-guide.md`.
