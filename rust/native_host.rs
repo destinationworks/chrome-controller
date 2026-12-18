@@ -2,7 +2,7 @@
 //! guarded secret extraction/injection, and browser output quarantine.
 
 use crate::chrome_wait::{
-    cap_chrome_wait, chrome_wait_ms, peer_forward_timeout_ms, routed_request_budget_ms,
+    chrome_wait_ms, fits_remaining_budget, peer_forward_timeout_ms, routed_request_budget_ms,
     HOST_LOCAL_WAIT_MS, PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS, ROUTING_COLLISION_GRACE_MS,
     ROUTING_PROBE_WAIT_MS,
 };
@@ -47,6 +47,11 @@ const PEER_RECONNECT_MAX_MS: u64 = 2000;
 /// Leader-to-peer request, never sent to Chrome or accepted from IPC clients:
 /// the peer answers "is this tab yours?" for a guarded action, falling back to
 /// metadata-only admission when its own output lock refuses `hasTab`.
+/// The error of a sequential batch item that was never started because earlier
+/// items used up the batch's time budget.
+const BATCH_BUDGET_SPENT: &str =
+    "Not started: earlier items used up the batch's time budget; send the rest as a new batch";
+
 const GUARDED_OWNERSHIP_PROBE: &str = "__probeGuardedTarget";
 const OUTPUT_LOCK_PREFIX: &str = "Browser output is locked";
 
@@ -215,6 +220,9 @@ struct HostIdentity {
 }
 
 struct MeshState {
+    /// This host's own profile identity. It lives under the mesh lock so that no
+    /// path can hold an identity lock and a mesh lock in opposite orders.
+    identity: HostIdentity,
     role: HostRole,
     peers: HashMap<u64, PeerConnection>,
     peer_conn_seq: u64,
@@ -241,9 +249,6 @@ struct HostInner {
     pending_requests: Mutex<HashMap<u64, PendingRequestEntry>>,
     request_id_counter: AtomicU64,
     peer_request_id_counter: AtomicU64,
-    // Lock rule: never hold `identity` and `mesh` at the same time. Copy the
-    // fields needed from one in its own scope before taking the other.
-    identity: Mutex<HostIdentity>,
     guard_state: Mutex<GuardState>,
     mesh: Mutex<MeshState>,
     pqc_server_cfg: Mutex<Option<PqcServerConfig>>,
@@ -361,14 +366,14 @@ where
         pending_requests: Mutex::new(HashMap::new()),
         request_id_counter: AtomicU64::new(1),
         peer_request_id_counter: AtomicU64::new(1),
-        identity: Mutex::new(HostIdentity {
-            profile_id,
-            extension_id,
-            chrome_connected: true,
-            last_chrome_message_at: None,
-        }),
         guard_state: Mutex::new(GuardState::default()),
         mesh: Mutex::new(MeshState {
+            identity: HostIdentity {
+                profile_id,
+                extension_id,
+                chrome_connected: true,
+                last_chrome_message_at: None,
+            },
             role: HostRole::Starting,
             peers: HashMap::new(),
             peer_conn_seq: 1,
@@ -553,7 +558,8 @@ impl HostInner {
     fn handle_message_from_chrome(&self, mut msg: Map<String, Value>) {
         let now = now_ms();
         {
-            let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mut mesh_guard.identity;
             id.last_chrome_message_at = Some(now);
         }
         if let Some(id_val) = msg.get("id").and_then(|v| v.as_u64()) {
@@ -601,7 +607,8 @@ impl HostInner {
                 .map(|s| s.to_string());
 
             let (new_pid, new_ext) = {
-                let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                let mut mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                let id = &mut mesh_guard.identity;
                 if let Some(ref pid) = requested_profile {
                     id.profile_id = pid.clone();
                 }
@@ -1058,7 +1065,8 @@ impl HostInner {
     fn liveness_snapshot(&self) -> Value {
         let now = now_ms();
         let (chrome_connected, last_chrome_message_at) = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             (id.chrome_connected, id.last_chrome_message_at)
         };
         let pending_count = self
@@ -1084,7 +1092,8 @@ impl HostInner {
         // Never hold `identity` and `mesh` together: copy what is needed from
         // each in its own scope (see `topology_snapshots_never_deadlock_with_routed_requests`).
         let (profile_id, extension_id) = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             (id.profile_id.clone(), id.extension_id.clone())
         };
         let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -1115,7 +1124,8 @@ impl HostInner {
 
     fn get_all_targets(&self) -> Vec<TargetRef> {
         let local_id = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             id.profile_id.clone()
         };
         let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -1288,14 +1298,7 @@ impl HostInner {
     ) -> Result<Value, String> {
         let clean = strip_profile_routing_param(params);
         match target {
-            TargetRef::Local { .. } => {
-                // A peer is held to the budget by `forward_to_peer`; hold the local
-                // Chrome wait to it too.
-                let capped = timeout_override_ms
-                    .and_then(|remaining| cap_chrome_wait(action, &clean, remaining));
-                self.handle_local_ipc_action(action, capped.as_ref().unwrap_or(&clean))
-                    .await
-            }
+            TargetRef::Local { .. } => self.handle_local_ipc_action(action, &clean).await,
             TargetRef::Peer {
                 conn_id,
                 profile_id,
@@ -1334,7 +1337,8 @@ impl HostInner {
         let mut fallback = match target {
             TargetRef::Local { profile_id } => {
                 let extension_id = {
-                    let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                    let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = &mesh_guard.identity;
                     id.extension_id.clone()
                 };
                 let role = {
@@ -1537,7 +1541,8 @@ impl HostInner {
             }
         }
         let local_pid = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             id.profile_id.clone()
         };
         let started = std::time::Instant::now();
@@ -2136,27 +2141,39 @@ impl HostInner {
             let mut results = Vec::new();
             let mut all_ok = true;
             for (idx, item) in normalized.iter().enumerate() {
+                let rem = overall.saturating_sub(started.elapsed().as_millis() as u64);
+                // An item starts only if its longest wait fits what is left of the
+                // batch's budget; one that does not is reported, never abandoned
+                // half-way while Chrome may still be running it.
+                let fits = |forwarded: bool| {
+                    fits_remaining_budget(&item.action, &item.params, rem, forwarded)
+                };
                 let outcome = match &item_targets[idx] {
                     Some(pre) => {
-                        let rem = overall
-                            .saturating_sub(started.elapsed().as_millis() as u64)
-                            .max(1);
-                        self.invoke_on_target(pre, &item.action, &item.params, Some(rem))
-                            .await
-                            .map(|r| annotate_tab_result(&item.action, r, pre.profile_id()))
+                        if fits(matches!(pre, TargetRef::Peer { .. })) {
+                            self.invoke_on_target(pre, &item.action, &item.params, Some(rem.max(1)))
+                                .await
+                                .map(|r| annotate_tab_result(&item.action, r, pre.profile_id()))
+                        } else {
+                            Err(BATCH_BUDGET_SPENT.to_string())
+                        }
                     }
                     None => {
-                        if let Some(Err(msg)) = create_cache.get(&idx) {
+                        let cached_err = create_cache
+                            .get(&idx)
+                            .and_then(|res| res.as_ref().err())
+                            .or_else(|| {
+                                extract_tab_id(&item.params)
+                                    .filter(|&id| id > 0)
+                                    .and_then(|tid| tab_cache.get(&(tid as u64)))
+                                    .and_then(|res| res.as_ref().err())
+                            });
+                        if let Some(msg) = cached_err {
                             Err(msg.clone())
-                        } else if let Some(tid) = extract_tab_id(&item.params).filter(|&id| id > 0)
-                        {
-                            if let Some(Err(msg)) = tab_cache.get(&(tid as u64)) {
-                                Err(msg.clone())
-                            } else {
-                                self.route_ipc_action(&item.action, &item.params).await
-                            }
-                        } else {
+                        } else if fits(true) {
                             self.route_ipc_action(&item.action, &item.params).await
+                        } else {
+                            Err(BATCH_BUDGET_SPENT.to_string())
                         }
                     }
                 };
@@ -2292,7 +2309,8 @@ impl HostInner {
                 mesh.peers.len()
             };
             let local_profile_id = {
-                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                let id = &mesh_guard.identity;
                 id.profile_id.clone()
             };
             if peer_count == 0 {
@@ -2572,7 +2590,8 @@ impl HostInner {
         };
 
         let leader_pid = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             id.profile_id.clone()
         };
         if requested_pid == leader_pid {
@@ -2648,7 +2667,8 @@ impl HostInner {
                 .filter(|s| is_valid_profile_id(s))
             {
                 let leader_pid = {
-                    let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                    let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = &mesh_guard.identity;
                     id.profile_id.clone()
                 };
                 if new_pid == leader_pid {
@@ -2983,7 +3003,8 @@ impl HostInner {
             let mut line_reader = IncrementalLineReader::new(MAX_IPC_LINE_BYTES);
 
             let (sent_pid, sent_ext) = {
-                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
                 (id.profile_id.clone(), id.extension_id.clone())
             };
             let reg_payload = json!({
@@ -3154,7 +3175,8 @@ impl HostInner {
         spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto);
 
         let (cur_pid, cur_ext) = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             (id.profile_id.clone(), id.extension_id.clone())
         };
         if cur_pid != sent_pid || cur_ext != sent_ext {

@@ -332,44 +332,57 @@ fn json_safe_u64_boundary_values() {
 }
 
 #[test]
-fn cap_chrome_wait_lowers_only_waits_that_would_outlast_the_remaining_budget() {
+fn fits_remaining_budget_admits_only_requests_whose_longest_wait_fits() {
     let click = map_from(json!({ "tabId": 1, "selector": "#go" }));
-    // Enough budget left: the request goes out unchanged.
-    assert_eq!(
-        cap_chrome_wait("clickSelector", &click, DEFAULT_CHROME_WAIT_MS),
-        None
-    );
-    assert_eq!(cap_chrome_wait("clickSelector", &click, 60_000), None);
+    // On this host the longest wait is the Chrome wait; forwarded, the peer's.
+    let local = chrome_wait_ms("clickSelector", &click).unwrap();
+    let forwarded = peer_forward_timeout_ms("clickSelector", &click);
+    assert!(local < forwarded);
+    assert!(fits_remaining_budget("clickSelector", &click, local, false));
+    assert!(!fits_remaining_budget(
+        "clickSelector",
+        &click,
+        local - 1,
+        false
+    ));
+    assert!(fits_remaining_budget(
+        "clickSelector",
+        &click,
+        forwarded,
+        true
+    ));
+    assert!(!fits_remaining_budget(
+        "clickSelector",
+        &click,
+        forwarded - 1,
+        true
+    ));
+    assert!(!fits_remaining_budget("clickSelector", &click, 0, false));
 
-    // Less left than an ordinary round trip: the host waits only what is left.
-    let capped = cap_chrome_wait("clickSelector", &click, 9_000).expect("capped");
-    assert_eq!(capped["requestTimeoutMs"], json!(9_000));
-    assert_eq!(capped["selector"], json!("#go"), "other fields are kept");
-    assert_eq!(chrome_wait_ms("clickSelector", &capped).unwrap(), 9_000);
+    // Work of the action's own counts: a 10 s console window needs 25 s here.
+    let logs = map_from(json!({ "tabId": 1, "timeoutMs": 10_000 }));
+    assert!(!fits_remaining_budget(
+        "getConsoleLogs",
+        &logs,
+        20_000,
+        false
+    ));
+    assert!(fits_remaining_budget(
+        "getConsoleLogs",
+        &logs,
+        25_000,
+        false
+    ));
 
-    // An exhausted budget still yields a wait the host accepts.
-    let floor = cap_chrome_wait("clickSelector", &click, 0).expect("capped");
-    assert_eq!(chrome_wait_ms("clickSelector", &floor).unwrap(), 1);
-
-    // An explicit wait above the budget is lowered too; one below it is kept.
-    let explicit = map_from(json!({ "tabId": 1, "requestTimeoutMs": 50_000 }));
-    let lowered = cap_chrome_wait("evaluateOnPage", &explicit, 20_000).expect("capped");
-    assert_eq!(lowered["requestTimeoutMs"], json!(20_000));
+    // An explicit short wait fits a small budget; an invalid one is left for
+    // the host to refuse at once.
     let short = map_from(json!({ "tabId": 1, "requestTimeoutMs": 4_000 }));
-    assert_eq!(cap_chrome_wait("evaluateOnPage", &short, 20_000), None);
-
-    // Guarded and host-local actions keep their own budgets; an invalid wait is
-    // left for chrome_wait_ms to refuse.
-    let guarded = map_from(json!({ "tabId": 1 }));
-    assert_eq!(
-        cap_chrome_wait("extractSecretGuarded", &guarded, 1_000),
-        None
-    );
-    assert_eq!(
-        cap_chrome_wait("injectSecretGuarded", &guarded, 1_000),
-        None
-    );
-    assert_eq!(cap_chrome_wait("hostPing", &map_from(json!({})), 1), None);
+    assert!(fits_remaining_budget(
+        "evaluateOnPage",
+        &short,
+        4_000,
+        false
+    ));
     let invalid = map_from(json!({ "tabId": 1, "requestTimeoutMs": -5 }));
-    assert_eq!(cap_chrome_wait("queryTabs", &invalid, 1_000), None);
+    assert!(fits_remaining_budget("queryTabs", &invalid, 0, false));
 }

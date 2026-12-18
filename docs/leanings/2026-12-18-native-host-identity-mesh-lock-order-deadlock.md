@@ -20,30 +20,43 @@
     - **Why:** A deadlock blocks the runtime's workers, so no tokio timer fires. The
       regression test watches progress from a plain OS thread instead and exits the
       test binary with a message written past the harness's output capture.
+  - **Attempt:** Copy out of one lock before taking the other at each site.
+    - **Outcome:** Partial
+    - **Why:** It removed the deadlock, but nothing stopped a future site from nesting
+      the two again. Moving `HostIdentity` into `MeshState` leaves one lock, so the
+      inversion cannot recur.
+  - **Attempt:** Cap a late batch item's Chrome wait at the batch's remaining budget.
+    - **Outcome:** Did not work
+    - **Why:** A second adversarial review showed the host then gave up on page
+      actions Chrome was still running, sent later items with near-zero waits into the
+      same tab, broke ordering, and dropped the pending entry that holds guarded
+      actions off. Replaced by starting an item only if its longest wait still fits.
 - **Root cause:** Two `std::sync::Mutex` guards held together in opposite orders on
   different paths, an AB/BA lock-order inversion introduced in the port.
-- **Resolution:** Never hold `identity` and `mesh` together: each site copies what it
-  needs from one lock in its own scope before taking the other
-  (`host_topology_snapshot`, `probe_profile_summary`, `route_ipc_action`, and
-  `liveness_snapshot` for uniformity). The same audit also fixed two smaller gaps:
-  a peer answer that both claims a tab and says it cannot tell is now rejected as
-  invalid (it routed a guarded extraction to that peer), and a sequential batch
-  split across profiles caps each later local item's Chrome wait at the batch's
-  remaining budget (`cap_chrome_wait`), so the host answers before the client gives
-  up. The second gap was inherited from the TypeScript host.
-- **Verification:** `topology_snapshots_never_deadlock_with_routed_requests` stalls
-  after a few hundred operations without the fix and passes with it;
-  `guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled_answers`;
-  `split_sequential_batch_caps_late_local_items_at_the_remaining_budget`;
-  `cap_chrome_wait_lowers_only_waits_that_would_outlast_the_remaining_budget`.
-- **Prevention/follow-up:** AGENTS.md rule on holding host locks. Tests for the #30
-  behaviours the port lacked or tested vacuously were added alongside (pre-upgrade
-  peer fallback with a peer that does not know the probe, guarded wait-all past the
-  grace, probe refusal with an explicit profileId, batch single routing phase,
-  qualified success and the zero-owner error, the peer's forward margin).
+- **Resolution:** The host's identity lives under the mesh lock (`MeshState.identity`),
+  so the pair no longer exists. The same audit fixed two smaller gaps: a peer answer
+  that both claims a tab and says it cannot tell is now rejected as invalid (it routed
+  a guarded extraction to that peer), and a sequential batch split across profiles
+  starts each item only if its longest wait still fits the batch's remaining budget
+  (`fits_remaining_budget`); an item that does not is reported "Not started", so the
+  host answers inside the client's wait without abandoning work in Chrome. The second
+  gap was inherited from the TypeScript host.
+- **Verification:** `topology_snapshots_never_deadlock_with_routed_requests` stalled
+  after a few hundred operations before the fix (6 of 6 runs in review) and passes
+  with it; `guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled_answers`;
+  `split_sequential_batch_never_starts_an_item_that_cannot_finish_in_its_budget`
+  (sends with the real client wait; fails without the rule because the client times
+  out); `fits_remaining_budget_admits_only_requests_whose_longest_wait_fits`.
+- **Prevention/follow-up:** AGENTS.md rules on host locks and on multi-step budgets.
+  Tests for the #30 behaviours the port lacked or tested vacuously were added
+  alongside (pre-upgrade peer fallback with a peer that does not know the probe,
+  guarded wait-all past the grace, probe refusal with an explicit profileId, batch
+  single routing phase, qualified success and the zero-owner error, the peer's
+  forward margin).
 - **Reusable learning:** Porting single-threaded event-loop code to a multi-threaded
-  runtime turns every pair of shared-state reads into a lock-order question; copy
-  out of one lock before taking another. Test a deadlock from outside the runtime.
-- **References:** `rust/native_host.rs`, `rust/chrome_wait.rs` (`cap_chrome_wait`),
+  runtime turns every pair of shared-state reads into a lock-order question; prefer
+  one lock for state that is read together. Test a deadlock from outside the runtime.
+  Never shorten a wait for a request already sent; decide before sending it.
+- **References:** `rust/native_host.rs`, `rust/chrome_wait.rs` (`fits_remaining_budget`),
   `tests/native_host_tests.rs`, `tests/chrome_wait_tests.rs`,
   `docs/leanings/2026-12-16-multi-profile-routing-probes-and-guarded-lock.md`.

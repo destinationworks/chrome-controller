@@ -1044,6 +1044,16 @@ async fn topology_snapshots_never_deadlock_with_routed_requests() {
 
     // identity -> mesh, in a tight loop on a plain OS thread.
     let stop = Arc::new(AtomicBool::new(false));
+    // Stops both helper threads however this test ends, a failed assertion included.
+    struct StopOnDrop(Vec<Arc<AtomicBool>>);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            for flag in &self.0 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    let _stop_helpers = StopOnDrop(vec![Arc::clone(&stop), Arc::clone(&finished)]);
     let snapshots = {
         let handle = handle.clone();
         let stop = Arc::clone(&stop);
@@ -2571,7 +2581,15 @@ async fn guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled
         let busy = tokio::spawn(async move {
             compat_ipc(&sock_c, json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 5, "selector": "#k", "profileId": "prof_lead" })).await
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Wait until the first extraction is inside its guarded page action.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !log.lock().unwrap().iter().any(|a| a == "evaluateOnPage") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "guarded action never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let before = log.lock().unwrap().len();
         let r = compat_ipc(
             &sock,
@@ -2949,38 +2967,28 @@ async fn guarded_routing_reports_qualified_success_and_a_clean_zero_owner_failur
     task.abort();
 }
 
-static SPLIT_BATCH_CLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// A sequential batch split across profiles has one budget for all its items. A local
-/// item late in the sequence must not wait its full ordinary Chrome round trip past
-/// that budget, or the client gives up while the host is still running items.
+/// A sequential batch split across profiles has one time budget for all its items.
+/// An item whose longest wait no longer fits is reported as not started; it is
+/// never sent and then abandoned while Chrome may still be running it, and the
+/// batch answers inside the client's wait.
 #[cfg(unix)]
 #[tokio::test]
-async fn split_sequential_batch_caps_late_local_items_at_the_remaining_budget() {
+async fn split_sequential_batch_never_starts_an_item_that_cannot_finish_in_its_budget() {
     let _g = ENV_LOCK.lock().await;
-    SPLIT_BATCH_CLICKS.store(0, Ordering::SeqCst);
     let tmp = TempDir::new().unwrap();
-    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "split-batch.sock", |m| {
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "split-batch.sock", |m| {
         let id = m["id"].clone();
         match m["action"].as_str().unwrap_or("") {
             "hasTab" => Some((
                 0,
                 json!({ "id": id, "result": { "exists": m["tabId"] == 10 } }),
             )),
-            "clickSelector" => {
-                let n = SPLIT_BATCH_CLICKS.fetch_add(1, Ordering::SeqCst);
-                let echo = m.get("requestTimeoutMs").cloned().unwrap_or(Value::Null);
-                let delay = if n == 0 { 10_500 } else { 0 };
-                Some((
-                    delay,
-                    json!({ "id": id, "result": { "success": true, "requestTimeoutMs": echo } }),
-                ))
-            }
+            "clickSelector" => Some((10_500, json!({ "id": id, "result": { "success": true } }))),
             _ => Some((0, json!({ "id": id, "error": "unexpected" }))),
         }
     })
     .await;
-    let _seen = register_fake_peer(
+    let seen = register_fake_peer(
         &sock,
         "prof_peer",
         Arc::new(|a: &str, p: &Value| match a {
@@ -2993,36 +3001,56 @@ async fn split_sequential_batch_caps_late_local_items_at_the_remaining_budget() 
         }),
     )
     .await;
-    let r = compat_ipc(
-        &sock,
-        json!({ "id": 1, "action": "batch", "mode": "sequential", "actions": [
-            { "action": "clickSelector", "tabId": 10, "selector": "#a" },
-            { "action": "clickSelector", "tabId": 20, "selector": "#b" },
-            { "action": "clickSelector", "tabId": 10, "selector": "#c" }
-        ] }),
-    )
-    .await;
+    let batch = json!({ "id": 1, "action": "batch", "mode": "sequential", "stopOnError": false, "actions": [
+        { "action": "clickSelector", "tabId": 10, "selector": "#a" },
+        { "action": "clickSelector", "tabId": 20, "selector": "#b" },
+        { "action": "clickSelector", "tabId": 10, "selector": "#c" },
+        { "action": "clickSelector", "tabId": 10, "selector": "#d" }
+    ] });
+    // Wait exactly as long as a real client would for this request.
+    let client_wait =
+        chrome_controller::chrome_wait::ipc_client_timeout_ms("batch", batch.as_object().unwrap());
+    let started = std::time::Instant::now();
+    let r = Value::Object(
+        send_ipc_request_with_config(&sock, &batch, client_wait, compat_client_cfg(), None)
+            .await
+            .expect("the host must answer inside the client's wait"),
+    );
+    assert!(started.elapsed() < Duration::from_millis(client_wait));
     assert_eq!(r["success"], json!(true), "{r}");
     let results = r["result"]["results"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    assert_eq!(results.len(), 3, "{r}");
-    // Over 21 s of a 34 s batch budget are spent before the third item, so its
-    // Chrome wait is capped below an ordinary 15 s round trip.
-    let capped = results[2]["result"]["requestTimeoutMs"].as_u64();
-    assert!(
-        capped.is_some_and(
-            |ms| (1..chrome_controller::chrome_wait::DEFAULT_CHROME_WAIT_MS).contains(&ms)
-        ),
-        "third item's Chrome wait was not capped: {}",
-        results[2]
+    assert_eq!(results.len(), 4, "{r}");
+    assert_eq!(results[0]["success"], json!(true), "{}", results[0]);
+    assert_eq!(results[1]["success"], json!(true), "{}", results[1]);
+    // Over 21 s of the 35 s budget are spent: a fresh 15 s Chrome wait no longer fits.
+    for late in &results[2..] {
+        assert_eq!(late["success"], json!(false), "{late}");
+        assert!(
+            late["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("Not started:"),
+            "{late}"
+        );
+    }
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|a| *a == "clickSelector")
+            .count(),
+        1,
+        "an item that did not fit was still sent to Chrome"
     );
-    // The first item had the whole budget left and keeps its ordinary wait.
-    assert!(
-        results[0]["result"]["requestTimeoutMs"].is_null(),
-        "{}",
-        results[0]
+    assert_eq!(
+        peer_actions(&seen)
+            .iter()
+            .filter(|a| *a == "clickSelector")
+            .count(),
+        1
     );
     h.close();
     task.abort();

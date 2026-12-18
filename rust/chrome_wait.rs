@@ -338,29 +338,28 @@ pub fn chrome_wait_ms(action: &str, params: &Map<String, Value>) -> Result<u64, 
     Ok(bounded as u64)
 }
 
-/// The request to send when only `remaining_ms` of the caller's budget is left:
-/// `requestTimeoutMs` lowered to `remaining_ms` when the host would otherwise wait
-/// longer for Chrome. A routed request that runs several Chrome round trips in a
-/// row (a sequential batch split across profiles) uses it so its later items end
-/// inside the client's wait. `None` leaves the request unchanged: guarded and
-/// host-local actions keep their own budgets, and an invalid wait is left for
-/// [`chrome_wait_ms`] to refuse.
-pub fn cap_chrome_wait(
+/// Whether a request may still start with `remaining_ms` of its caller's budget
+/// left: the host's longest wait for it, its own Chrome wait here or the forward
+/// wait when another host runs it, must fit. A routed request that runs several
+/// round trips in a row (a sequential batch split across profiles) checks each
+/// before starting it, so it never abandons a page action that is still running
+/// in Chrome and still answers inside the client's wait. A request with an
+/// invalid wait fits: the host refuses it at once.
+pub fn fits_remaining_budget(
     action: &str,
     params: &Map<String, Value>,
     remaining_ms: u64,
-) -> Option<Map<String, Value>> {
-    if is_guarded_action(action) || is_host_local_action(action) {
-        return None;
-    }
-    let own = chrome_wait_ms(action, params).ok()?;
-    let cap = remaining_ms.max(1);
-    if cap >= own {
-        return None;
-    }
-    let mut capped = params.clone();
-    capped.insert("requestTimeoutMs".to_string(), Value::from(cap));
-    Some(capped)
+    forwarded: bool,
+) -> bool {
+    let longest = if forwarded {
+        peer_forward_timeout_ms(action, params)
+    } else {
+        match chrome_wait_ms(action, params) {
+            Ok(ms) => ms,
+            Err(_) => return true,
+        }
+    };
+    longest <= remaining_ms
 }
 
 /// Stamps `requestTimeoutMs` onto actions that have work of their own so the
