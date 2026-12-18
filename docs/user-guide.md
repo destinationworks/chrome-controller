@@ -339,6 +339,15 @@ tab); routing stops early only on a focused profile. A batch routes all its tab
 and createTab items in one routing phase. Ownership probes left running after an
 early exit answer only ids and flags, so they never hold a guarded action off.
 
+A batch whose items run on different profiles has one time budget. Each item starts
+only if its longest possible wait still fits what is left (its Chrome wait here, or
+the forward wait on another profile). An item that does not fit is reported as
+`Not started: this item may need N ms but only M ms of the batch's time budget is
+left`; nothing is sent for it, and the batch still answers inside the client's wait.
+Send such items again as a new request. Batches whose items' worst cases exceed the
+120 s cap (long animated typing or video across profiles) can therefore report late
+items as not started even when they would have finished in time; split them.
+
 Pass `profileId` (reported by `chrome_query_tabs` and `chrome_create_tab`) whenever
 more than one profile is connected: the request then goes straight to that profile
 with no probing. secure-clipboard-mcp's browser tools accept it as `profile_id`.

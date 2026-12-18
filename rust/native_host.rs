@@ -2,9 +2,9 @@
 //! guarded secret extraction/injection, and browser output quarantine.
 
 use crate::chrome_wait::{
-    chrome_wait_ms, peer_forward_timeout_ms, routed_request_budget_ms, HOST_LOCAL_WAIT_MS,
-    PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS, ROUTING_COLLISION_GRACE_MS,
-    ROUTING_PROBE_WAIT_MS,
+    chrome_wait_ms, fits_remaining_budget, longest_wait_ms, peer_forward_timeout_ms,
+    routed_request_budget_ms, HOST_LOCAL_WAIT_MS, PEER_FORWARD_MARGIN_MS, PROFILE_PROBE_WAIT_MS,
+    ROUTING_COLLISION_GRACE_MS, ROUTING_PROBE_WAIT_MS,
 };
 use crate::constants::{
     is_allowed_batch_action, is_allowed_batch_cdp_method, is_tab_targeted_action,
@@ -215,6 +215,9 @@ struct HostIdentity {
 }
 
 struct MeshState {
+    /// This host's own profile identity. It lives under the mesh lock so that no
+    /// path can hold an identity lock and a mesh lock in opposite orders.
+    identity: HostIdentity,
     role: HostRole,
     peers: HashMap<u64, PeerConnection>,
     peer_conn_seq: u64,
@@ -241,7 +244,6 @@ struct HostInner {
     pending_requests: Mutex<HashMap<u64, PendingRequestEntry>>,
     request_id_counter: AtomicU64,
     peer_request_id_counter: AtomicU64,
-    identity: Mutex<HostIdentity>,
     guard_state: Mutex<GuardState>,
     mesh: Mutex<MeshState>,
     pqc_server_cfg: Mutex<Option<PqcServerConfig>>,
@@ -359,14 +361,14 @@ where
         pending_requests: Mutex::new(HashMap::new()),
         request_id_counter: AtomicU64::new(1),
         peer_request_id_counter: AtomicU64::new(1),
-        identity: Mutex::new(HostIdentity {
-            profile_id,
-            extension_id,
-            chrome_connected: true,
-            last_chrome_message_at: None,
-        }),
         guard_state: Mutex::new(GuardState::default()),
         mesh: Mutex::new(MeshState {
+            identity: HostIdentity {
+                profile_id,
+                extension_id,
+                chrome_connected: true,
+                last_chrome_message_at: None,
+            },
             role: HostRole::Starting,
             peers: HashMap::new(),
             peer_conn_seq: 1,
@@ -551,7 +553,8 @@ impl HostInner {
     fn handle_message_from_chrome(&self, mut msg: Map<String, Value>) {
         let now = now_ms();
         {
-            let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mut mesh_guard.identity;
             id.last_chrome_message_at = Some(now);
         }
         if let Some(id_val) = msg.get("id").and_then(|v| v.as_u64()) {
@@ -598,49 +601,48 @@ impl HostInner {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
-            let (new_pid, new_ext) = {
-                let mut id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            // Update the identity and find peers it now collides with in one
+            // critical section, so a peer registering meanwhile is either seen
+            // here or refused by `accept_peer_registration`.
+            let (new_pid, new_ext, conflicts, leader_writer) = {
+                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(ref pid) = requested_profile {
-                    id.profile_id = pid.clone();
+                    mesh.identity.profile_id = pid.clone();
                 }
                 if let Some(ref ext) = requested_ext {
-                    id.extension_id = Some(ext.clone());
+                    mesh.identity.extension_id = Some(ext.clone());
                 }
-                (id.profile_id.clone(), id.extension_id.clone())
-            };
-
-            if let Some(ref pid) = requested_profile {
-                let (role, conflict_ids) = {
-                    let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                    let conflicts: Vec<u64> = if mesh.role != HostRole::Peer {
+                let new_pid = mesh.identity.profile_id.clone();
+                let conflict_ids: Vec<u64> =
+                    if requested_profile.is_some() && mesh.role != HostRole::Peer {
                         mesh.peers
                             .values()
-                            .filter(|p| p.profile_id == *pid)
+                            .filter(|p| p.profile_id == new_pid)
                             .map(|p| p.conn_id)
                             .collect()
                     } else {
                         Vec::new()
                     };
-                    (mesh.role, conflicts)
-                };
-                if role != HostRole::Peer {
-                    for cid in conflict_ids {
-                        self.close_peer(
-                            cid,
-                            &format!("Peer {pid} conflicts with leader profileId"),
-                        );
-                    }
-                }
-            }
-
-            let leader_writer = {
-                let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                if mesh.role == HostRole::Peer {
+                let conflicts = remove_peers(&mut mesh, conflict_ids);
+                let leader_writer = if mesh.role == HostRole::Peer {
                     mesh.leader_writer.clone()
                 } else {
                     None
-                }
+                };
+                (
+                    new_pid,
+                    mesh.identity.extension_id.clone(),
+                    conflicts,
+                    leader_writer,
+                )
             };
+            for peer in conflicts {
+                finish_closed_peer(
+                    peer,
+                    &format!("Peer {new_pid} conflicts with leader profileId"),
+                );
+            }
+
             if let Some(writer) = leader_writer {
                 writer.send(json!({
                     "type": "peerUpdate",
@@ -1055,7 +1057,11 @@ impl HostInner {
 
     fn liveness_snapshot(&self) -> Value {
         let now = now_ms();
-        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        let (chrome_connected, last_chrome_message_at) = {
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
+            (id.chrome_connected, id.last_chrome_message_at)
+        };
         let pending_count = self
             .pending_requests
             .lock()
@@ -1067,8 +1073,8 @@ impl HostInner {
             "pid": std::process::id(),
             "startedAt": self.started_at_ms,
             "uptimeMs": now.saturating_sub(self.started_at_ms),
-            "chromeConnected": id.chrome_connected,
-            "lastChromeMessageAt": id.last_chrome_message_at,
+            "chromeConnected": chrome_connected,
+            "lastChromeMessageAt": last_chrome_message_at,
             "pendingRequests": pending_count,
             "sensitiveExtractionInProgress": g.sensitive_extraction_in_progress,
             "browserOutputQuarantined": g.browser_output_quarantined,
@@ -1076,13 +1082,15 @@ impl HostInner {
     }
 
     fn host_topology_snapshot(&self) -> Value {
-        let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        // One mesh lock for identity, role and peers: a consistent snapshot.
         let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+        let profile_id = mesh.identity.profile_id.clone();
+        let extension_id = mesh.identity.extension_id.clone();
         let mut profiles = vec![json!({
-            "profileId": id.profile_id,
+            "profileId": profile_id,
             "role": if mesh.role == HostRole::Peer { "peer" } else { "leader" },
             "pid": std::process::id(),
-            "extensionId": id.extension_id,
+            "extensionId": extension_id,
             "startedAt": self.started_at_ms,
         })];
         for peer in mesh.peers.values() {
@@ -1096,19 +1104,16 @@ impl HostInner {
         }
         json!({
             "role": mesh.role.as_str(),
-            "profileId": id.profile_id,
-            "extensionId": id.extension_id,
+            "profileId": profile_id,
+            "extensionId": extension_id,
             "peerCount": mesh.peers.len(),
             "profiles": profiles,
         })
     }
 
     fn get_all_targets(&self) -> Vec<TargetRef> {
-        let local_id = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-            id.profile_id.clone()
-        };
         let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+        let local_id = mesh.identity.profile_id.clone();
         let mut targets = Vec::with_capacity(1 + mesh.peers.len());
         targets.push(TargetRef::Local {
             profile_id: local_id,
@@ -1316,20 +1321,20 @@ impl HostInner {
     ) -> Map<String, Value> {
         let mut fallback = match target {
             TargetRef::Local { profile_id } => {
-                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-                let role = {
+                let (extension_id, role) = {
                     let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                    if mesh.role == HostRole::Peer {
+                    let role = if mesh.role == HostRole::Peer {
                         "peer"
                     } else {
                         "leader"
-                    }
+                    };
+                    (mesh.identity.extension_id.clone(), role)
                 };
                 json!({
                     "profileId": profile_id,
                     "role": role,
                     "pid": std::process::id(),
-                    "extensionId": id.extension_id,
+                    "extensionId": extension_id,
                 })
             }
             TargetRef::Peer { profile_id, .. } => {
@@ -1517,7 +1522,8 @@ impl HostInner {
             }
         }
         let local_pid = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             id.profile_id.clone()
         };
         let started = std::time::Instant::now();
@@ -2116,27 +2122,34 @@ impl HostInner {
             let mut results = Vec::new();
             let mut all_ok = true;
             for (idx, item) in normalized.iter().enumerate() {
+                let rem = overall.saturating_sub(started.elapsed().as_millis() as u64);
+                let admit =
+                    |forwarded: bool| admit_batch_item(&item.action, &item.params, rem, forwarded);
                 let outcome = match &item_targets[idx] {
-                    Some(pre) => {
-                        let rem = overall
-                            .saturating_sub(started.elapsed().as_millis() as u64)
-                            .max(1);
-                        self.invoke_on_target(pre, &item.action, &item.params, Some(rem))
+                    Some(pre) => match admit(matches!(pre, TargetRef::Peer { .. })) {
+                        Err(not_started) => Err(not_started),
+                        Ok(()) => self
+                            .invoke_on_target(pre, &item.action, &item.params, Some(rem.max(1)))
                             .await
-                            .map(|r| annotate_tab_result(&item.action, r, pre.profile_id()))
-                    }
+                            .map(|r| annotate_tab_result(&item.action, r, pre.profile_id())),
+                    },
                     None => {
-                        if let Some(Err(msg)) = create_cache.get(&idx) {
+                        let cached_err = create_cache
+                            .get(&idx)
+                            .and_then(|res| res.as_ref().err())
+                            .or_else(|| {
+                                extract_tab_id(&item.params)
+                                    .filter(|&id| id > 0)
+                                    .and_then(|tid| tab_cache.get(&(tid as u64)))
+                                    .and_then(|res| res.as_ref().err())
+                            });
+                        if let Some(msg) = cached_err {
                             Err(msg.clone())
-                        } else if let Some(tid) = extract_tab_id(&item.params).filter(|&id| id > 0)
-                        {
-                            if let Some(Err(msg)) = tab_cache.get(&(tid as u64)) {
-                                Err(msg.clone())
-                            } else {
-                                self.route_ipc_action(&item.action, &item.params).await
-                            }
                         } else {
-                            self.route_ipc_action(&item.action, &item.params).await
+                            match admit(true) {
+                                Ok(()) => self.route_ipc_action(&item.action, &item.params).await,
+                                Err(not_started) => Err(not_started),
+                            }
                         }
                     }
                 };
@@ -2181,25 +2194,45 @@ impl HostInner {
                         .and_then(|res| res.as_ref().err())
                         .cloned();
                     async move {
+                        // Parallel items start together, after routing: each starts
+                        // only if its longest wait fits what routing left of the budget.
+                        let rem = overall.saturating_sub(started.elapsed().as_millis() as u64);
                         let outcome = match pre {
                             Some(target) => {
-                                let rem = overall
-                                    .saturating_sub(started.elapsed().as_millis() as u64)
-                                    .max(1);
-                                this.invoke_on_target(
-                                    &target,
+                                match admit_batch_item(
                                     &item.action,
                                     &item.params,
-                                    Some(rem),
-                                )
-                                .await
-                                .map(|r| annotate_tab_result(&item.action, r, target.profile_id()))
+                                    rem,
+                                    matches!(target, TargetRef::Peer { .. }),
+                                ) {
+                                    Err(not_started) => Err(not_started),
+                                    Ok(()) => this
+                                        .invoke_on_target(
+                                            &target,
+                                            &item.action,
+                                            &item.params,
+                                            Some(rem.max(1)),
+                                        )
+                                        .await
+                                        .map(|r| {
+                                            annotate_tab_result(
+                                                &item.action,
+                                                r,
+                                                target.profile_id(),
+                                            )
+                                        }),
+                                }
                             }
                             None => {
                                 if let Some(err) = create_err.or(tab_err) {
                                     Err(err)
                                 } else {
-                                    this.route_ipc_action(&item.action, &item.params).await
+                                    match admit_batch_item(&item.action, &item.params, rem, true) {
+                                        Ok(()) => {
+                                            this.route_ipc_action(&item.action, &item.params).await
+                                        }
+                                        Err(not_started) => Err(not_started),
+                                    }
                                 }
                             }
                         };
@@ -2269,8 +2302,7 @@ impl HostInner {
 
             let (peer_count, local_profile_id) = {
                 let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-                (mesh.peers.len(), id.profile_id.clone())
+                (mesh.peers.len(), mesh.identity.profile_id.clone())
             };
             if peer_count == 0 {
                 let res = self
@@ -2518,14 +2550,8 @@ impl HostInner {
             let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
             mesh.peers.remove(&conn_id)
         };
-        let Some(mut peer) = removed else {
-            return;
-        };
-        for (_, tx) in peer.pending.drain() {
-            let _ = tx.send(Err(reason.to_string()));
-        }
-        if let Some(abort_tx) = peer.abort_tx.take() {
-            let _ = abort_tx.send(());
+        if let Some(peer) = removed {
+            finish_closed_peer(peer, reason);
         }
     }
 
@@ -2548,34 +2574,6 @@ impl HostInner {
             return None;
         };
 
-        let leader_pid = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-            id.profile_id.clone()
-        };
-        if requested_pid == leader_pid {
-            writer.send(json!({
-                "type": "peerRejected",
-                "success": false,
-                "error": "Peer profileId conflicts with leader profileId",
-            }));
-            return None;
-        }
-
-        let conflict_ids: Vec<u64> = {
-            let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-            mesh.peers
-                .values()
-                .filter(|p| p.profile_id == requested_pid)
-                .map(|p| p.conn_id)
-                .collect()
-        };
-        for cid in conflict_ids {
-            self.close_peer(
-                cid,
-                &format!("Peer {requested_pid} replaced by a newer connection"),
-            );
-        }
-
         let pid = req
             .get("pid")
             .and_then(Value::as_u64)
@@ -2588,25 +2586,56 @@ impl HostInner {
             .map(|s| s.to_string());
         let started_at = finite_number_or_default(req.get("startedAt"), now_ms() as f64) as u64;
 
-        let conn_id = {
+        // Compare with the leader's identity, find the peers this one replaces and
+        // insert it in one critical section, so a concurrent `hello` that changes
+        // the leader's profile cannot slip between the check and the insert.
+        let registered = {
             let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-            let cid = mesh.peer_conn_seq;
-            mesh.peer_conn_seq += 1;
-            mesh.peers.insert(
-                cid,
-                PeerConnection {
-                    conn_id: cid,
-                    profile_id: requested_pid.to_string(),
-                    pid,
-                    extension_id,
-                    started_at,
-                    writer: writer.clone(),
-                    abort_tx,
-                    pending: HashMap::new(),
-                },
-            );
-            cid
+            let leader_pid = mesh.identity.profile_id.clone();
+            if requested_pid == leader_pid {
+                None
+            } else {
+                let replaced_ids: Vec<u64> = mesh
+                    .peers
+                    .values()
+                    .filter(|p| p.profile_id == requested_pid)
+                    .map(|p| p.conn_id)
+                    .collect();
+                // Removed before the new one is inserted: never two connections
+                // for one profile in the mesh, even for an instant.
+                let replaced = remove_peers(&mut mesh, replaced_ids);
+                let cid = mesh.peer_conn_seq;
+                mesh.peer_conn_seq += 1;
+                mesh.peers.insert(
+                    cid,
+                    PeerConnection {
+                        conn_id: cid,
+                        profile_id: requested_pid.to_string(),
+                        pid,
+                        extension_id,
+                        started_at,
+                        writer: writer.clone(),
+                        abort_tx,
+                        pending: HashMap::new(),
+                    },
+                );
+                Some((cid, leader_pid, replaced))
+            }
         };
+        let Some((conn_id, leader_pid, replaced)) = registered else {
+            writer.send(json!({
+                "type": "peerRejected",
+                "success": false,
+                "error": "Peer profileId conflicts with leader profileId",
+            }));
+            return None;
+        };
+        for peer in replaced {
+            finish_closed_peer(
+                peer,
+                &format!("Peer {requested_pid} replaced by a newer connection"),
+            );
+        }
 
         writer.send(json!({
             "type": "peerRegistered",
@@ -2619,61 +2648,69 @@ impl HostInner {
     fn handle_peer_control_frame(&self, conn_id: u64, frame: &Map<String, Value>) {
         let ftype = frame.get("type").and_then(Value::as_str).unwrap_or("");
         if ftype == "peerUpdate" {
-            if let Some(new_pid) = frame
+            let new_pid = frame
                 .get("profileId")
                 .and_then(Value::as_str)
                 .filter(|s| is_valid_profile_id(s))
-            {
-                let leader_pid = {
-                    let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-                    id.profile_id.clone()
-                };
-                if new_pid == leader_pid {
-                    let writer = {
-                        let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                        mesh.peers.get(&conn_id).map(|p| p.writer.clone())
-                    };
-                    if let Some(w) = writer {
-                        w.send(json!({
-                            "type": "peerRejected",
-                            "success": false,
-                            "error": "Peer profileId conflicts with leader profileId",
-                        }));
-                    }
-                    self.close_peer(
-                        conn_id,
-                        &format!("Peer {new_pid} conflicts with leader profileId"),
-                    );
-                    return;
-                }
-                let dup_ids: Vec<u64> = {
-                    let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                    mesh.peers
-                        .values()
-                        .filter(|p| p.conn_id != conn_id && p.profile_id == new_pid)
-                        .map(|p| p.conn_id)
-                        .collect()
-                };
-                for cid in dup_ids {
-                    self.close_peer(
-                        cid,
-                        &format!("Peer {new_pid} replaced by updated connection"),
-                    );
-                }
-                let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(peer) = mesh.peers.get_mut(&conn_id) {
-                    peer.profile_id = new_pid.to_string();
-                }
-            }
-            if let Some(ext) = frame
+                .map(|s| s.to_string());
+            let new_ext = frame
                 .get("extensionId")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-            {
+                .map(|s| s.to_string());
+            // Check against the leader, drop duplicates and rename in one critical
+            // section, so no registration or `hello` can interleave and leave two
+            // connections with one profile id.
+            let (rejected, replaced) = {
                 let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(peer) = mesh.peers.get_mut(&conn_id) {
-                    peer.extension_id = Some(ext.to_string());
+                match new_pid.as_deref() {
+                    Some(pid) if pid == mesh.identity.profile_id => {
+                        let writer = mesh.peers.get(&conn_id).map(|p| p.writer.clone());
+                        let this_peer = mesh.peers.remove(&conn_id);
+                        (Some((writer, this_peer)), Vec::new())
+                    }
+                    Some(pid) => {
+                        let dup_ids: Vec<u64> = mesh
+                            .peers
+                            .values()
+                            .filter(|p| p.conn_id != conn_id && p.profile_id == pid)
+                            .map(|p| p.conn_id)
+                            .collect();
+                        let replaced = remove_peers(&mut mesh, dup_ids);
+                        if let Some(peer) = mesh.peers.get_mut(&conn_id) {
+                            peer.profile_id = pid.to_string();
+                            if let Some(ref ext) = new_ext {
+                                peer.extension_id = Some(ext.clone());
+                            }
+                        }
+                        (None, replaced)
+                    }
+                    None => {
+                        if let (Some(ext), Some(peer)) = (&new_ext, mesh.peers.get_mut(&conn_id)) {
+                            peer.extension_id = Some(ext.clone());
+                        }
+                        (None, Vec::new())
+                    }
                 }
+            };
+            let pid = new_pid.unwrap_or_default();
+            if let Some((writer, this_peer)) = rejected {
+                if let Some(w) = writer {
+                    w.send(json!({
+                        "type": "peerRejected",
+                        "success": false,
+                        "error": "Peer profileId conflicts with leader profileId",
+                    }));
+                }
+                if let Some(peer) = this_peer {
+                    finish_closed_peer(
+                        peer,
+                        &format!("Peer {pid} conflicts with leader profileId"),
+                    );
+                }
+            }
+            for peer in replaced {
+                finish_closed_peer(peer, &format!("Peer {pid} replaced by updated connection"));
             }
             return;
         }
@@ -2960,7 +2997,8 @@ impl HostInner {
             let mut line_reader = IncrementalLineReader::new(MAX_IPC_LINE_BYTES);
 
             let (sent_pid, sent_ext) = {
-                let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+                let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
                 (id.profile_id.clone(), id.extension_id.clone())
             };
             let reg_payload = json!({
@@ -3131,7 +3169,8 @@ impl HostInner {
         spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto);
 
         let (cur_pid, cur_ext) = {
-            let id = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+            let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            let id = &mesh_guard.identity;
             (id.profile_id.clone(), id.extension_id.clone())
         };
         if cur_pid != sent_pid || cur_ext != sent_ext {
@@ -3611,6 +3650,47 @@ struct TabProbeOutcome {
     reason: Option<String>,
 }
 
+/// Fails a peer's pending requests and drops its connection. Callers remove the
+/// peer from `mesh` first, inside the critical section that decided to close it,
+/// and call this after releasing the lock.
+fn finish_closed_peer(mut peer: PeerConnection, reason: &str) {
+    for (_, tx) in peer.pending.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
+    if let Some(abort_tx) = peer.abort_tx.take() {
+        let _ = abort_tx.send(());
+    }
+}
+
+/// Removes the peers with these connection ids from the mesh while its lock is held.
+fn remove_peers(mesh: &mut MeshState, conn_ids: Vec<u64>) -> Vec<PeerConnection> {
+    conn_ids
+        .into_iter()
+        .filter_map(|cid| mesh.peers.remove(&cid))
+        .collect()
+}
+
+/// Admits one item of a batch split across profiles only if its longest wait still
+/// fits what is left of the batch's budget. An item that does not fit is reported,
+/// never started and then abandoned while Chrome may still be running it.
+fn admit_batch_item(
+    action: &str,
+    params: &Map<String, Value>,
+    remaining_ms: u64,
+    forwarded: bool,
+) -> Result<(), String> {
+    if fits_remaining_budget(action, params, remaining_ms, forwarded) {
+        return Ok(());
+    }
+    let needed = longest_wait_ms(action, params, forwarded).unwrap_or_default();
+    Err(format!(
+        "Not started: this item may need {needed} ms but only {remaining_ms} ms of the batch's time budget is left; send it in a new request, or raise the batch's requestTimeoutMs if one is set"
+    ))
+}
+
+/// A peer's answer to the guarded ownership probe. `None` for anything that is not
+/// a well-formed answer, including one that both claims the tab and says it cannot
+/// tell: such a peer is not trusted to own the tab.
 fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
     let obj = value.as_object()?;
     let exists = obj.get("exists").and_then(Value::as_bool)?;
@@ -3618,6 +3698,9 @@ fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
         None => false,
         Some(v) => v.as_bool()?,
     };
+    if exists && indeterminate {
+        return None;
+    }
     let reason = match obj.get("reason") {
         None => None,
         Some(v) => Some(v.as_str()?.to_string()),

@@ -45,6 +45,15 @@ The controller supports two operational modes:
    secure-clipboard-mcp). An ownership probe refused by a profile's own output lock is
    not evidence the tab is absent there.
 
+   In `rust/native_host.rs` never hold two of the host's `std::sync::Mutex` guards at
+   once where another path may take them in the other order. The host's own identity
+   lives in `MeshState` for that reason: an identity lock beside the mesh lock wedged
+   the host (see `docs/leanings/2026-12-18-native-host-identity-mesh-lock-order-deadlock.md`).
+   A request that runs several Chrome round trips under one budget (sequential or
+   parallel batch items across profiles) starts each only if its longest wait still
+   fits (`fits_remaining_budget`); never shorten a wait already sent, which abandons a
+   page action Chrome may still be running.
+
    Shut down the `NativeMessagingHost` async runtime with
    `tokio::runtime::Runtime::shutdown_timeout` so blocked stdio pipe readers do not hang
    SIGTERM exit indefinitely (see

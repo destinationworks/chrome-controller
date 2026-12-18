@@ -330,3 +330,69 @@ fn json_safe_u64_boundary_values() {
     )
     .is_err());
 }
+
+#[test]
+fn fits_remaining_budget_admits_only_requests_whose_longest_wait_fits() {
+    let click = map_from(json!({ "tabId": 1, "selector": "#go" }));
+    // On this host the longest wait is the Chrome wait; forwarded, the peer's.
+    let local = chrome_wait_ms("clickSelector", &click).unwrap();
+    let forwarded = peer_forward_timeout_ms("clickSelector", &click);
+    assert!(local < forwarded);
+    assert!(fits_remaining_budget("clickSelector", &click, local, false));
+    assert!(!fits_remaining_budget(
+        "clickSelector",
+        &click,
+        local - 1,
+        false
+    ));
+    assert!(fits_remaining_budget(
+        "clickSelector",
+        &click,
+        forwarded,
+        true
+    ));
+    assert!(!fits_remaining_budget(
+        "clickSelector",
+        &click,
+        forwarded - 1,
+        true
+    ));
+    assert!(!fits_remaining_budget("clickSelector", &click, 0, false));
+
+    // Work of the action's own counts: a 10 s console window needs 25 s here.
+    let logs = map_from(json!({ "tabId": 1, "timeoutMs": 10_000 }));
+    assert!(!fits_remaining_budget(
+        "getConsoleLogs",
+        &logs,
+        20_000,
+        false
+    ));
+    assert!(fits_remaining_budget(
+        "getConsoleLogs",
+        &logs,
+        25_000,
+        false
+    ));
+
+    // An explicit short wait fits a small budget; an invalid one is left for
+    // the host to refuse at once.
+    let short = map_from(json!({ "tabId": 1, "requestTimeoutMs": 4_000 }));
+    assert!(fits_remaining_budget(
+        "evaluateOnPage",
+        &short,
+        4_000,
+        false
+    ));
+    let invalid = map_from(json!({ "tabId": 1, "requestTimeoutMs": -5 }));
+    assert!(fits_remaining_budget("queryTabs", &invalid, 0, false));
+    assert!(
+        fits_remaining_budget("queryTabs", &invalid, 0, true),
+        "forwarded too: the peer refuses it with its own validation error"
+    );
+    assert_eq!(longest_wait_ms("queryTabs", &invalid, true), None);
+    assert_eq!(longest_wait_ms("clickSelector", &click, false), Some(local));
+    assert_eq!(
+        longest_wait_ms("clickSelector", &click, true),
+        Some(forwarded)
+    );
+}
