@@ -38,6 +38,7 @@ function checkHealth(url) {
     if (
       parsed &&
       typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
       parsed.success === true &&
       typeof parsed.httpPort === 'number' &&
       typeof parsed.wsPort === 'number'
@@ -63,12 +64,13 @@ function isRelayPid(pid) {
 }
 
 function killPort(port) {
+  let signaledCount = 0;
   try {
-    const pids = execFileSync('lsof', ['-ti', `tcp:${port}`], {
+    const pids = execFileSync('lsof', ['-nP', `-tiTCP:${port}`, '-sTCP:LISTEN'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim().split(/\s+/).filter(Boolean);
-    for (const pid of pids) {
+    for (const pid of new Set(pids)) {
       if (!/^\d+$/.test(pid)) continue;
       const num = Number(pid);
       if (!isRelayPid(num)) {
@@ -76,11 +78,13 @@ function killPort(port) {
         continue;
       }
       process.kill(num, 'SIGTERM');
+      signaledCount += 1;
     }
-    if (pids.length > 0) info(`Signaled relay process on port ${port}`);
+    if (signaledCount > 0) info(`Signaled ${signaledCount} relay process(es) on port ${port}`);
   } catch {
     // nothing running
   }
+  return signaledCount;
 }
 
 function newestMtime(dir) {
@@ -97,9 +101,13 @@ function newestMtime(dir) {
 }
 
 function needsRebuild() {
-  const bin = resolveChromeControllerBinary();
+  const override = process.env.CHROME_CONTROLLER_BIN?.trim();
+  const exe = process.platform === 'win32' ? 'chrome-controller.exe' : 'chrome-controller';
+  const bin = override || join(REPO_ROOT, 'target', 'release', exe);
   if (!existsSync(bin)) return true;
-  const binMtime = statSync(bin).mtimeMs;
+  const binStat = statSync(bin);
+  if (!binStat.isFile()) return true;
+  const binMtime = binStat.mtimeMs;
   const cargoMtime = statSync(join(REPO_ROOT, 'Cargo.toml')).mtimeMs;
   const lockPath = join(REPO_ROOT, 'Cargo.lock');
   const lockMtime = existsSync(lockPath) ? statSync(lockPath).mtimeMs : 0;
@@ -122,10 +130,10 @@ async function main() {
     return;
   }
 
-  if (serverRunning) {
-    info('Stopping existing server...');
-    killPort(HTTP_PORT);
-    killPort(WS_PORT);
+  info('Stopping any existing relay server...');
+  const stoppedHttp = killPort(HTTP_PORT);
+  const stoppedWs = killPort(WS_PORT);
+  if (serverRunning || stoppedHttp > 0 || stoppedWs > 0) {
     await new Promise(r => setTimeout(r, 1000));
   }
 
@@ -137,6 +145,12 @@ async function main() {
 
   const bin = resolveChromeControllerBinary();
   info(`Starting relay server on port ${HTTP_PORT}...`);
+  let spawnError = null;
+  let exitInfo = null;
+  let wakeFailure = null;
+  const failurePromise = new Promise((_, reject) => {
+    wakeFailure = reject;
+  });
   const server = spawn(bin, ['relay'], {
     cwd: REPO_ROOT,
     stdio: ['inherit', 'inherit', 'inherit'],
@@ -144,16 +158,38 @@ async function main() {
     detached: false,
   });
 
-  server.on('exit', (code, signal) => {
-    if (code !== 0) {
-      console.error(`[chrome-controller] Server exited with code ${code} signal ${signal}`);
-      process.exit(code ?? 1);
-    }
+  server.once('error', (err) => {
+    spawnError = err;
+    wakeFailure(err);
   });
+
+  server.once('exit', (code, signal) => {
+    exitInfo = { code, signal };
+    wakeFailure(new Error(`exited:${code}:${signal}`));
+  });
+
+  failurePromise.catch(() => {});
 
   info('Waiting for server to become healthy...');
   for (let i = 0; i < 20; i++) {
-    await new Promise(r => setTimeout(r, 500));
+    try {
+      await Promise.race([
+        new Promise((resolve) => setTimeout(resolve, 500)),
+        failurePromise,
+      ]);
+    } catch {
+      // Handled immediately below from spawnError/exitInfo.
+    }
+    if (spawnError) {
+      console.error(`[chrome-controller] Failed to start ${bin}: ${spawnError.message}`);
+      process.exit(1);
+    }
+    if (exitInfo) {
+      console.error(
+        `[chrome-controller] Server exited before becoming healthy (code ${exitInfo.code}, signal ${exitInfo.signal})`,
+      );
+      process.exit(exitInfo.code || 1);
+    }
     const h = checkHealth(`http://127.0.0.1:${HTTP_PORT}/health`);
     if (h) {
       info('Server is healthy!');

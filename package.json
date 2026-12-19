@@ -12,7 +12,6 @@
   "scripts": {
     "build": "cargo build --release --locked && tsc",
     "start": "node scripts/start.js",
-    "start:fresh": "node scripts/start.js",
     "native-host": "node scripts/run-bin.js native-host",
     "install-host": "node scripts/install-native-host.js",
     "generate-icons": "node scripts/generate-icons.js",
@@ -24,7 +23,7 @@
     "mcp": "node scripts/run-bin.js mcp",
     "test": "cargo test --locked && npx tsx --test src/index.test.ts src/index-ipc.test.ts src/store-assets.test.ts src/manifest.test.ts src/content-overlay.test.ts src/secure-extraction.test.ts src/extension-background.test.ts src/store-publish.test.ts src/store-authorize.test.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src 'scripts/store-*.js' --max-warnings 0",
+    "lint": "eslint src scripts 'Chrome Extension' --max-warnings 0",
     "watchdog": "node scripts/run-bin.js watchdog",
     "pqc-setup": "node scripts/run-bin.js pqc-setup",
     "reinstall": "scripts/install.sh"

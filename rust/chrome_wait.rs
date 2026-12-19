@@ -49,6 +49,11 @@ pub const FRAME_CAPTURE_ALLOWANCE_MS: f64 = 1_000.0;
 pub const KEYSTROKE_ALLOWANCE_MS: f64 = 300.0;
 pub const BATCH_ITEM_ALLOWANCE_MS: f64 = 1_000.0;
 
+/// Video recording limits shared with `Chrome Extension/background.js`.
+pub const MAX_VIDEO_FPS: f64 = 30.0;
+pub const MAX_VIDEO_DURATION_S: f64 = 60.0;
+pub const MAX_VIDEO_FRAMES: f64 = 300.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bound {
     Worst,
@@ -60,7 +65,7 @@ fn is_guarded_action(action: &str) -> bool {
 }
 
 fn is_host_local_action(action: &str) -> bool {
-    action == "hostPing"
+    matches!(action, "hostPing" | "hostStatus")
 }
 
 fn work_ms_clamp(ms: f64) -> f64 {
@@ -87,6 +92,21 @@ fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
+/// Parses a non-negative integer string in base 2, 8, or 16 matching JS `Number()` semantics.
+fn parse_js_radix_digits(digits: &str, radix: u32) -> f64 {
+    if digits.is_empty() {
+        return f64::NAN;
+    }
+    let mut acc = 0.0_f64;
+    for b in digits.bytes() {
+        let Some(d) = (b as char).to_digit(radix) else {
+            return f64::NAN;
+        };
+        acc = acc * (radix as f64) + (d as f64);
+    }
+    acc
+}
+
 /// JavaScript `Number(val)` coercion.
 fn js_to_number(val: Option<&Value>) -> f64 {
     match val {
@@ -107,6 +127,32 @@ fn js_to_number(val: Option<&Value>) -> f64 {
                 f64::INFINITY
             } else if trimmed == "-Infinity" {
                 f64::NEG_INFINITY
+            } else if let Some(rest) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                parse_js_radix_digits(rest, 16)
+            } else if let Some(rest) = trimmed
+                .strip_prefix("0b")
+                .or_else(|| trimmed.strip_prefix("0B"))
+            {
+                parse_js_radix_digits(rest, 2)
+            } else if let Some(rest) = trimmed
+                .strip_prefix("0o")
+                .or_else(|| trimmed.strip_prefix("0O"))
+            {
+                parse_js_radix_digits(rest, 8)
+            } else if trimmed.eq_ignore_ascii_case("inf")
+                || trimmed.eq_ignore_ascii_case("+inf")
+                || trimmed.eq_ignore_ascii_case("-inf")
+                || trimmed.eq_ignore_ascii_case("infinity")
+                || trimmed.eq_ignore_ascii_case("+infinity")
+                || trimmed.eq_ignore_ascii_case("-infinity")
+                || trimmed.eq_ignore_ascii_case("nan")
+                || trimmed.eq_ignore_ascii_case("+nan")
+                || trimmed.eq_ignore_ascii_case("-nan")
+            {
+                f64::NAN
             } else {
                 trimmed.parse::<f64>().unwrap_or(f64::NAN)
             }
@@ -142,15 +188,6 @@ fn js_to_string(val: Option<&Value>) -> String {
     }
 }
 
-fn number_or_default_after_number(val: Option<&Value>, default: f64) -> f64 {
-    let n = js_to_number(val);
-    if n == 0.0 || n.is_nan() {
-        default
-    } else {
-        n
-    }
-}
-
 fn number_after_truthy_default(val: Option<&Value>, default: f64) -> f64 {
     if is_js_truthy(val) {
         js_to_number(val)
@@ -173,27 +210,72 @@ fn explicit_wait<'a>(action: &str, params: &'a Map<String, Value>) -> Option<&'a
     None
 }
 
+fn validate_capture_video_params(params: &Map<String, Value>) -> Result<(f64, f64, f64), String> {
+    let fps = match params.get("fps") {
+        None | Some(Value::Null) => 5.0,
+        Some(v) => js_to_number(Some(v)),
+    };
+    let duration = match params.get("duration") {
+        None | Some(Value::Null) => 3.0,
+        Some(v) => js_to_number(Some(v)),
+    };
+    if !fps.is_finite() || fps <= 0.0 || fps > MAX_VIDEO_FPS {
+        return Err(format!(
+            "Invalid fps: must be a finite number in (0, {MAX_VIDEO_FPS}]"
+        ));
+    }
+    if !duration.is_finite() || duration <= 0.0 || duration > MAX_VIDEO_DURATION_S {
+        return Err(format!(
+            "Invalid duration: must be a finite number in (0, {MAX_VIDEO_DURATION_S}]"
+        ));
+    }
+    let frames = js_round(duration * fps);
+    if !frames.is_finite() || frames > MAX_VIDEO_FRAMES {
+        return Err(format!(
+            "Invalid captureVideo frame count {frames}: maximum is {MAX_VIDEO_FRAMES}"
+        ));
+    }
+    Ok((fps, duration, frames))
+}
+
+fn validate_action_params(action: &str, params: &Map<String, Value>) -> Result<(), String> {
+    if action == "captureVideo" {
+        let _ = validate_capture_video_params(params)?;
+    } else if action == "batch" {
+        let items = params
+            .get("actions")
+            .filter(|v| is_js_truthy(Some(*v)))
+            .or_else(|| params.get("commands"))
+            .and_then(Value::as_array);
+        if let Some(items) = items {
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    if obj.get("action").and_then(Value::as_str) == Some("captureVideo") {
+                        let _ = validate_capture_video_params(obj)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn work_ms(action: &str, params: &Map<String, Value>, bound: Bound) -> f64 {
     let worst = bound == Bound::Worst;
 
     if action == "captureVideo" {
-        let fps = number_or_default_after_number(params.get("fps"), 5.0);
-        let duration = number_or_default_after_number(params.get("duration"), 3.0);
-        if fps <= 0.0 || fps.is_nan() || duration <= 0.0 || duration.is_nan() {
+        let Ok((fps, _duration, frames)) = validate_capture_video_params(params) else {
             return 0.0;
-        }
-        let frames = js_round(duration * fps);
-        if frames <= 0.0 || frames.is_nan() {
+        };
+        if frames <= 0.0 {
             return 0.0;
-        }
-        if !frames.is_finite() {
-            return f64::INFINITY;
         }
         let interval_ms = work_ms_clamp(js_round(1000.0 / fps));
         return if worst {
             frames * (interval_ms + FRAME_CAPTURE_ALLOWANCE_MS)
         } else {
-            work_ms_clamp((frames - 1.0) * interval_ms)
+            let least_interval_ms = interval_ms.max(1.0);
+            work_ms_clamp((frames - 1.0) * least_interval_ms)
         };
     }
 
@@ -317,16 +399,30 @@ pub fn json_safe_u64(val: &Value) -> Option<u64> {
 /// [`MAX_CHROME_WAIT_MS`]. Fails closed for invalid explicit waits or actions whose
 /// minimum required sleeps already meet or exceed [`MAX_CHROME_WAIT_MS`].
 pub fn chrome_wait_ms(action: &str, params: &Map<String, Value>) -> Result<u64, String> {
+    validate_action_params(action, params)?;
+    let least_ms = work_ms(action, params, Bound::Least);
     if let Some(explicit) = explicit_wait(action, params) {
         let valid = json_safe_u64(explicit).filter(|&v| (1..=MAX_CHROME_WAIT_MS).contains(&v));
-        return valid.ok_or_else(|| {
-            format!(
+        let Some(explicit_ms) = valid else {
+            return Err(format!(
                 "Native Messaging request timeout must be an integer from 1 to {MAX_CHROME_WAIT_MS} milliseconds"
-            )
-        });
+            ));
+        };
+        if least_ms >= MAX_CHROME_WAIT_MS as f64 {
+            return Err(format!(
+                "{action} needs at least {}ms of Chrome time, beyond the {MAX_CHROME_WAIT_MS}ms limit for one request; split it into shorter requests",
+                format_least_ms(least_ms)
+            ));
+        }
+        if (explicit_ms as f64) < least_ms {
+            return Err(format!(
+                "{action} needs at least {}ms of Chrome time, which exceeds the requested {explicit_ms}ms timeout",
+                format_least_ms(least_ms)
+            ));
+        }
+        return Ok(explicit_ms);
     }
 
-    let least_ms = work_ms(action, params, Bound::Least);
     if least_ms >= MAX_CHROME_WAIT_MS as f64 {
         return Err(format!(
             "{action} needs at least {}ms of Chrome time, beyond the {MAX_CHROME_WAIT_MS}ms limit for one request; split it into shorter requests",
@@ -371,6 +467,7 @@ pub fn with_chrome_wait(
     action: &str,
     params: &Map<String, Value>,
 ) -> Result<Map<String, Value>, String> {
+    validate_action_params(action, params)?;
     if explicit_wait(action, params).is_some() {
         let _ = chrome_wait_ms(action, params)?;
         return Ok(params.clone());

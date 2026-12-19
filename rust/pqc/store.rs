@@ -9,11 +9,12 @@ use crate::pqc::policy::{
 use crate::pqc::primitives::{
     encode_hex, parse_safe_u64, random_bytes, HybridSigningKeypair, HybridVerifyingKey,
     SlhDsaRootKeypair, SlhDsaRootVerifyingKey, AEAD_PROFILE_AES256_GCM, CRYPTO_SUITE_CNSA2,
-    CURRENT_PROTOCOL_VERSION, HASH_PROFILE_SHA384, MAX_KEY_FILE_BYTES, MAX_POLICY_FILE_BYTES,
+    CURRENT_PROTOCOL_VERSION, HASH_PROFILE_SHA384, MAX_JS_SAFE_INT, MAX_KEY_FILE_BYTES,
+    MAX_POLICY_FILE_BYTES,
 };
 use crate::pqc::session::{PqcClientConfig, PqcServerConfig};
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +22,63 @@ use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+
+const PQC_STORE_FILES: &[&str] = &[
+    "root-key.json",
+    "root-vk.hex",
+    "policy-manifest.json",
+    "server-auth-key.json",
+    "server-auth-vk.json",
+    "client-auth-key.json",
+    "client-auth-vk.json",
+    "authorized-clients.json",
+];
+
+const PQC_ENV_CONTROLS: &[&str] = &[
+    "CHROME_CONTROLLER_ROOT_VK",
+    "CHROME_CONTROLLER_PEER_AUTH_VK",
+    "CHROME_CONTROLLER_MIN_POLICY_SEQ",
+    "CHROME_CONTROLLER_POLICY_FLOOR_FILE",
+    "CHROME_CONTROLLER_POLICY_MANIFEST",
+    "CHROME_CONTROLLER_CLIENT_KEY_FILE",
+    "CHROME_CONTROLLER_SERVER_KEY_FILE",
+    "CHROME_CONTROLLER_PINNED_CLIENT_VKS",
+];
+
+/// Checks whether `path` exists without following symlinks; fails closed on symlinks or I/O errors.
+pub fn path_present_no_follow(path: &Path) -> Result<bool, PqcError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    format!("Refusing symlink at {}", path.display()),
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!("Cannot inspect {}: {err}", path.display()),
+        )),
+    }
+}
+
+fn has_any_pqc_env_control() -> bool {
+    PQC_ENV_CONTROLS.iter().any(|k| non_empty_env(k).is_some())
+}
+
+fn pqc_dir_has_artifacts(dir: &Path) -> Result<bool, PqcError> {
+    for name in PQC_STORE_FILES {
+        if path_present_no_follow(&dir.join(name))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 #[cfg(unix)]
 pub(crate) fn current_uid() -> u32 {
@@ -68,38 +126,81 @@ pub fn assert_private_dir(dir: &Path) -> Result<(), PqcError> {
     Ok(())
 }
 
-pub fn ensure_private_dir(dir: &Path) -> Result<(), PqcError> {
-    if let Some(parent) = dir.parent() {
-        if parent.file_name().and_then(|n| n.to_str()) == Some(".chrome-controller") {
-            let mut pb = fs::DirBuilder::new();
-            pb.recursive(true);
+fn ensure_single_private_dir(target: &Path, label: &str) -> Result<(), PqcError> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    format!("{label} must be a real directory: {}", target.display()),
+                ));
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
             #[cfg(unix)]
-            pb.mode(0o700);
-            pb.create(parent).map_err(|e| {
+            builder.mode(0o700);
+            builder.create(target).map_err(|e| {
                 PqcError::new(
                     PqcErrorCode::PolicyViolation,
-                    format!("Failed to create base directory {}: {e}", parent.display()),
+                    format!("Failed to create {label} {}: {e}", target.display()),
                 )
             })?;
         }
+        Err(err) => {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Cannot inspect {label} {}: {err}", target.display()),
+            ));
+        }
     }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
     #[cfg(unix)]
-    builder.mode(0o700);
-    builder.create(dir).map_err(|e| {
-        PqcError::new(
-            PqcErrorCode::PolicyViolation,
-            format!("Failed to create PQC directory {}: {e}", dir.display()),
-        )
-    })?;
-    #[cfg(unix)]
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-        PqcError::new(
-            PqcErrorCode::PolicyViolation,
-            format!("Failed to chmod PQC directory {}: {e}", dir.display()),
-        )
-    })?;
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let dir_file = opts.open(target).map_err(|e| {
+            PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Refusing invalid {label} {}: {e}", target.display()),
+            )
+        })?;
+        let fmeta = dir_file.metadata().map_err(|e| {
+            PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Failed stat for {label} {}: {e}", target.display()),
+            )
+        })?;
+        if !fmeta.is_dir() || fmeta.uid() != current_uid() {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!(
+                    "{label} is not a user-owned directory: {}",
+                    target.display()
+                ),
+            ));
+        }
+        // SAFETY: `dir_file.as_raw_fd()` is an open, verified user-owned non-symlink directory fd.
+        let rc = unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Failed to chmod {label} {}: {err}", target.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn ensure_private_dir(dir: &Path) -> Result<(), PqcError> {
+    if let Some(parent) = dir.parent() {
+        if parent.file_name().and_then(|n| n.to_str()) == Some(".chrome-controller") {
+            ensure_single_private_dir(parent, "Chrome Controller base directory")?;
+        }
+    }
+    ensure_single_private_dir(dir, "PQC directory")?;
     assert_private_dir(dir)
 }
 
@@ -153,7 +254,7 @@ pub fn read_bounded_private_file(
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
 
     let file = opts.open(file_path).map_err(|e| {
         PqcError::new(
@@ -174,11 +275,28 @@ pub fn read_bounded_private_file(
         ));
     }
     #[cfg(unix)]
-    if fmeta.uid() != current_uid() {
-        return Err(PqcError::new(
-            PqcErrorCode::PolicyViolation,
-            format!("File {} ownership changed during open", file_path.display()),
-        ));
+    {
+        if fmeta.uid() != current_uid() {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("File {} ownership changed during open", file_path.display()),
+            ));
+        }
+        if require_private_mode && (fmeta.mode() & 0o077) != 0 {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!(
+                    "File {} permissions loosened during open",
+                    file_path.display()
+                ),
+            ));
+        }
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("File {} was replaced during open", file_path.display()),
+            ));
+        }
     }
 
     let mut buf = Zeroizing::new(Vec::with_capacity((fmeta.len() as usize).min(max_bytes)));
@@ -224,7 +342,15 @@ pub fn write_private_file_atomic(file_path: &Path, data: &[u8]) -> Result<(), Pq
 
     let parent = match file_path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
+        _ => {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!(
+                    "Target path {} has no parent directory",
+                    file_path.display()
+                ),
+            ));
+        }
     };
     ensure_private_dir(parent)?;
     let base = file_path
@@ -290,63 +416,44 @@ pub fn write_private_file_atomic(file_path: &Path, data: &[u8]) -> Result<(), Pq
     write_res
 }
 
+fn load_hybrid_signing_key_file(file_path: &Path) -> Result<HybridSigningKeypair, PqcError> {
+    let raw = read_bounded_private_file(file_path, MAX_KEY_FILE_BYTES, true)?;
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!("Key file {} is not valid UTF-8", file_path.display()),
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(text).map_err(|e| {
+        PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!("Failed parsing key file {}: {e}", file_path.display()),
+        )
+    })?;
+    HybridSigningKeypair::from_seed_value(&parsed)
+}
+
 pub fn init_or_load_hybrid_signing_key_file(
     file_path: &Path,
 ) -> Result<HybridSigningKeypair, PqcError> {
-    match fs::symlink_metadata(file_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(PqcError::new(
-                    PqcErrorCode::PolicyViolation,
-                    format!(
-                        "Refusing symlinked or non-regular key file {}",
-                        file_path.display()
-                    ),
-                ));
-            }
-            let raw = read_bounded_private_file(file_path, MAX_KEY_FILE_BYTES, true)?;
-            let text = std::str::from_utf8(&raw).map_err(|_| {
-                PqcError::new(
-                    PqcErrorCode::PolicyViolation,
-                    format!("Key file {} is not valid UTF-8", file_path.display()),
-                )
-            })?;
-            let parsed: Value = serde_json::from_str(text).map_err(|e| {
-                PqcError::new(
-                    PqcErrorCode::PolicyViolation,
-                    format!("Failed parsing key file {}: {e}", file_path.display()),
-                )
-            })?;
-            HybridSigningKeypair::from_seed_value(&parsed)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let kp = HybridSigningKeypair::generate()?;
-            let encoded = Zeroizing::new(
-                serde_json::to_vec(&kp.export_seed_bundle())
-                    .map_err(|e| PqcError::new(PqcErrorCode::Serialization, e.to_string()))?,
-            );
-            write_private_file_atomic(file_path, &encoded)?;
-            Ok(kp)
-        }
-        Err(err) => Err(PqcError::new(
-            PqcErrorCode::PolicyViolation,
-            format!("Failed reading key file {}: {err}", file_path.display()),
-        )),
+    if path_present_no_follow(file_path)? {
+        load_hybrid_signing_key_file(file_path)
+    } else {
+        let kp = HybridSigningKeypair::generate()?;
+        let encoded = Zeroizing::new(
+            serde_json::to_vec(&kp.export_seed_bundle())
+                .map_err(|e| PqcError::new(PqcErrorCode::Serialization, e.to_string()))?,
+        );
+        write_private_file_atomic(file_path, &encoded)?;
+        Ok(kp)
     }
 }
 
 pub(crate) fn parse_persisted_floor_if_exists(
     file_path: &Path,
 ) -> Result<Option<PersistedPolicyFloor>, PqcError> {
-    match fs::symlink_metadata(file_path) {
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                format!("Cannot inspect policy floor {}: {err}", file_path.display()),
-            ));
-        }
+    if !path_present_no_follow(file_path)? {
+        return Ok(None);
     }
     let raw = read_bounded_private_file(file_path, MAX_POLICY_FILE_BYTES, true)?;
     let parsed: Value = serde_json::from_slice(&raw).map_err(|e| {
@@ -365,6 +472,23 @@ pub(crate) fn ratchet_persisted_floor(
     file_path: &Path,
     candidate: &PersistedPolicyFloor,
 ) -> Result<(), PqcError> {
+    if candidate.min_protocol_version == 0
+        || candidate.min_protocol_version > CURRENT_PROTOCOL_VERSION
+    {
+        return Err(PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!(
+                "min_protocol_version {} out of bounds [1, {CURRENT_PROTOCOL_VERSION}]",
+                candidate.min_protocol_version
+            ),
+        ));
+    }
+    if candidate.min_policy_seq == 0 || candidate.min_policy_seq > MAX_JS_SAFE_INT {
+        return Err(PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!("min_policy_seq must be an integer in [1, {MAX_JS_SAFE_INT}]"),
+        ));
+    }
     let lock_path = companion_lock_path(file_path, "floor");
     let _lock = acquire_private_lock(&lock_path, Duration::from_secs(10))?;
     if let Some(prev) = parse_persisted_floor_if_exists(file_path)? {
@@ -408,13 +532,9 @@ pub struct ProvisionedPqcStore {
 }
 
 struct LockFileGuard {
-    path: PathBuf,
-}
-
-impl Drop for LockFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    // Closing the OS file descriptor releases the advisory flock / Windows share-mode lock.
+    // Lock files are intentionally never unlinked so concurrent callers share one inode.
+    _file: File,
 }
 
 fn companion_lock_path(target: &Path, kind: &str) -> PathBuf {
@@ -422,76 +542,212 @@ fn companion_lock_path(target: &Path, kind: &str) -> PathBuf {
     target.with_file_name(format!(".{fname}.{kind}.lock"))
 }
 
-fn try_reap_stale_lock(lock_path: &Path) {
-    let Ok(meta) = fs::symlink_metadata(lock_path) else {
-        return;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return;
-    }
-    let mut is_stale = false;
-    if let Ok(raw) = fs::read_to_string(lock_path) {
-        if let Ok(pid) = raw.trim().parse::<u32>() {
-            if pid > 0 && !crate::watchdog::process_alive(pid) {
-                is_stale = true;
-            }
-        }
-    }
-    if !is_stale {
-        if let Ok(modified) = meta.modified() {
-            if SystemTime::now()
-                .duration_since(modified)
-                .is_ok_and(|age| age > Duration::from_secs(30))
-            {
-                is_stale = true;
-            }
-        }
-    }
-    if is_stale {
-        let _ = fs::remove_file(lock_path);
-    }
-}
-
 fn acquire_private_lock(lock_path: &Path, timeout: Duration) -> Result<LockFileGuard, PqcError> {
-    if let Some(parent) = lock_path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let deadline = Instant::now() + timeout;
-    loop {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        match opts.open(lock_path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                let _ = file.sync_all();
-                return Ok(LockFileGuard {
-                    path: lock_path.to_path_buf(),
-                });
-            }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                try_reap_stale_lock(lock_path);
-                if Instant::now() >= deadline {
-                    return Err(PqcError::new(
-                        PqcErrorCode::PolicyViolation,
-                        format!("Timed out waiting for PQC lock at {}", lock_path.display()),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
+    let parent = match lock_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Lock path {} has no parent directory", lock_path.display()),
+            ));
+        }
+    };
+    ensure_private_dir(parent)?;
+
+    match fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(PqcError::new(
                     PqcErrorCode::PolicyViolation,
-                    format!("Failed locking PQC state at {}: {err}", lock_path.display()),
+                    format!(
+                        "Refusing symlink or non-regular lock file at {}",
+                        lock_path.display()
+                    ),
                 ));
             }
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Cannot inspect lock path {}: {err}", lock_path.display()),
+            ));
+        }
     }
+
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true)
+            .write(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+        let file = opts.open(lock_path).map_err(|e| {
+            PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Failed opening lock file {}: {e}", lock_path.display()),
+            )
+        })?;
+        let fmeta = file.metadata().map_err(|e| {
+            PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("Failed stat on lock file {}: {e}", lock_path.display()),
+            )
+        })?;
+        if !fmeta.is_file() || fmeta.uid() != current_uid() || (fmeta.mode() & 0o077) != 0 {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!(
+                    "Lock file {} failed ownership/permission checks",
+                    lock_path.display()
+                ),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by this process.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(LockFileGuard { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => {
+                    if Instant::now() >= deadline {
+                        return Err(PqcError::new(
+                            PqcErrorCode::PolicyViolation,
+                            format!("Timed out waiting for PQC lock at {}", lock_path.display()),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                _ => {
+                    return Err(PqcError::new(
+                        PqcErrorCode::PolicyViolation,
+                        format!("Failed locking PQC state at {}: {err}", lock_path.display()),
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match fs::symlink_metadata(lock_path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                    return Err(PqcError::new(
+                        PqcErrorCode::PolicyViolation,
+                        format!(
+                            "Refusing symlink or non-regular lock file at {}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                Err(err) if err.kind() != ErrorKind::NotFound => {
+                    return Err(PqcError::new(
+                        PqcErrorCode::PolicyViolation,
+                        format!("Cannot inspect lock path {}: {err}", lock_path.display()),
+                    ));
+                }
+                _ => {}
+            }
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(windows)]
+            opts.share_mode(0);
+            match opts.open(lock_path) {
+                Ok(file) => return Ok(LockFileGuard { _file: file }),
+                Err(err)
+                    if err.raw_os_error() == Some(32) || err.kind() == ErrorKind::WouldBlock =>
+                {
+                    if Instant::now() >= deadline {
+                        return Err(PqcError::new(
+                            PqcErrorCode::PolicyViolation,
+                            format!("Timed out waiting for PQC lock at {}", lock_path.display()),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(err) => {
+                    return Err(PqcError::new(
+                        PqcErrorCode::PolicyViolation,
+                        format!("Failed locking PQC state at {}: {err}", lock_path.display()),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn acquire_private_lock_for_test(
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<File, PqcError> {
+    acquire_private_lock(lock_path, timeout).map(|g| g._file)
+}
+
+fn load_hybrid_verifying_key_file(file_path: &Path) -> Result<HybridVerifyingKey, PqcError> {
+    let raw = read_bounded_private_file(file_path, MAX_KEY_FILE_BYTES, false)?;
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| {
+        PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!("Invalid verifying key file {}: {e}", file_path.display()),
+        )
+    })?;
+    HybridVerifyingKey::from_value(&val)
+}
+
+fn load_pinned_client_vks_from_file(auth_file: &Path) -> Result<Vec<HybridVerifyingKey>, PqcError> {
+    let raw = read_bounded_private_file(auth_file, MAX_POLICY_FILE_BYTES, true)?;
+    let decoded: Value = serde_json::from_slice(&raw).map_err(|_| {
+        PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!(
+                "Invalid or empty authorized-clients.json at {}",
+                auth_file.display()
+            ),
+        )
+    })?;
+    let Some(arr) = decoded.as_array() else {
+        return Err(PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!(
+                "Invalid or empty authorized-clients.json at {}",
+                auth_file.display()
+            ),
+        ));
+    };
+    if arr.is_empty() {
+        return Err(PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!(
+                "Invalid or empty authorized-clients.json at {}",
+                auth_file.display()
+            ),
+        ));
+    }
+    arr.iter().map(HybridVerifyingKey::from_value).collect()
 }
 
 /// Provisions a complete `0700`/`0600` CNSA 2.0 PQC key and signed manifest store in `pqc_dir`
 /// if it does not yet exist; never overwrites an existing store.
+///
+/// The SLH-DSA root signing keypair is kept ephemeral during provisioning and intentionally
+/// not persisted online (`root-key.json`), while `root-vk.hex`, `server-auth-vk.json`,
+/// `client-auth-vk.json`, and `policy-manifest.json` are written. Future root-signed policy
+/// rotation requires re-provisioning or an offline root key.
+///
+/// `authorized-clients.json` is intentionally left unseeded on fresh default stores so
+/// companion/ephemeral clients (e.g., `secure-clipboard-mcp`) continue to work until
+/// operators explicitly pin clients via `pqc-setup authorize-client` (which automatically
+/// retains the local `client-auth-key.json` verifying key to prevent self-lockout).
 pub fn ensure_provisioned_pqc_store(
     pqc_dir: Option<&Path>,
 ) -> Result<ProvisionedPqcStore, PqcError> {
@@ -505,23 +761,39 @@ pub fn ensure_provisioned_pqc_store(
     let server_vk_path = dir.join("server-auth-vk.json");
     let manifest_path = dir.join("policy-manifest.json");
     let client_key_path = dir.join("client-auth-key.json");
+    let client_vk_path = dir.join("client-auth-vk.json");
     let floor_path = dir.join("policy-floor.json");
+    let auth_clients_path = dir.join("authorized-clients.json");
 
     ensure_private_dir(&dir)?;
     let _lock_guard = acquire_private_lock(&dir.join(".provision.lock"), Duration::from_secs(15))?;
 
-    let existing_flags = [
-        manifest_path.exists(),
-        root_vk_path.exists(),
-        server_key_path.exists(),
-        client_key_path.exists(),
-        root_key_path.exists(),
-    ];
-    if existing_flags.iter().any(|&b| b) {
-        if !manifest_path.exists()
-            || !root_vk_path.exists()
-            || !server_key_path.exists()
-            || !client_key_path.exists()
+    let manifest_present = path_present_no_follow(&manifest_path)?;
+    let root_vk_present = path_present_no_follow(&root_vk_path)?;
+    let server_key_present = path_present_no_follow(&server_key_path)?;
+    let server_vk_present = path_present_no_follow(&server_vk_path)?;
+    let client_key_present = path_present_no_follow(&client_key_path)?;
+    let client_vk_present = path_present_no_follow(&client_vk_path)?;
+    let root_key_present = path_present_no_follow(&root_key_path)?;
+    let floor_present = path_present_no_follow(&floor_path)?;
+    let auth_clients_present = path_present_no_follow(&auth_clients_path)?;
+
+    let any_present = manifest_present
+        || root_vk_present
+        || server_key_present
+        || server_vk_present
+        || client_key_present
+        || client_vk_present
+        || root_key_present
+        || floor_present
+        || auth_clients_present;
+    if any_present {
+        if !manifest_present
+            || !root_vk_present
+            || !server_key_present
+            || !server_vk_present
+            || !client_key_present
+            || !floor_present
         {
             return Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
@@ -540,8 +812,38 @@ pub fn ensure_provisioned_pqc_store(
             )
         })?;
         let root_vk = SlhDsaRootVerifyingKey::from_hex(root_vk_hex)?;
-        let server_kp = init_or_load_hybrid_signing_key_file(&server_key_path)?;
-        let client_kp = init_or_load_hybrid_signing_key_file(&client_key_path)?;
+        let server_kp = load_hybrid_signing_key_file(&server_key_path)?;
+        let server_auth_vk = server_kp.verifying_key();
+        let stored_server_vk = load_hybrid_verifying_key_file(&server_vk_path)?;
+        if !stored_server_vk.constant_time_eq(&server_auth_vk) {
+            return Err(PqcError::new(
+                PqcErrorCode::SignatureInvalid,
+                "server-auth-vk.json does not match server-auth-key.json",
+            ));
+        }
+        let client_kp = load_hybrid_signing_key_file(&client_key_path)?;
+        let client_auth_vk = client_kp.verifying_key();
+        if client_vk_present {
+            let stored_client_vk = load_hybrid_verifying_key_file(&client_vk_path)?;
+            if !stored_client_vk.constant_time_eq(&client_auth_vk) {
+                return Err(PqcError::new(
+                    PqcErrorCode::SignatureInvalid,
+                    "client-auth-vk.json does not match client-auth-key.json",
+                ));
+            }
+        }
+        let pf = parse_persisted_floor_if_exists(&floor_path)?.ok_or_else(|| {
+            PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                "Missing persisted policy-floor.json in existing PQC store",
+            )
+        })?;
+        validate_ipc_policy_floor(pf.ipc_policy, IpcTransportPolicy::Cnsa2Strict)?;
+        let mut enforced_floor = cnsa2_strict_floor(pf.min_policy_seq);
+        enforced_floor.min_protocol_version = enforced_floor
+            .min_protocol_version
+            .max(pf.min_protocol_version);
+
         let manifest_raw = read_bounded_private_file(&manifest_path, MAX_POLICY_FILE_BYTES, true)?;
         let manifest_val: Value = serde_json::from_slice(&manifest_raw).map_err(|e| {
             PqcError::new(
@@ -550,12 +852,30 @@ pub fn ensure_provisioned_pqc_store(
             )
         })?;
         let manifest = SignedPolicyManifest::from_value(&manifest_val)?;
-        manifest.verify(&cnsa2_strict_floor(1), &root_vk, 1)?;
+        manifest.verify(&enforced_floor, &root_vk, pf.min_policy_seq)?;
+        if manifest.body.ipc_policy != IpcTransportPolicy::Cnsa2Strict {
+            return Err(PqcError::new(
+                PqcErrorCode::DowngradeRejected,
+                "Store policy manifest must enforce cnsa2-strict",
+            ));
+        }
+        match manifest.body.pinned_peer_auth_pk.as_ref() {
+            Some(pinned_pk) if pinned_pk.constant_time_eq(&server_auth_vk) => {}
+            _ => {
+                return Err(PqcError::new(
+                    PqcErrorCode::SignatureInvalid,
+                    "Store policy manifest pinned_peer_auth_pk missing or does not match server-auth-key.json",
+                ));
+            }
+        }
+        if auth_clients_present {
+            let _ = load_pinned_client_vks_from_file(&auth_clients_path)?;
+        }
         return Ok(ProvisionedPqcStore {
             pqc_dir: dir,
             root_vk,
-            server_auth_vk: server_kp.verifying_key(),
-            client_auth_vk: client_kp.verifying_key(),
+            server_auth_vk,
+            client_auth_vk,
             manifest,
             created: false,
         });
@@ -572,7 +892,8 @@ pub fn ensure_provisioned_pqc_store(
     let issued_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64;
+        .as_millis()
+        .min(MAX_JS_SAFE_INT as u128) as u64;
 
     let manifest = SignedPolicyManifest::sign(
         PolicyManifestBody {
@@ -591,13 +912,7 @@ pub fn ensure_provisioned_pqc_store(
         &server_kp,
         &root_kp,
     )?;
-
-    let mut root_seed_json = Zeroizing::new(
-        serde_json::to_vec(&root_kp.export_seed_bundle())
-            .map_err(|e| PqcError::new(PqcErrorCode::Serialization, e.to_string()))?,
-    );
-    root_seed_json.push(b'\n');
-    write_private_file_atomic(&root_key_path, &root_seed_json)?;
+    drop(root_kp);
 
     let root_vk_hex = format!("{}\n", root_vk.to_hex());
     write_private_file_atomic(&root_vk_path, root_vk_hex.as_bytes())?;
@@ -626,6 +941,11 @@ pub fn ensure_provisioned_pqc_store(
     client_seed_json.push(b'\n');
     write_private_file_atomic(&client_key_path, &client_seed_json)?;
 
+    let mut client_vk_json = serde_json::to_vec_pretty(&client_auth_vk)
+        .map_err(|e| PqcError::new(PqcErrorCode::Serialization, e.to_string()))?;
+    client_vk_json.push(b'\n');
+    write_private_file_atomic(&client_vk_path, &client_vk_json)?;
+
     ratchet_persisted_floor(
         &floor_path,
         &PersistedPolicyFloor {
@@ -647,6 +967,9 @@ pub fn ensure_provisioned_pqc_store(
 
 /// Adds a client `HybridVerifyingKey` to `pqc_dir/authorized-clients.json` (`0600`) so the
 /// native host enforces client-identity pinning in `Cnsa2Strict` mode.
+///
+/// If `pqc_dir/client-auth-key.json` exists, its verifying key is automatically included
+/// (deduplicated) so local `mcp`/`watchdog`/`call`/peer clients are never locked out.
 pub fn authorize_client_verifying_key(
     pqc_dir: &Path,
     client_vk: &HybridVerifyingKey,
@@ -659,7 +982,7 @@ pub fn authorize_client_verifying_key(
     let _auth_lock =
         acquire_private_lock(&pqc_dir.join(".auth-clients.lock"), Duration::from_secs(10))?;
     let mut existing: Vec<HybridVerifyingKey> = Vec::new();
-    if auth_file.exists() {
+    if path_present_no_follow(&auth_file)? {
         let raw = read_bounded_private_file(&auth_file, MAX_POLICY_FILE_BYTES, true)?;
         let decoded: Value = serde_json::from_slice(&raw).map_err(|_| {
             PqcError::new(
@@ -675,6 +998,13 @@ pub fn authorize_client_verifying_key(
         };
         for item in items {
             existing.push(HybridVerifyingKey::from_value(item)?);
+        }
+    }
+    let local_client_key_path = pqc_dir.join("client-auth-key.json");
+    if path_present_no_follow(&local_client_key_path)? {
+        let local_vk = load_hybrid_signing_key_file(&local_client_key_path)?.verifying_key();
+        if !existing.iter().any(|vk| vk.constant_time_eq(&local_vk)) {
+            existing.push(local_vk);
         }
     }
     if !existing.iter().any(|vk| vk.constant_time_eq(&parsed_vk)) {
@@ -722,40 +1052,8 @@ fn load_pinned_client_vks(
 
     if let Some(dir) = pqc_dir {
         let auth_file = dir.join("authorized-clients.json");
-        if auth_file.exists() {
-            let raw = read_bounded_private_file(&auth_file, MAX_POLICY_FILE_BYTES, true)?;
-            let decoded: Value = serde_json::from_slice(&raw).map_err(|_| {
-                PqcError::new(
-                    PqcErrorCode::PolicyViolation,
-                    format!(
-                        "Invalid or empty authorized-clients.json at {}",
-                        auth_file.display()
-                    ),
-                )
-            })?;
-            let Some(arr) = decoded.as_array() else {
-                return Err(PqcError::new(
-                    PqcErrorCode::PolicyViolation,
-                    format!(
-                        "Invalid or empty authorized-clients.json at {}",
-                        auth_file.display()
-                    ),
-                ));
-            };
-            if arr.is_empty() {
-                return Err(PqcError::new(
-                    PqcErrorCode::PolicyViolation,
-                    format!(
-                        "Invalid or empty authorized-clients.json at {}",
-                        auth_file.display()
-                    ),
-                ));
-            }
-            return arr
-                .iter()
-                .map(HybridVerifyingKey::from_value)
-                .collect::<Result<Vec<_>, _>>()
-                .map(Some);
+        if path_present_no_follow(&auth_file)? {
+            return load_pinned_client_vks_from_file(&auth_file).map(Some);
         }
     }
     Ok(None)
@@ -764,6 +1062,20 @@ fn load_pinned_client_vks(
 /// Resolves effective client PQC IPC configuration from environment and optional local PQC store.
 pub fn load_pqc_client_config(
     pqc_dir_override: Option<&Path>,
+) -> Result<PqcClientConfig, PqcError> {
+    load_pqc_client_config_inner(pqc_dir_override, false)
+}
+
+/// Read-only inspection of effective client PQC IPC configuration; never creates keys, lock files, or `policy-floor.json`.
+pub fn inspect_pqc_client_config(
+    pqc_dir_override: Option<&Path>,
+) -> Result<PqcClientConfig, PqcError> {
+    load_pqc_client_config_inner(pqc_dir_override, true)
+}
+
+fn load_pqc_client_config_inner(
+    pqc_dir_override: Option<&Path>,
+    read_only: bool,
 ) -> Result<PqcClientConfig, PqcError> {
     let mut policy = IpcTransportPolicy::Cnsa2Strict;
     let mut explicit_policy: Option<IpcTransportPolicy> = None;
@@ -795,11 +1107,16 @@ pub fn load_pqc_client_config(
 
     let explicit_min_seq: Option<u64> =
         if let Some(raw_min) = non_empty_env("CHROME_CONTROLLER_MIN_POLICY_SEQ") {
-            let parsed = raw_min.parse::<u64>().ok().filter(|&n| n >= 1);
+            let parsed = raw_min
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| (1..=MAX_JS_SAFE_INT).contains(&n));
             let Some(seq) = parsed else {
                 return Err(PqcError::new(
                     PqcErrorCode::PolicyViolation,
-                    "CHROME_CONTROLLER_MIN_POLICY_SEQ must be an integer >= 1",
+                    format!(
+                    "CHROME_CONTROLLER_MIN_POLICY_SEQ must be an integer in [1, {MAX_JS_SAFE_INT}]"
+                ),
                 ));
             };
             Some(seq)
@@ -815,12 +1132,14 @@ pub fn load_pqc_client_config(
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => default_pqc_dir(),
     };
-    let pqc_dir_exists = fs::symlink_metadata(&pqc_dir).is_ok();
+    let pqc_dir_exists = path_present_no_follow(&pqc_dir)?;
+    let mut dir_has_artifacts = false;
     if pqc_dir_exists {
         assert_private_dir(&pqc_dir)?;
+        dir_has_artifacts = pqc_dir_has_artifacts(&pqc_dir)?;
         if pinned_root_vk.is_none() {
             let store_root_vk = pqc_dir.join("root-vk.hex");
-            if store_root_vk.exists() {
+            if path_present_no_follow(&store_root_vk)? {
                 let raw = read_bounded_private_file(&store_root_vk, MAX_KEY_FILE_BYTES, false)?;
                 let text = std::str::from_utf8(&raw).map_err(|_| {
                     PqcError::new(
@@ -833,15 +1152,8 @@ pub fn load_pqc_client_config(
         }
         if pinned_peer_auth_vk.is_none() {
             let store_peer_vk = pqc_dir.join("server-auth-vk.json");
-            if store_peer_vk.exists() {
-                let raw = read_bounded_private_file(&store_peer_vk, MAX_KEY_FILE_BYTES, false)?;
-                let val: Value = serde_json::from_slice(&raw).map_err(|e| {
-                    PqcError::new(
-                        PqcErrorCode::PolicyViolation,
-                        format!("Invalid server-auth-vk.json: {e}"),
-                    )
-                })?;
-                pinned_peer_auth_vk = Some(HybridVerifyingKey::from_value(&val)?);
+            if path_present_no_follow(&store_peer_vk)? {
+                pinned_peer_auth_vk = Some(load_hybrid_verifying_key_file(&store_peer_vk)?);
             }
         }
     }
@@ -855,12 +1167,10 @@ pub fn load_pqc_client_config(
         None
     };
 
-    let pqc_controls_configured = pinned_root_vk.is_some()
+    let pqc_controls_configured = has_any_pqc_env_control()
+        || dir_has_artifacts
+        || pinned_root_vk.is_some()
         || pinned_peer_auth_vk.is_some()
-        || explicit_min_seq.is_some()
-        || env_manifest_path.is_some()
-        || env_floor_path.is_some()
-        || env_client_key_file.is_some()
         || persisted_floor
             .as_ref()
             .is_some_and(|pf| pf.ipc_policy == IpcTransportPolicy::Cnsa2Strict);
@@ -941,26 +1251,43 @@ pub fn load_pqc_client_config(
         min_policy_seq = manifest.body.policy_seq;
     }
 
-    if let Some(fp) = floor_file_path.as_ref() {
-        if policy == IpcTransportPolicy::Cnsa2Strict || env_floor_path.is_some() {
-            ratchet_persisted_floor(
-                fp,
-                &PersistedPolicyFloor {
-                    min_protocol_version: effective_floor.min_protocol_version,
-                    min_policy_seq,
-                    ipc_policy: policy,
-                },
-            )?;
+    if !read_only {
+        if let Some(fp) = floor_file_path.as_ref() {
+            if policy == IpcTransportPolicy::Cnsa2Strict || env_floor_path.is_some() {
+                ratchet_persisted_floor(
+                    fp,
+                    &PersistedPolicyFloor {
+                        min_protocol_version: effective_floor.min_protocol_version,
+                        min_policy_seq,
+                        ipc_policy: policy,
+                    },
+                )?;
+            }
         }
     }
 
     let client_auth_kp = if policy == IpcTransportPolicy::Cnsa2Strict {
         if let Some(key_file) = env_client_key_file.as_ref() {
-            Some(init_or_load_hybrid_signing_key_file(key_file)?)
-        } else if pqc_dir_exists && pqc_dir.join("client-auth-key.json").exists() {
-            Some(init_or_load_hybrid_signing_key_file(
-                &pqc_dir.join("client-auth-key.json"),
-            )?)
+            if read_only {
+                if path_present_no_follow(key_file)? {
+                    Some(load_hybrid_signing_key_file(key_file)?)
+                } else {
+                    None
+                }
+            } else {
+                Some(init_or_load_hybrid_signing_key_file(key_file)?)
+            }
+        } else if pqc_dir_exists {
+            let store_client_key = pqc_dir.join("client-auth-key.json");
+            if path_present_no_follow(&store_client_key)? {
+                Some(load_hybrid_signing_key_file(&store_client_key)?)
+            } else if read_only {
+                None
+            } else {
+                Some(HybridSigningKeypair::generate()?)
+            }
+        } else if read_only {
+            None
         } else {
             Some(HybridSigningKeypair::generate()?)
         }
@@ -983,6 +1310,21 @@ pub fn load_pqc_client_config(
 pub fn load_pqc_server_config(
     pqc_dir_override: Option<&Path>,
     auto_provision: bool,
+) -> Result<PqcServerConfig, PqcError> {
+    load_pqc_server_config_inner(pqc_dir_override, auto_provision, false)
+}
+
+/// Read-only inspection of effective server PQC IPC configuration; never provisions, creates keys, lock files, or `policy-floor.json`.
+pub fn inspect_pqc_server_config(
+    pqc_dir_override: Option<&Path>,
+) -> Result<PqcServerConfig, PqcError> {
+    load_pqc_server_config_inner(pqc_dir_override, false, true)
+}
+
+fn load_pqc_server_config_inner(
+    pqc_dir_override: Option<&Path>,
+    auto_provision: bool,
+    read_only: bool,
 ) -> Result<PqcServerConfig, PqcError> {
     let mut policy = IpcTransportPolicy::Cnsa2Strict;
     let mut explicit_policy: Option<IpcTransportPolicy> = None;
@@ -1010,29 +1352,20 @@ pub fn load_pqc_server_config(
     let has_explicit_server_files = env_server_key_file.is_some() || env_manifest_path.is_some();
 
     if explicit_policy == Some(IpcTransportPolicy::CompatibilityLocalUnix) {
-        let dir_exists = fs::symlink_metadata(&pqc_dir).is_ok();
+        let dir_exists = path_present_no_follow(&pqc_dir)?;
         let mut server_floor = None;
+        let mut dir_has_artifacts = false;
         if dir_exists {
             assert_private_dir(&pqc_dir)?;
+            dir_has_artifacts = pqc_dir_has_artifacts(&pqc_dir)?;
             server_floor = parse_persisted_floor_if_exists(&pqc_dir.join("policy-floor.json"))?;
         }
         let pqc_dir_has_state = dir_exists
-            && (server_floor
-                .as_ref()
-                .is_some_and(|f| f.ipc_policy == IpcTransportPolicy::Cnsa2Strict)
-                || pqc_dir.join("root-vk.hex").exists()
-                || pqc_dir.join("policy-manifest.json").exists()
-                || pqc_dir.join("server-auth-key.json").exists()
-                || pqc_dir.join("client-auth-key.json").exists()
-                || pqc_dir.join("authorized-clients.json").exists());
-        let env_pinned_clients = non_empty_env("CHROME_CONTROLLER_PINNED_CLIENT_VKS").is_some();
-        if has_explicit_server_files
-            || root_vk.is_some()
-            || env_floor_path.is_some()
-            || env_min_seq_raw.is_some()
-            || env_pinned_clients
-            || pqc_dir_has_state
-        {
+            && (dir_has_artifacts
+                || server_floor
+                    .as_ref()
+                    .is_some_and(|f| f.ipc_policy == IpcTransportPolicy::Cnsa2Strict));
+        if has_any_pqc_env_control() || pqc_dir_has_state {
             return Err(PqcError::new(
                 PqcErrorCode::DowngradeRejected,
                 "Cannot select compatibility-local-unix while PQC keys, pins, manifests, or floor are configured",
@@ -1048,51 +1381,74 @@ pub fn load_pqc_server_config(
         });
     }
 
-    if auto_provision
+    if !read_only
+        && auto_provision
         && !has_explicit_server_files
-        && !pqc_dir.join("server-auth-key.json").exists()
+        && !path_present_no_follow(&pqc_dir.join("server-auth-key.json"))?
     {
         ensure_provisioned_pqc_store(Some(&pqc_dir))?;
     }
 
-    let pqc_dir_exists = fs::symlink_metadata(&pqc_dir).is_ok();
+    let pqc_dir_exists = path_present_no_follow(&pqc_dir)?;
     if pqc_dir_exists {
         assert_private_dir(&pqc_dir)?;
     }
 
-    if root_vk.is_none() && pqc_dir_exists && pqc_dir.join("root-vk.hex").exists() {
-        let raw =
-            read_bounded_private_file(&pqc_dir.join("root-vk.hex"), MAX_KEY_FILE_BYTES, false)?;
-        let text = std::str::from_utf8(&raw).map_err(|_| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "root-vk.hex is not valid UTF-8",
-            )
-        })?;
-        root_vk = Some(SlhDsaRootVerifyingKey::from_hex(text)?);
+    if root_vk.is_none() && pqc_dir_exists {
+        let store_root_vk = pqc_dir.join("root-vk.hex");
+        if path_present_no_follow(&store_root_vk)? {
+            let raw = read_bounded_private_file(&store_root_vk, MAX_KEY_FILE_BYTES, false)?;
+            let text = std::str::from_utf8(&raw).map_err(|_| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "root-vk.hex is not valid UTF-8",
+                )
+            })?;
+            root_vk = Some(SlhDsaRootVerifyingKey::from_hex(text)?);
+        }
     }
 
     let server_auth_kp = if let Some(key_file) = env_server_key_file.as_ref() {
-        init_or_load_hybrid_signing_key_file(key_file)?
-    } else if pqc_dir_exists && pqc_dir.join("server-auth-key.json").exists() {
-        init_or_load_hybrid_signing_key_file(&pqc_dir.join("server-auth-key.json"))?
+        if read_only {
+            if path_present_no_follow(key_file)? {
+                Some(load_hybrid_signing_key_file(key_file)?)
+            } else {
+                None
+            }
+        } else {
+            Some(init_or_load_hybrid_signing_key_file(key_file)?)
+        }
+    } else if pqc_dir_exists {
+        let store_server_key = pqc_dir.join("server-auth-key.json");
+        if path_present_no_follow(&store_server_key)? {
+            Some(load_hybrid_signing_key_file(&store_server_key)?)
+        } else if read_only {
+            None
+        } else {
+            Some(HybridSigningKeypair::generate()?)
+        }
+    } else if read_only {
+        None
     } else {
-        HybridSigningKeypair::generate()?
+        Some(HybridSigningKeypair::generate()?)
     };
 
     let init_seq = match env_min_seq_raw.as_deref() {
         Some(raw) => {
-            let v: Value = Value::Number(
-                raw.parse::<u64>()
-                    .map_err(|_| {
-                        PqcError::new(
-                            PqcErrorCode::Serialization,
-                            "Invalid min_policy_seq: expected safe integer",
-                        )
-                    })?
-                    .into(),
-            );
-            parse_safe_u64(Some(&v), "min_policy_seq", 1, u64::MAX / 2)?
+            let parsed = raw
+                .parse::<u64>()
+                .ok()
+                .filter(|&n| (1..=MAX_JS_SAFE_INT).contains(&n))
+                .ok_or_else(|| {
+                    PqcError::new(
+                        PqcErrorCode::PolicyViolation,
+                        format!(
+                            "CHROME_CONTROLLER_MIN_POLICY_SEQ must be an integer in [1, {MAX_JS_SAFE_INT}]"
+                        ),
+                    )
+                })?;
+            let v: Value = Value::Number(parsed.into());
+            parse_safe_u64(Some(&v), "min_policy_seq", 1, MAX_JS_SAFE_INT)?
         }
         None => 1,
     };
@@ -1108,10 +1464,14 @@ pub fn load_pqc_server_config(
         }
     }
 
-    let manifest_path = env_manifest_path.clone().or_else(|| {
+    let manifest_path = if env_manifest_path.is_some() {
+        env_manifest_path.clone()
+    } else if pqc_dir_exists {
         let candidate = pqc_dir.join("policy-manifest.json");
-        (pqc_dir_exists && candidate.exists()).then_some(candidate)
-    });
+        path_present_no_follow(&candidate)?.then_some(candidate)
+    } else {
+        None
+    };
 
     let mut policy_manifest: Option<SignedPolicyManifest> = None;
     if let Some(mpath) = manifest_path.as_ref() {
@@ -1136,8 +1496,11 @@ pub fn load_pqc_server_config(
                 "Server policy manifest must enforce cnsa2-strict",
             ));
         }
-        if let Some(pinned_pk) = manifest.body.pinned_peer_auth_pk.as_ref() {
-            if !pinned_pk.constant_time_eq(&server_auth_kp.verifying_key()) {
+        if let (Some(pinned_pk), Some(kp)) = (
+            manifest.body.pinned_peer_auth_pk.as_ref(),
+            server_auth_kp.as_ref(),
+        ) {
+            if !pinned_pk.constant_time_eq(&kp.verifying_key()) {
                 return Err(PqcError::new(
                     PqcErrorCode::SignatureInvalid,
                     "Server keypair does not match policy manifest pinned_peer_auth_pk",
@@ -1147,18 +1510,20 @@ pub fn load_pqc_server_config(
         policy_manifest = Some(manifest);
     }
 
-    if let Some(fp) = floor_path.as_ref() {
-        let seq = policy_manifest.as_ref().map_or(floor.min_policy_seq, |m| {
-            floor.min_policy_seq.max(m.body.policy_seq)
-        });
-        ratchet_persisted_floor(
-            fp,
-            &PersistedPolicyFloor {
-                min_protocol_version: floor.min_protocol_version,
-                min_policy_seq: seq,
-                ipc_policy: policy,
-            },
-        )?;
+    if !read_only {
+        if let Some(fp) = floor_path.as_ref() {
+            let seq = policy_manifest.as_ref().map_or(floor.min_policy_seq, |m| {
+                floor.min_policy_seq.max(m.body.policy_seq)
+            });
+            ratchet_persisted_floor(
+                fp,
+                &PersistedPolicyFloor {
+                    min_protocol_version: floor.min_protocol_version,
+                    min_policy_seq: seq,
+                    ipc_policy: policy,
+                },
+            )?;
+        }
     }
 
     let pinned_client_vks = load_pinned_client_vks(pqc_dir_exists.then_some(pqc_dir.as_path()))?;
@@ -1166,7 +1531,7 @@ pub fn load_pqc_server_config(
     Ok(PqcServerConfig {
         policy,
         floor,
-        server_auth_kp: Some(server_auth_kp),
+        server_auth_kp,
         policy_manifest,
         pinned_client_vks,
         root_vk,

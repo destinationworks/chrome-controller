@@ -38,7 +38,7 @@ test('content script host access is explicit and its packaged files exist', asyn
     matches: ['<all_urls>'],
     css: ['content.css'],
     js: ['content.js'],
-    all_frames: true,
+    all_frames: false,
   }]);
   const [cssStat, jsStat] = await Promise.all([
     stat(path.join(extensionDir, 'content.css')),
@@ -62,14 +62,16 @@ test('all icons declared in manifest exist and are non-empty', async () => {
   }
 });
 
-test('background contains no cookie actions without the cookies permission', () => {
+test('background contains no cookie permission or cookie actions and explicitly denies cookie CDP methods', () => {
   assert.equal(manifest.permissions.includes('cookies'), false);
   assert.doesNotMatch(backgroundScript, /chrome\.cookies\b/);
-  assert.doesNotMatch(backgroundScript, /getAllCookies|setCookie|removeCookie/);
+  assert.doesNotMatch(backgroundScript, /removeCookie/);
+  assert.match(backgroundScript, /DISALLOWED_CDP_METHODS\s*=\s*new Set\(\[/);
+  assert.match(backgroundScript, /if\s*\(DISALLOWED_CDP_METHODS\.has\(params\.method\)\)/);
 });
 
 test('manifest specifies homepage URL pointing to GitHub repository', () => {
-  assert.equal(manifest.homepage_url, 'https://github.com/dst0/chrome-controller');
+  assert.equal(manifest.homepage_url, 'https://github.com/destinationworks/chrome-controller');
 });
 
 test('manifest action defines popup, packaged assets exist, and popup.html is valid', async () => {
@@ -90,7 +92,8 @@ test('manifest action defines popup, packaged assets exist, and popup.html is va
   assert.match(popupHtml, /<link[^>]+href=["']popup\.css["']/);
   assert.match(popupHtml, /<script[^>]+src=["']popup\.js["']/);
   assert.match(popupHtml, /<img[^>]+src=["']icon48\.png["']/);
-  assert.match(popupHtml, /https:\/\/github\.com\/dst0\/chrome-controller/);
+  assert.match(popupHtml, /https:\/\/github\.com\/destinationworks\/chrome-controller/);
+  assert.match(popupHtml, /npm run reinstall -- --extension-id/);
 
   // Invariant: popup.html badge must match manifest.version
   assert.match(popupHtml, new RegExp(`v${manifest.version}`));
@@ -119,8 +122,20 @@ test('popup.html contains all element IDs required by popup.js', async () => {
 
 test('background script implements getConnectionState message handler for popup', () => {
   assert.match(backgroundScript, /request\.action\s*===\s*['"]getConnectionState['"]/);
-  assert.match(backgroundScript, /nativeConnected:\s*Boolean\(nativePort\)/);
+  assert.match(backgroundScript, /nativeConnected:\s*nativeState\s*===\s*['"]connected['"]/);
+  assert.match(backgroundScript, /nativeState,/);
   assert.match(backgroundScript, /wsConnected:\s*Boolean\(/);
+});
+
+test('popup.js points to destinationworks repo, uses reinstall hint, and distinguishes connecting state', async () => {
+  const popupJs = await readFile(path.join(extensionDir, 'popup.js'), 'utf8');
+  assert.match(popupJs, /https:\/\/github\.com\/destinationworks\/chrome-controller/);
+  assert.doesNotMatch(popupJs, /dst0\/chrome-controller/);
+  assert.match(popupJs, /npm run reinstall -- --extension-id/);
+  assert.match(popupJs, /res\.nativeState/);
+  assert.match(popupJs, /connecting/);
+  assert.match(popupJs, /connected/);
+  assert.match(popupJs, /disconnected/);
 });
 
 test('relay credentials are paired at runtime and are not hard-coded in the extension', () => {

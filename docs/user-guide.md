@@ -83,7 +83,7 @@ Install **p agent extension** directly from the [Chrome Web Store](https://chrom
 In your terminal, clone this repository and install JS tooling dependencies (optional if only building the Rust binary):
 
 ```bash
-git clone https://github.com/dst0/chrome-controller.git
+git clone https://github.com/destinationworks/chrome-controller.git
 cd chrome-controller
 npm install
 ```
@@ -105,7 +105,7 @@ This installs the binary to `~/.chrome-controller/bin/chrome-controller` (keepin
 1. Click the **p agent extension** icon in your Chrome toolbar.
 2. The popup will display:
    - **Extension ID**: `gocbenlgkgeaiifofilndbnaeigpplca`
-   - **Local Host Setup Command**: `npm run install-host gocbenlgkgeaiifofilndbnaeigpplca`
+   - **Local Host Setup Command**: shows `npm run reinstall -- --extension-id gocbenlgkgeaiifofilndbnaeigpplca`.
    - **Bridge Status**: Shows whether the native host is connected.
 
 ---
@@ -116,7 +116,7 @@ If you are developing features, hacking on the extension, or modifying the contr
 
 ### Step 1: Clone and Build
 ```bash
-git clone https://github.com/dst0/chrome-controller.git
+git clone https://github.com/destinationworks/chrome-controller.git
 cd chrome-controller
 npm install
 npm run build
@@ -134,19 +134,21 @@ npm run build
 Copy the Extension ID shown on your `chrome://extensions` card or click the extension's popup icon to see it, then run:
 
 ```bash
-npm run install-host <YOUR_LOCAL_EXTENSION_ID>
+npm run reinstall -- --extension-id <YOUR_LOCAL_EXTENSION_ID>
+# Or register an in-repo build without reinstalling/cleaning:
+# npm run install-host <YOUR_LOCAL_EXTENSION_ID>
 ```
 
 For example:
 ```bash
-npm run install-host abcdabcdabcdabcdabcdabcdabcdabcd
+npm run reinstall -- --extension-id abcdabcdabcdabcdabcdabcdabcdabcd
 ```
 
 ### Step 4: Developer Workflow & Scripts
 - **Build, smoke-test, install to `~/.chrome-controller/bin/` & clean `target/`**: `npm run reinstall` (`scripts/install.sh`; pass `--keep-target` to preserve `target/`, or `--binary ~/.chrome-controller/bin/chrome-controller.previous` to roll back)
 - **Rebuild Rust release binary + thin TS wrapper**: `npm run build` (`cargo build --release && tsc`) or `npm run typecheck`
 - **Run Tests**: `npm test` (`cargo test` + TS/extension/store suites)
-- **Run Linter / Rust Checks**: `npm run lint`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --all --check`
+- **Run Linter / Rust Checks**: `npm run lint`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo fmt --all --check`
 - **Package for Web Store**: `npm run package` (produces `dist/chrome-extension-v<version>.zip`)
 - **Regenerate Store Artwork & Screenshot**: `npm run generate-store-assets`
 - **Reloading the Extension**: After editing files in `Chrome Extension/`, click the reload (🔄) icon on `chrome://extensions`.
@@ -155,7 +157,7 @@ npm run install-host abcdabcdabcdabcdabcdabcdabcdabcd
 
 ## AI Agent & MCP Configuration
 
-Chrome Controller provides an MCP (Model Context Protocol) server compiled into the single Rust binary (`~/.chrome-controller/bin/chrome-controller mcp` after `npm run reinstall`, or `npm run mcp`).
+Chrome Controller provides an MCP (Model Context Protocol) server compiled into the single Rust binary (`~/.chrome-controller/bin/chrome-controller mcp` after `npm run reinstall`, or `npm run --silent mcp` to keep npm banners off stdio JSON-RPC).
 
 ### Claude Desktop
 
@@ -236,7 +238,7 @@ consulting the relay, plus the host's own view from `hostPing` when available: `
 ## Operational Modes
 
 ### Mode 1: Native Messaging (Primary — Zero Open Ports)
-- **Security**: Chrome spawns `scripts/native-host-launcher.sh` directly via standard I/O (`stdio`).
+- **Security**: Chrome spawns `~/.chrome-controller/bin/chrome-controller native-host` directly via standard I/O (`stdio`) after `npm run reinstall -- --extension-id <ID>` (or `scripts/native-host-launcher.sh` when registered via `npm run install-host` without a prior reinstall).
 - If Chrome Controller commands hang rather than fail, the native host may be wedged: the process is
   alive and its socket still accepts connections, but it answers nothing, and SIGTERM will not stop it.
   Run `npm run watchdog` to identify the state and `npm run watchdog -- --recover` to clear it, then
@@ -406,11 +408,10 @@ Store revision intact when testing a newer unpacked candidate locally.
 
 
 ### Q: Popup says "Disconnected / Local bridge not running"
-1. Verify you ran `npm run build` after cloning the repository.
-2. Verify you ran `npm run install-host <EXTENSION_ID>` with your exact Extension ID.
-3. Make sure the launcher script is executable:
+1. Verify you ran `npm run reinstall -- --extension-id <EXTENSION_ID>` (or `npm run build && npm run install-host <EXTENSION_ID>`) with your exact Extension ID.
+2. Confirm `~/.chrome-controller/bin/chrome-controller` exists and is executable (or, if using the in-repo launcher fallback, make sure `scripts/native-host-launcher.sh` is executable):
    ```bash
-   chmod +x scripts/native-host-launcher.sh
+   chmod +x ~/.chrome-controller/bin/chrome-controller
    ```
 
 ### Q: What is the Web Store Extension ID?

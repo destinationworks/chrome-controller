@@ -112,10 +112,36 @@ fn main() -> ExitCode {
             0
         }
         "native-host" => run_multi_thread(run_native_host_cli(&args[2..]), 2),
-        "mcp" => run_current_thread(run_mcp_stdio_server()),
+        "mcp" => {
+            if args[2..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "{SERVER_NAME} {SERVER_VERSION}\n\nUsage: chrome-controller mcp\n\nRun the MCP stdio JSON-RPC 2.0 server over stdin/stdout."
+                );
+                0
+            } else if let Some(extra) = args.get(2) {
+                eprintln!("Unknown option for mcp: {extra}\nUsage: chrome-controller mcp");
+                2
+            } else {
+                run_current_thread(run_mcp_stdio_server())
+            }
+        }
         "watchdog" => run_current_thread(run_watchdog_cli(&args[2..])),
         "pqc-setup" => run_pqc_cli(&args[2..]),
-        "relay" | "server" => run_multi_thread(run_relay_server_cli(), 2),
+        "relay" | "server" => {
+            if args[2..].iter().any(|a| a == "-h" || a == "--help") {
+                println!(
+                    "{SERVER_NAME} {SERVER_VERSION}\n\nUsage: chrome-controller {subcmd}\n\nRun the loopback HTTP + WebSocket fallback relay server (configured via HTTP_PORT, WS_PORT, API_KEY, CHROME_CONTROLLER_INSTANCE)."
+                );
+                0
+            } else if let Some(extra) = args.get(2) {
+                eprintln!(
+                    "Unknown option for {subcmd}: {extra}\nUsage: chrome-controller {subcmd}"
+                );
+                2
+            } else {
+                run_multi_thread(run_relay_server_cli(), 2)
+            }
+        }
         "install-host" => run_install_host(&args[2..], None),
         "call" => run_current_thread(run_pi_call_cli(&args[2..])),
         other => {

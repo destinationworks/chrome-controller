@@ -12,7 +12,7 @@ use crate::pqc::primitives::{
     HybridKemKeypair, HybridKemPublicKey, HybridSignature, HybridSigningKeypair,
     HybridVerifyingKey, RawSealedBlob, SafeJsonU64, SealedBlob, SlhDsaRootVerifyingKey,
     AEAD_PROFILE_AES256_GCM, AES256_KEY_LEN, CRYPTO_SUITE_CNSA2, CURRENT_PROTOCOL_VERSION,
-    HASH_PROFILE_SHA384, SHA384_DIGEST_LEN,
+    HASH_PROFILE_SHA384, MAX_JS_SAFE_INT, SHA384_DIGEST_LEN,
 };
 use crate::pqc::store::ratchet_persisted_floor;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,8 @@ const IPC_KDF_C2S_INFO: &[u8] = b"secure-clipboard-mcp/ipc-c2s-aes256gcm/v1";
 const IPC_KDF_S2C_INFO: &[u8] = b"secure-clipboard-mcp/ipc-s2c-aes256gcm/v1";
 const IPC_KDF_FINISH_INFO: &[u8] = b"secure-clipboard-mcp/ipc-finish-mac/v1";
 
-const MAX_JS_SAFE_INT: u64 = 9_007_199_254_740_991;
+/// Maximum AES-GCM frame sequence number per session key (NIST SP 800-38D §8.3: `< 2^32`).
+pub(crate) const MAX_AEAD_FRAME_SEQ: u64 = u32::MAX as u64;
 
 static ACCEPTED_MANIFEST_SEQ: OnceLock<Mutex<HashMap<[u8; SHA384_DIGEST_LEN], u64>>> =
     OnceLock::new();
@@ -45,6 +46,27 @@ pub fn reset_accepted_manifest_seq_cache_for_tests() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     guard.clear();
+}
+
+fn check_manifest_seq_not_rolled_back(
+    root_vk: &SlhDsaRootVerifyingKey,
+    policy_seq: u64,
+) -> Result<(), PqcError> {
+    let fp = root_vk.fingerprint();
+    let guard = accepted_manifest_seq_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(&prev) = guard.get(&fp) {
+        if policy_seq < prev {
+            return Err(PqcError::new(
+                PqcErrorCode::DowngradeRejected,
+                format!(
+                    "Policy manifest seq {policy_seq} rolled back below session high-water {prev}"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_and_record_manifest_seq(
@@ -450,6 +472,12 @@ fn validate_frame_seq_and_aad(
             format!("Invalid frame.seq: expected safe integer in [1, {MAX_JS_SAFE_INT}]"),
         ));
     }
+    if seq > MAX_AEAD_FRAME_SEQ {
+        return Err(PqcError::new(
+            PqcErrorCode::PolicyViolation,
+            format!("IPC AES-GCM frame sequence limit reached (max {MAX_AEAD_FRAME_SEQ})"),
+        ));
+    }
     if seq != expected_recv_seq {
         return Err(PqcError::new(
             PqcErrorCode::SequenceMismatch,
@@ -463,6 +491,15 @@ fn validate_frame_seq_and_aad(
         .ok_or_else(|| PqcError::new(PqcErrorCode::PolicyViolation, "IPC sequence overflow"))?;
     let aad = ipc_frame_aad(direction, seq, transcript_hash);
     Ok((next_seq, aad))
+}
+
+#[cfg(test)]
+pub(super) fn validate_frame_seq_and_aad_for_test(
+    seq: u64,
+    expected_recv_seq: u64,
+    transcript_hash: &[u8; SHA384_DIGEST_LEN],
+) -> Result<(u64, Vec<u8>), PqcError> {
+    validate_frame_seq_and_aad(seq, expected_recv_seq, Direction::C2s, transcript_hash)
 }
 
 fn parse_decrypted_frame_object(plaintext: &[u8]) -> Result<Map<String, Value>, PqcError> {
@@ -582,10 +619,10 @@ fn seal_authenticated_frame(
     seq: u64,
     payload: &Value,
 ) -> Result<IpcEncryptedFrame, PqcError> {
-    if seq > MAX_JS_SAFE_INT || seq.checked_add(1).is_none() {
+    if seq == 0 || seq > MAX_AEAD_FRAME_SEQ || seq.checked_add(1).is_none() {
         return Err(PqcError::new(
             PqcErrorCode::PolicyViolation,
-            "IPC sequence overflow",
+            format!("IPC AES-GCM frame sequence limit exceeded (max {MAX_AEAD_FRAME_SEQ})"),
         ));
     }
     let key = match direction {
@@ -604,10 +641,10 @@ fn seal_authenticated_frame_line(
     seq: u64,
     payload: &Value,
 ) -> Result<Vec<u8>, PqcError> {
-    if seq > MAX_JS_SAFE_INT || seq.checked_add(1).is_none() {
+    if seq == 0 || seq > MAX_AEAD_FRAME_SEQ || seq.checked_add(1).is_none() {
         return Err(PqcError::new(
             PqcErrorCode::PolicyViolation,
-            "IPC sequence overflow",
+            format!("IPC AES-GCM frame sequence limit exceeded (max {MAX_AEAD_FRAME_SEQ})"),
         ));
     }
     let key = match direction {
@@ -666,8 +703,8 @@ impl PqcIpcServerSession {
 
     /// Processes one handshake JSON object and returns an optional ServerHello response value.
     pub fn handle_handshake_object(&mut self, raw: &Value) -> Result<Option<Value>, PqcError> {
-        match self.state {
-            ServerState::AwaitingClientHello => {
+        let res = match self.state {
+            ServerState::AwaitingClientHello => (|| -> Result<Option<Value>, PqcError> {
                 let client_hello = IpcClientHello::from_value(raw)?;
                 self.floor.validate_suite(
                     client_hello.protocol_version,
@@ -732,9 +769,9 @@ impl PqcIpcServerSession {
                 self.pending_client_auth_vk = Some(client_hello.client_auth_vk);
                 self.state = ServerState::AwaitingClientFinish;
                 Ok(Some(response_val))
-            }
+            })(),
             ServerState::AwaitingClientFinish => {
-                let res = (|| -> Result<Option<Value>, PqcError> {
+                let finish_res = (|| -> Result<Option<Value>, PqcError> {
                     let finish = IpcClientFinish::from_value(raw)?;
                     let Some(keys) = self.keys.as_mut() else {
                         return Err(PqcError::new(
@@ -767,15 +804,10 @@ impl PqcIpcServerSession {
                     keys.finish_mac_key.zeroize();
                     Ok(None)
                 })();
-                if res.is_err() {
-                    self.state = ServerState::Closed;
-                    if let Some(ref mut keys) = self.keys {
-                        keys.finish_mac_key.zeroize();
-                    }
-                    return res;
+                if finish_res.is_ok() {
+                    self.state = ServerState::Authenticated;
                 }
-                self.state = ServerState::Authenticated;
-                res
+                finish_res
             }
             ServerState::Authenticated => Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
@@ -785,92 +817,121 @@ impl PqcIpcServerSession {
                 PqcErrorCode::PolicyViolation,
                 "Unexpected handshake frame in state closed",
             )),
+        };
+        if res.is_err() {
+            self.destroy();
         }
+        res
     }
 
     pub fn decrypt_incoming_frame(&mut self, raw: &Value) -> Result<Map<String, Value>, PqcError> {
-        if self.state != ServerState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<Map<String, Value>, PqcError> {
+            if self.state != ServerState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                )
+            })?;
+            let (payload, next_seq) =
+                open_authenticated_frame(keys, Direction::C2s, self.expected_recv_seq, raw)?;
+            self.expected_recv_seq = next_seq;
+            Ok(payload)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            )
-        })?;
-        let (payload, next_seq) =
-            open_authenticated_frame(keys, Direction::C2s, self.expected_recv_seq, raw)?;
-        self.expected_recv_seq = next_seq;
-        Ok(payload)
+        res
     }
 
     pub fn decrypt_incoming_frame_bytes(
         &mut self,
         line_bytes: &[u8],
     ) -> Result<Map<String, Value>, PqcError> {
-        if self.state != ServerState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<Map<String, Value>, PqcError> {
+            if self.state != ServerState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                )
+            })?;
+            let (payload, next_seq) = open_authenticated_frame_bytes(
+                keys,
+                Direction::C2s,
+                self.expected_recv_seq,
+                line_bytes,
+            )?;
+            self.expected_recv_seq = next_seq;
+            Ok(payload)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            )
-        })?;
-        let (payload, next_seq) = open_authenticated_frame_bytes(
-            keys,
-            Direction::C2s,
-            self.expected_recv_seq,
-            line_bytes,
-        )?;
-        self.expected_recv_seq = next_seq;
-        Ok(payload)
+        res
     }
 
     pub fn encrypt_outgoing_object(
         &mut self,
         payload: &Value,
     ) -> Result<IpcEncryptedFrame, PqcError> {
-        if self.state != ServerState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<IpcEncryptedFrame, PqcError> {
+            if self.state != ServerState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                )
+            })?;
+            let frame =
+                seal_authenticated_frame(keys, Direction::S2c, self.next_send_seq, payload)?;
+            self.next_send_seq += 1;
+            Ok(frame)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            )
-        })?;
-        let frame = seal_authenticated_frame(keys, Direction::S2c, self.next_send_seq, payload)?;
-        self.next_send_seq += 1;
-        Ok(frame)
+        res
     }
 
     pub fn encrypt_outgoing_frame_line(&mut self, payload: &Value) -> Result<Vec<u8>, PqcError> {
-        if self.state != ServerState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<Vec<u8>, PqcError> {
+            if self.state != ServerState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                )
+            })?;
+            let line =
+                seal_authenticated_frame_line(keys, Direction::S2c, self.next_send_seq, payload)?;
+            self.next_send_seq += 1;
+            Ok(line)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            )
-        })?;
-        let line =
-            seal_authenticated_frame_line(keys, Direction::S2c, self.next_send_seq, payload)?;
-        self.next_send_seq += 1;
-        Ok(line)
+        res
     }
 
     /// Splits an authenticated server session into independent read/write frame encryptors.
@@ -878,17 +939,19 @@ impl PqcIpcServerSession {
         mut self,
     ) -> Result<(PqcFrameReader, PqcFrameWriter), PqcError> {
         if self.state != ServerState::Authenticated {
+            self.destroy();
             return Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
                 "Cannot split server session before authentication completes",
             ));
         }
-        let keys = self.keys.take().ok_or_else(|| {
-            PqcError::new(
+        let Some(keys) = self.keys.take() else {
+            self.destroy();
+            return Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
                 "Cannot split server session without session keys",
-            )
-        })?;
+            ));
+        };
         Ok(split_session_keys(
             keys,
             Direction::C2s,
@@ -960,253 +1023,295 @@ impl PqcIpcClientSession {
         self.state == ClientState::Authenticated
     }
 
+    pub fn transcript_hash(&self) -> Option<&[u8; SHA384_DIGEST_LEN]> {
+        self.keys.as_ref().map(|k| &*k.transcript_hash)
+    }
+
     pub fn start_handshake(&mut self) -> Result<IpcClientHello, PqcError> {
-        if self.state != ClientState::Init {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Handshake already started",
-            ));
+        let res = (|| -> Result<IpcClientHello, PqcError> {
+            if self.state != ClientState::Init {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Handshake already started",
+                ));
+            }
+            let eph_kem_kp = HybridKemKeypair::generate()?;
+            let client_nonce = random_bytes::<32>()?;
+            let hello = IpcClientHello {
+                protocol_version: CURRENT_PROTOCOL_VERSION,
+                min_protocol_version: self.config.floor.min_protocol_version,
+                required_suite: CRYPTO_SUITE_CNSA2.to_string(),
+                aead: AEAD_PROFILE_AES256_GCM.to_string(),
+                hash: HASH_PROFILE_SHA384.to_string(),
+                client_nonce: client_nonce.to_vec(),
+                client_auth_vk: self.client_auth_kp.verifying_key(),
+                client_eph_kem_pk: eph_kem_kp.public_key(),
+            };
+            self.eph_kem_kp = Some(eph_kem_kp);
+            self.client_hello = Some(hello.clone());
+            self.state = ClientState::AwaitingServerHello;
+            Ok(hello)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let eph_kem_kp = HybridKemKeypair::generate()?;
-        let client_nonce = random_bytes::<32>()?;
-        let hello = IpcClientHello {
-            protocol_version: CURRENT_PROTOCOL_VERSION,
-            min_protocol_version: self.config.floor.min_protocol_version,
-            required_suite: CRYPTO_SUITE_CNSA2.to_string(),
-            aead: AEAD_PROFILE_AES256_GCM.to_string(),
-            hash: HASH_PROFILE_SHA384.to_string(),
-            client_nonce: client_nonce.to_vec(),
-            client_auth_vk: self.client_auth_kp.verifying_key(),
-            client_eph_kem_pk: eph_kem_kp.public_key(),
-        };
-        self.eph_kem_kp = Some(eph_kem_kp);
-        self.client_hello = Some(hello.clone());
-        self.state = ClientState::AwaitingServerHello;
-        Ok(hello)
+        res
     }
 
     pub fn process_server_hello(&mut self, raw: &Value) -> Result<IpcClientFinish, PqcError> {
-        if self.state != ClientState::AwaitingServerHello {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Unexpected ServerHello in current handshake state",
-            ));
-        }
-        let Some(client_hello) = self.client_hello.as_ref() else {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Unexpected ServerHello in current handshake state",
-            ));
-        };
-        if self.eph_kem_kp.is_none() {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Unexpected ServerHello in current handshake state",
-            ));
-        }
-
-        let server_hello = IpcServerHello::from_value(raw)?;
-        self.config.floor.validate_suite(
-            server_hello.protocol_version,
-            &server_hello.selected_suite,
-            &server_hello.aead,
-            &server_hello.hash,
-        )?;
-        if server_hello.protocol_version < client_hello.min_protocol_version {
-            return Err(PqcError::new(
-                PqcErrorCode::DowngradeRejected,
-                "Server selected protocol version below client minimum",
-            ));
-        }
-
-        let mut validated_manifest_seq: Option<(SlhDsaRootVerifyingKey, SignedPolicyManifest)> =
-            None;
-        if let Some(manifest) = server_hello.policy_manifest.as_ref() {
-            let Some(pinned_root) = self.config.pinned_root_vk.as_ref() else {
+        let res = (|| -> Result<IpcClientFinish, PqcError> {
+            if self.state != ClientState::AwaitingServerHello {
                 return Err(PqcError::new(
-                    PqcErrorCode::DowngradeRejected,
-                    "Server sent policy_manifest without an explicitly pinned SLH-DSA root key",
-                ));
-            };
-            manifest.verify(&self.config.floor, pinned_root, self.config.min_policy_seq)?;
-            if manifest.body.ipc_policy != IpcTransportPolicy::Cnsa2Strict {
-                return Err(PqcError::new(
-                    PqcErrorCode::DowngradeRejected,
-                    "Server manifest attempted to downgrade IPC transport policy",
+                    PqcErrorCode::PolicyViolation,
+                    "Unexpected ServerHello in current handshake state",
                 ));
             }
-            if let Some(pinned_pk) = manifest.body.pinned_peer_auth_pk.as_ref() {
-                if !pinned_pk.constant_time_eq(&server_hello.server_auth_vk) {
+            let Some(client_hello) = self.client_hello.as_ref() else {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Unexpected ServerHello in current handshake state",
+                ));
+            };
+            if self.eph_kem_kp.is_none() {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Unexpected ServerHello in current handshake state",
+                ));
+            }
+
+            let server_hello = IpcServerHello::from_value(raw)?;
+            self.config.floor.validate_suite(
+                server_hello.protocol_version,
+                &server_hello.selected_suite,
+                &server_hello.aead,
+                &server_hello.hash,
+            )?;
+            if server_hello.protocol_version < client_hello.min_protocol_version {
+                return Err(PqcError::new(
+                    PqcErrorCode::DowngradeRejected,
+                    "Server selected protocol version below client minimum",
+                ));
+            }
+
+            let mut validated_manifest_seq: Option<(SlhDsaRootVerifyingKey, SignedPolicyManifest)> =
+                None;
+            if let Some(manifest) = server_hello.policy_manifest.as_ref() {
+                let Some(pinned_root) = self.config.pinned_root_vk.as_ref() else {
                     return Err(PqcError::new(
-                        PqcErrorCode::SignatureInvalid,
-                        "Server auth key does not match SLH-DSA-signed policy manifest",
+                        PqcErrorCode::DowngradeRejected,
+                        "Server sent policy_manifest without an explicitly pinned SLH-DSA root key",
+                    ));
+                };
+                manifest.verify(&self.config.floor, pinned_root, self.config.min_policy_seq)?;
+                if manifest.body.ipc_policy != IpcTransportPolicy::Cnsa2Strict {
+                    return Err(PqcError::new(
+                        PqcErrorCode::DowngradeRejected,
+                        "Server manifest attempted to downgrade IPC transport policy",
                     ));
                 }
+                if let Some(pinned_pk) = manifest.body.pinned_peer_auth_pk.as_ref() {
+                    if !pinned_pk.constant_time_eq(&server_hello.server_auth_vk) {
+                        return Err(PqcError::new(
+                            PqcErrorCode::SignatureInvalid,
+                            "Server auth key does not match SLH-DSA-signed policy manifest",
+                        ));
+                    }
+                } else if self.config.pinned_peer_auth_vk.is_none() {
+                    return Err(PqcError::new(
+                        PqcErrorCode::DowngradeRejected,
+                        "Signed manifest lacks pinned_peer_auth_pk and no pinnedPeerAuthVk is configured",
+                    ));
+                }
+                validated_manifest_seq = Some((pinned_root.clone(), manifest.clone()));
+            } else if self.config.pinned_root_vk.is_some() {
+                return Err(PqcError::new(
+                    PqcErrorCode::DowngradeRejected,
+                    "SLH-DSA root key pinned but server omitted signed policy manifest",
+                ));
             } else if self.config.pinned_peer_auth_vk.is_none() {
                 return Err(PqcError::new(
                     PqcErrorCode::DowngradeRejected,
-                    "Signed manifest lacks pinned_peer_auth_pk and no pinnedPeerAuthVk is configured",
+                    "Cnsa2Strict IPC requires pinned server identity (pinnedRootVk or pinnedPeerAuthVk)",
                 ));
             }
-            validated_manifest_seq = Some((pinned_root.clone(), manifest.clone()));
-        } else if self.config.pinned_root_vk.is_some() {
-            return Err(PqcError::new(
-                PqcErrorCode::DowngradeRejected,
-                "SLH-DSA root key pinned but server omitted signed policy manifest",
-            ));
-        } else if self.config.pinned_peer_auth_vk.is_none() {
-            return Err(PqcError::new(
-                PqcErrorCode::DowngradeRejected,
-                "Cnsa2Strict IPC requires pinned server identity (pinnedRootVk or pinnedPeerAuthVk)",
-            ));
-        }
 
-        if let Some(pinned_peer) = self.config.pinned_peer_auth_vk.as_ref() {
-            if !server_hello.server_auth_vk.constant_time_eq(pinned_peer) {
-                return Err(PqcError::new(
-                    PqcErrorCode::SignatureInvalid,
-                    "Server auth verifying key does not match pinned peer key",
-                ));
+            if let Some(pinned_peer) = self.config.pinned_peer_auth_vk.as_ref() {
+                if !server_hello.server_auth_vk.constant_time_eq(pinned_peer) {
+                    return Err(PqcError::new(
+                        PqcErrorCode::SignatureInvalid,
+                        "Server auth verifying key does not match pinned peer key",
+                    ));
+                }
             }
-        }
 
-        let transcript_inputs = HandshakeTranscriptInputs {
-            client_hello,
-            server_nonce: &server_hello.server_nonce,
-            server_auth_vk: &server_hello.server_auth_vk,
-            selected_version: server_hello.protocol_version,
-            selected_suite: &server_hello.selected_suite,
-            aead: &server_hello.aead,
-            hash: &server_hello.hash,
-            policy_manifest: server_hello.policy_manifest.as_ref(),
-        };
-        let transcript =
-            compute_handshake_transcript(&transcript_inputs, &server_hello.kem_ciphertext);
-        server_hello.server_auth_vk.verify(
-            IPC_HANDSHAKE_DOMAIN,
-            &transcript,
-            &server_hello.server_signature,
-        )?;
+            let transcript_inputs = HandshakeTranscriptInputs {
+                client_hello,
+                server_nonce: &server_hello.server_nonce,
+                server_auth_vk: &server_hello.server_auth_vk,
+                selected_version: server_hello.protocol_version,
+                selected_suite: &server_hello.selected_suite,
+                aead: &server_hello.aead,
+                hash: &server_hello.hash,
+                policy_manifest: server_hello.policy_manifest.as_ref(),
+            };
+            let transcript =
+                compute_handshake_transcript(&transcript_inputs, &server_hello.kem_ciphertext);
+            server_hello.server_auth_vk.verify(
+                IPC_HANDSHAKE_DOMAIN,
+                &transcript,
+                &server_hello.server_signature,
+            )?;
 
-        if let Some((pinned_root, manifest)) = validated_manifest_seq {
-            check_and_record_manifest_seq(&pinned_root, manifest.body.policy_seq)?;
-            if let Some(floor_path) = self.config.floor_file_path.as_ref() {
-                ratchet_persisted_floor(
-                    floor_path,
-                    &PersistedPolicyFloor {
-                        min_protocol_version: manifest.body.floor.min_protocol_version,
-                        min_policy_seq: manifest.body.policy_seq,
-                        ipc_policy: manifest.body.ipc_policy,
-                    },
-                )?;
+            let kem_ctx = kem_binding_context(&transcript_inputs);
+            let eph_kem_kp = self.eph_kem_kp.take().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Unexpected ServerHello in current handshake state",
+                )
+            })?;
+            let shared_secret = eph_kem_kp.decapsulate(&kem_ctx, &server_hello.kem_ciphertext)?;
+            let mut keys = derive_ipc_session_keys(&*shared_secret, &transcript)?;
+            let confirmation_mac = hmac_sha384(&keys.finish_mac_key[..], &transcript)?;
+            keys.finish_mac_key.zeroize();
+            let client_signature = self.client_auth_kp.sign(IPC_FINISH_DOMAIN, &transcript)?;
+
+            if let Some((pinned_root, manifest)) = validated_manifest_seq {
+                check_manifest_seq_not_rolled_back(&pinned_root, manifest.body.policy_seq)?;
+                if let Some(floor_path) = self.config.floor_file_path.as_ref() {
+                    ratchet_persisted_floor(
+                        floor_path,
+                        &PersistedPolicyFloor {
+                            min_protocol_version: manifest.body.floor.min_protocol_version,
+                            min_policy_seq: manifest.body.policy_seq,
+                            ipc_policy: manifest.body.ipc_policy,
+                        },
+                    )?;
+                }
+                check_and_record_manifest_seq(&pinned_root, manifest.body.policy_seq)?;
             }
+
+            self.keys = Some(keys);
+            self.state = ClientState::Authenticated;
+            Ok(IpcClientFinish {
+                transcript_hash: transcript.to_vec(),
+                confirmation_mac: confirmation_mac.to_vec(),
+                client_signature,
+            })
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-
-        let kem_ctx = kem_binding_context(&transcript_inputs);
-        let eph_kem_kp = self.eph_kem_kp.take().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Unexpected ServerHello in current handshake state",
-            )
-        })?;
-        let shared_secret = eph_kem_kp.decapsulate(&kem_ctx, &server_hello.kem_ciphertext)?;
-        let mut keys = derive_ipc_session_keys(&*shared_secret, &transcript)?;
-        let confirmation_mac = hmac_sha384(&keys.finish_mac_key[..], &transcript)?;
-        keys.finish_mac_key.zeroize();
-        let client_signature = self.client_auth_kp.sign(IPC_FINISH_DOMAIN, &transcript)?;
-
-        self.keys = Some(keys);
-        self.state = ClientState::Authenticated;
-        Ok(IpcClientFinish {
-            transcript_hash: transcript.to_vec(),
-            confirmation_mac: confirmation_mac.to_vec(),
-            client_signature,
-        })
+        res
     }
 
     pub fn encrypt_outgoing_object(
         &mut self,
         payload: &Value,
     ) -> Result<IpcEncryptedFrame, PqcError> {
-        if self.state != ClientState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<IpcEncryptedFrame, PqcError> {
+            if self.state != ClientState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                )
+            })?;
+            let frame =
+                seal_authenticated_frame(keys, Direction::C2s, self.next_send_seq, payload)?;
+            self.next_send_seq += 1;
+            Ok(frame)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            )
-        })?;
-        let frame = seal_authenticated_frame(keys, Direction::C2s, self.next_send_seq, payload)?;
-        self.next_send_seq += 1;
-        Ok(frame)
+        res
     }
 
     pub fn encrypt_outgoing_frame_line(&mut self, payload: &Value) -> Result<Vec<u8>, PqcError> {
-        if self.state != ClientState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<Vec<u8>, PqcError> {
+            if self.state != ClientState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot encrypt frame before authentication completes",
+                )
+            })?;
+            let line =
+                seal_authenticated_frame_line(keys, Direction::C2s, self.next_send_seq, payload)?;
+            self.next_send_seq += 1;
+            Ok(line)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot encrypt frame before authentication completes",
-            )
-        })?;
-        let line =
-            seal_authenticated_frame_line(keys, Direction::C2s, self.next_send_seq, payload)?;
-        self.next_send_seq += 1;
-        Ok(line)
+        res
     }
 
     pub fn decrypt_incoming_frame(&mut self, raw: &Value) -> Result<Map<String, Value>, PqcError> {
-        if self.state != ClientState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<Map<String, Value>, PqcError> {
+            if self.state != ClientState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                )
+            })?;
+            let (payload, next_seq) =
+                open_authenticated_frame(keys, Direction::S2c, self.expected_recv_seq, raw)?;
+            self.expected_recv_seq = next_seq;
+            Ok(payload)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            )
-        })?;
-        let (payload, next_seq) =
-            open_authenticated_frame(keys, Direction::S2c, self.expected_recv_seq, raw)?;
-        self.expected_recv_seq = next_seq;
-        Ok(payload)
+        res
     }
 
     pub fn decrypt_incoming_frame_bytes(
         &mut self,
         line_bytes: &[u8],
     ) -> Result<Map<String, Value>, PqcError> {
-        if self.state != ClientState::Authenticated {
-            return Err(PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            ));
+        let res = (|| -> Result<Map<String, Value>, PqcError> {
+            if self.state != ClientState::Authenticated {
+                return Err(PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                ));
+            }
+            let keys = self.keys.as_ref().ok_or_else(|| {
+                PqcError::new(
+                    PqcErrorCode::PolicyViolation,
+                    "Cannot decrypt frame before authentication completes",
+                )
+            })?;
+            let (payload, next_seq) = open_authenticated_frame_bytes(
+                keys,
+                Direction::S2c,
+                self.expected_recv_seq,
+                line_bytes,
+            )?;
+            self.expected_recv_seq = next_seq;
+            Ok(payload)
+        })();
+        if res.is_err() {
+            self.destroy();
         }
-        let keys = self.keys.as_ref().ok_or_else(|| {
-            PqcError::new(
-                PqcErrorCode::PolicyViolation,
-                "Cannot decrypt frame before authentication completes",
-            )
-        })?;
-        let (payload, next_seq) = open_authenticated_frame_bytes(
-            keys,
-            Direction::S2c,
-            self.expected_recv_seq,
-            line_bytes,
-        )?;
-        self.expected_recv_seq = next_seq;
-        Ok(payload)
+        res
     }
 
     /// Splits an authenticated client session into independent read/write frame encryptors.
@@ -1214,17 +1319,19 @@ impl PqcIpcClientSession {
         mut self,
     ) -> Result<(PqcFrameReader, PqcFrameWriter), PqcError> {
         if self.state != ClientState::Authenticated {
+            self.destroy();
             return Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
                 "Cannot split client session before authentication completes",
             ));
         }
-        let keys = self.keys.take().ok_or_else(|| {
-            PqcError::new(
+        let Some(keys) = self.keys.take() else {
+            self.destroy();
+            return Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
                 "Cannot split client session without session keys",
-            )
-        })?;
+            ));
+        };
         Ok(split_session_keys(
             keys,
             Direction::S2c,
@@ -1236,6 +1343,7 @@ impl PqcIpcClientSession {
 
     pub fn destroy(&mut self) {
         self.state = ClientState::Closed;
+        self.client_hello = None;
         self.eph_kem_kp = None;
         self.keys = None;
     }
@@ -1247,6 +1355,7 @@ pub struct PqcFrameReader {
     transcript_hash: Zeroizing<[u8; SHA384_DIGEST_LEN]>,
     direction: Direction,
     expected_recv_seq: u64,
+    closed: bool,
 }
 
 /// Encrypts outgoing frames for an authenticated PQC IPC connection.
@@ -1255,6 +1364,7 @@ pub struct PqcFrameWriter {
     transcript_hash: Zeroizing<[u8; SHA384_DIGEST_LEN]>,
     direction: Direction,
     next_send_seq: u64,
+    closed: bool,
 }
 
 fn split_session_keys(
@@ -1274,57 +1384,131 @@ fn split_session_keys(
         transcript_hash: keys.transcript_hash.clone(),
         direction: recv_dir,
         expected_recv_seq,
+        closed: false,
     };
     let writer = PqcFrameWriter {
         send_key,
         transcript_hash: keys.transcript_hash,
         direction: send_dir,
         next_send_seq,
+        closed: false,
     };
     (reader, writer)
 }
 
 impl PqcFrameReader {
+    pub fn transcript_hash(&self) -> &[u8; SHA384_DIGEST_LEN] {
+        &self.transcript_hash
+    }
+
+    fn close_and_zeroize(&mut self) {
+        self.closed = true;
+        self.recv_key.zeroize();
+        self.transcript_hash.zeroize();
+    }
+
     pub fn decrypt_incoming_frame(&mut self, raw: &Value) -> Result<Map<String, Value>, PqcError> {
-        let (payload, next_seq) = open_frame_with_key(
+        if self.closed {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                "Cannot decrypt frame on closed PQC frame reader",
+            ));
+        }
+        match open_frame_with_key(
             &self.recv_key[..],
             &self.transcript_hash,
             self.direction,
             self.expected_recv_seq,
             raw,
-        )?;
-        self.expected_recv_seq = next_seq;
-        Ok(payload)
+        ) {
+            Ok((payload, next_seq)) => {
+                self.expected_recv_seq = next_seq;
+                Ok(payload)
+            }
+            Err(err) => {
+                self.close_and_zeroize();
+                Err(err)
+            }
+        }
     }
 
     pub fn decrypt_incoming_frame_bytes(
         &mut self,
         line_bytes: &[u8],
     ) -> Result<Map<String, Value>, PqcError> {
-        let (payload, next_seq) = open_frame_bytes_with_key(
+        if self.closed {
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                "Cannot decrypt frame on closed PQC frame reader",
+            ));
+        }
+        match open_frame_bytes_with_key(
             &self.recv_key[..],
             &self.transcript_hash,
             self.direction,
             self.expected_recv_seq,
             line_bytes,
-        )?;
-        self.expected_recv_seq = next_seq;
-        Ok(payload)
+        ) {
+            Ok((payload, next_seq)) => {
+                self.expected_recv_seq = next_seq;
+                Ok(payload)
+            }
+            Err(err) => {
+                self.close_and_zeroize();
+                Err(err)
+            }
+        }
     }
 }
 
 impl PqcFrameWriter {
+    pub fn transcript_hash(&self) -> &[u8; SHA384_DIGEST_LEN] {
+        &self.transcript_hash
+    }
+
+    fn close_and_zeroize(&mut self) {
+        self.closed = true;
+        self.send_key.zeroize();
+        self.transcript_hash.zeroize();
+    }
+
     pub fn encrypt_outgoing_frame_line(&mut self, payload: &Value) -> Result<Vec<u8>, PqcError> {
-        if self.next_send_seq > MAX_JS_SAFE_INT || self.next_send_seq.checked_add(1).is_none() {
+        if self.closed {
             return Err(PqcError::new(
                 PqcErrorCode::PolicyViolation,
-                "IPC sequence overflow",
+                "Cannot encrypt frame on closed PQC frame writer",
+            ));
+        }
+        if self.next_send_seq == 0
+            || self.next_send_seq > MAX_AEAD_FRAME_SEQ
+            || self.next_send_seq.checked_add(1).is_none()
+        {
+            self.close_and_zeroize();
+            return Err(PqcError::new(
+                PqcErrorCode::PolicyViolation,
+                format!("IPC AES-GCM frame sequence limit exceeded (max {MAX_AEAD_FRAME_SEQ})"),
             ));
         }
         let aad = ipc_frame_aad(self.direction, self.next_send_seq, &self.transcript_hash);
-        let plaintext = serialize_object_payload_zeroizing(payload)?;
-        let line =
-            encode_encrypted_frame_line(self.next_send_seq, &self.send_key[..], &aad, &plaintext)?;
+        let plaintext = match serialize_object_payload_zeroizing(payload) {
+            Ok(pt) => pt,
+            Err(err) => {
+                self.close_and_zeroize();
+                return Err(err);
+            }
+        };
+        let line = match encode_encrypted_frame_line(
+            self.next_send_seq,
+            &self.send_key[..],
+            &aad,
+            &plaintext,
+        ) {
+            Ok(l) => l,
+            Err(err) => {
+                self.close_and_zeroize();
+                return Err(err);
+            }
+        };
         self.next_send_seq += 1;
         Ok(line)
     }

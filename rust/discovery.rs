@@ -189,11 +189,27 @@ fn validate_discovery_info(info: DiscoveryInfo) -> Result<DiscoveryInfo, String>
     Ok(info)
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn assert_owned_by_current_user(meta: &fs::Metadata, label: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let uid = unsafe { libc::geteuid() } as u32;
+        // SAFETY: `getuid` has no preconditions.
+        let uid = unsafe { libc::getuid() };
         if meta.uid() != uid {
             return Err(format!("{label} is not owned by the current user"));
         }
@@ -203,6 +219,11 @@ fn assert_owned_by_current_user(meta: &fs::Metadata, label: &str) -> Result<(), 
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(existing) = fs::symlink_metadata(dir) {
+        if is_symlink_or_reparse(&existing) || !existing.file_type().is_dir() {
+            return Err("Chrome Controller discovery path must be a real directory".to_string());
+        }
+    }
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -213,36 +234,77 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     builder
         .create(dir)
         .map_err(|e| format!("Failed creating discovery dir: {e}"))?;
-    let meta =
-        fs::symlink_metadata(dir).map_err(|e| format!("Failed inspecting discovery dir: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err("Chrome Controller discovery path must be a real directory".to_string());
-    }
-    assert_owned_by_current_user(&meta, "Chrome Controller discovery directory")?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if (meta.mode() & 0o077) != 0 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("Failed setting discovery dir mode: {e}"))?;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+            .map_err(|e| {
+                format!("Chrome Controller discovery path must be a real directory: {e}")
+            })?;
+        let meta = dir_file
+            .metadata()
+            .map_err(|e| format!("Failed inspecting discovery dir: {e}"))?;
+        if !meta.file_type().is_dir() {
+            return Err("Chrome Controller discovery path must be a real directory".to_string());
         }
+        assert_owned_by_current_user(&meta, "Chrome Controller discovery directory")?;
+        if (meta.mode() & 0o077) != 0 {
+            // SAFETY: `dir_file` is an open directory fd opened with O_DIRECTORY | O_NOFOLLOW.
+            let rc = unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) };
+            if rc != 0 {
+                return Err(format!(
+                    "Failed setting discovery dir mode: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("Failed inspecting discovery dir: {e}"))?;
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+            return Err("Chrome Controller discovery path must be a real directory".to_string());
+        }
+        assert_owned_by_current_user(&meta, "Chrome Controller discovery directory")?;
     }
     Ok(())
 }
 
 fn assert_private_dir(dir: &Path) -> Result<(), String> {
-    let meta =
-        fs::symlink_metadata(dir).map_err(|e| format!("Failed inspecting discovery dir: {e}"))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err("Chrome Controller discovery path must be a real directory".to_string());
-    }
-    assert_owned_by_current_user(&meta, "Chrome Controller discovery directory")?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)
+            .map_err(|e| {
+                format!("Chrome Controller discovery path must be a real directory: {e}")
+            })?;
+        let meta = dir_file
+            .metadata()
+            .map_err(|e| format!("Failed inspecting discovery dir: {e}"))?;
+        if !meta.file_type().is_dir() {
+            return Err("Chrome Controller discovery path must be a real directory".to_string());
+        }
+        assert_owned_by_current_user(&meta, "Chrome Controller discovery directory")?;
         if (meta.mode() & 0o077) != 0 {
             return Err("Chrome Controller discovery directory is not private".to_string());
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(dir)
+            .map_err(|e| format!("Failed inspecting discovery dir: {e}"))?;
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+            return Err("Chrome Controller discovery path must be a real directory".to_string());
+        }
+        assert_owned_by_current_user(&meta, "Chrome Controller discovery directory")?;
     }
     Ok(())
 }
@@ -313,6 +375,13 @@ pub fn write_discovery(instance: &str, info: DiscoveryInfo) -> Result<(), String
 }
 
 fn open_private_discovery_file(file: &Path) -> Option<(fs::File, fs::Metadata)> {
+    #[cfg(windows)]
+    {
+        let sym_meta = fs::symlink_metadata(file).ok()?;
+        if is_symlink_or_reparse(&sym_meta) || !sym_meta.file_type().is_file() {
+            return None;
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -322,7 +391,10 @@ fn open_private_discovery_file(file: &Path) -> Option<(fs::File, fs::Metadata)> 
     }
     let opened = opts.open(file).ok()?;
     let meta = opened.metadata().ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_DISCOVERY_BYTES as u64 {
+    if is_symlink_or_reparse(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_DISCOVERY_BYTES as u64
+    {
         return None;
     }
     assert_owned_by_current_user(&meta, "Chrome Controller discovery file").ok()?;
@@ -391,13 +463,23 @@ pub fn remove_discovery_in(dir: &Path, instance: &str, expected: Option<&Discove
     let Ok(current_meta) = fs::symlink_metadata(&file) else {
         return;
     };
-    if current_meta.file_type().is_symlink() || !current_meta.file_type().is_file() {
+    if is_symlink_or_reparse(&current_meta) || !current_meta.file_type().is_file() {
         return;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if current_meta.dev() != opened_meta.dev() || current_meta.ino() != opened_meta.ino() {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if current_meta.creation_time() != opened_meta.creation_time()
+            || current_meta.last_write_time() != opened_meta.last_write_time()
+            || current_meta.file_size() != opened_meta.file_size()
+        {
             return;
         }
     }

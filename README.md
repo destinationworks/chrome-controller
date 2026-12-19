@@ -1,9 +1,9 @@
 # Chrome Controller (`p agent extension`)
 
 [![Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-v1.4.0-blue.svg?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/p-agent-extension/gocbenlgkgeaiifofilndbnaeigpplca)
-[![GitHub](https://img.shields.io/badge/GitHub-Repository-black.svg?logo=github)](https://github.com/dst0/chrome-controller)
+[![GitHub](https://img.shields.io/badge/GitHub-Repository-black.svg?logo=github)](https://github.com/destinationworks/chrome-controller)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/Tests-Passing-brightgreen.svg)](test)
+[![Tests](https://img.shields.io/badge/Tests-Passing-brightgreen.svg)](.github/workflows/ci.yml)
 
 A secure, local Chrome browser control bridge for AI agents (Claude Desktop, Antigravity, Cursor, Windsurf, OpenCode, and Pi).
 
@@ -39,7 +39,7 @@ In your terminal, clone this repository and register the native host launcher fo
 
 ```bash
 # 1. Clone this repository
-git clone https://github.com/dst0/chrome-controller.git
+git clone https://github.com/destinationworks/chrome-controller.git
 cd chrome-controller
 
 # 2. Build & install the stable release binary (~/.chrome-controller/bin/chrome-controller)
@@ -65,7 +65,7 @@ Repository development requires Node.js 22.19 or newer for the pinned Pi SDK.
 
 ### Step 1: Clone and Build
 ```bash
-git clone https://github.com/dst0/chrome-controller.git
+git clone https://github.com/destinationworks/chrome-controller.git
 cd chrome-controller
 npm install
 npm run build
@@ -99,7 +99,7 @@ npm run install-host <YOUR_LOCAL_EXTENSION_ID>
 
 ## 🤖 Agent & MCP Configuration
 
-Chrome Controller provides a standard [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server in the compiled single binary (`~/.chrome-controller/bin/chrome-controller mcp` after `npm run reinstall`, or `npm run mcp`).
+Chrome Controller provides a standard [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server in the compiled single binary (`~/.chrome-controller/bin/chrome-controller mcp` after `npm run reinstall`, or `npm run --silent mcp` so npm banner output does not corrupt stdio JSON-RPC).
 
 ### Installing & Reinstalling the Stable Binary
 
@@ -176,7 +176,7 @@ The extension accepts relay credentials only through its authenticated Native Me
 - **Title Prefix**: Controlled tab titles are prefixed with `🤖 ` while under automation.
 - **Zero Open Ports**: In Native Messaging mode, communication uses Chrome stdio framing and an isolated Unix socket (`~/.chrome-controller/run/chrome-controller.sock` with `0600` permissions inside a `0700` directory). The client also rejects non-private socket files or parent directories, and external IPC requests cannot set the reserved `sensitive`, `guardValue`, or `guardTtlSeconds` fields used only by internal guarded flows.
 - **Secure Clipboard Output Guards**: The native Unix-socket host accepts the internal `extractSecretGuarded` integration action. It builds and runs a fused extraction/page-mask expression, suppresses concurrent browser events, then stores TTL-bound raw/JSON-escaped/percent-encoded/derived patterns only in memory before returning the value to Secure Clipboard. Later IPC results, errors, and native event logs are recursively redacted. Protected-tab expiry metadata is mirrored to `chrome.storage.session`, so service-worker or native-host restarts continue to block native, batch, debugger-event, and paired-relay output until expiry. The lock is re-checked between sequential batch items and before any non-guarded result or error is sent. A sequential batch in flight when a guarded action starts runs no further items, and any request that overlapped a guarded action returns only the lock error, even if the guard has expired by the time it finishes. An action already running (one request, or every item of a parallel batch) still finishes its own browser calls. Uncertain failures close the source tab or quarantine further output.
-- **Strict Least-Privilege Permissions**: The extension does not request permissions for `cookies` or `history`. Its `storage` permission is used only for session-scoped relay pairing and protected-tab expiry metadata; that state is not exposed to content scripts and is cleared when the browser session ends.
+- **Strict Least-Privilege Permissions**: The extension does not request permissions for `cookies` or `history`. Its `storage` permission is used for session-scoped relay pairing and protected-tab expiry metadata in `chrome.storage.session` (cleared when the browser session ends), plus a random per-profile identifier (`chromeControllerProfileId`) persisted in `chrome.storage.local` for multi-profile routing; neither store is exposed to content scripts.
 - **Cleanup Tabs Command**: Use the `chrome_cleanup_ai_tabs` tool with `closeTabs: true`; relay credentials are never documented or logged as command-line arguments.
 
 ---

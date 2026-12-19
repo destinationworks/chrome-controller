@@ -53,6 +53,7 @@ pub const SLHDSA_SHA2_256F_SEED_LEN: usize = 96;
 pub const MAX_AEAD_CIPHERTEXT_BYTES: usize = 64 * 1024 * 1024 + AES_GCM_TAG_LEN;
 pub const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024;
 pub const MAX_KEY_FILE_BYTES: usize = 65536;
+pub(crate) const MAX_JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 
 pub const CRYPTO_SUITE_CNSA2: &str = "cnsa2_hybrid_pqc_v1";
 pub const AEAD_PROFILE_AES256_GCM: &str = "aes256_gcm";

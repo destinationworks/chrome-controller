@@ -338,11 +338,6 @@
   display: none !important;
 }
 
-body:has(#chrome-controller-overlay-root.chrome-controller-hidden-overlay) #chrome-controller-badges-container,
-html:has(#chrome-controller-overlay-root.chrome-controller-hidden-overlay) #chrome-controller-badges-container {
-  display: none !important;
-}
-
 
 .chrome-controller-cursor {
   position: fixed;

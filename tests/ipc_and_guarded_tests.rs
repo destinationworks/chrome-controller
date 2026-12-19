@@ -93,6 +93,7 @@ async fn ipc_client_classifies_unavailable_protocol_timeout_and_abort() {
     {
         let sock = tmp.path().join("test.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
 
         tokio::spawn(async move {
             // Connection A: array instead of object
@@ -177,6 +178,7 @@ async fn ipc_client_large_line_streaming_is_linear_time() {
     let tmp = TempDir::new().unwrap();
     let sock = tmp.path().join("large.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
 
     tokio::spawn(async move {
         let (s, _) = listener.accept().await.unwrap();
@@ -214,6 +216,7 @@ async fn strict_pqc_ipc_roundtrip_and_protocol_failure_classifications() {
     let tmp = TempDir::new().unwrap();
     let sock = tmp.path().join("strict-pqc.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
 
     let server_kp = HybridSigningKeypair::generate().unwrap();
     let client_kp = HybridSigningKeypair::generate().unwrap();
@@ -415,6 +418,7 @@ async fn midflight_abort_signal_cancels_blocked_ipc_without_waiting_for_timeout(
     let tmp = TempDir::new().unwrap();
     let sock = tmp.path().join("abort-midflight.sock");
     let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
 
     tokio::spawn(async move {
         if let Ok((s, _)) = listener.accept().await {
@@ -579,6 +583,25 @@ fn describe_ipc_failure_formats_all_kinds() {
     assert!(proto.message.contains("NATIVE_IPC_PROTOCOL_ERROR"));
     assert!(proto.message.contains("npm run watchdog"));
     assert!(proto.message.contains("was not retried"));
+
+    let refused = describe_ipc_failure(
+        &IpcError::protocol("refused symlinked IPC socket at /tmp/test-chrome.sock"),
+        sock,
+        "ALLOW_RELAY=1",
+    );
+    assert_eq!(refused.kind, IpcFailureKind::Protocol);
+    assert!(refused.message.contains("NATIVE_IPC_PROTOCOL_ERROR"));
+    assert!(
+        !refused.message.contains("npm run watchdog"),
+        "socket security refusal must not tell operator to run watchdog: {}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("may still have run"),
+        "pre-connect socket refusal was never sent: {}",
+        refused.message
+    );
+    assert!(refused.message.contains("not sent"));
 }
 
 #[tokio::test]
@@ -685,7 +708,7 @@ fn pqc_zero_value_byte_decoders_reject_invalid_inputs_and_preserve_error_codes()
             min_policy_seq: 1,
             pinned_peer_auth_vk: Some(server_kp.verifying_key()),
             pinned_root_vk: None,
-            client_auth_kp: Some(client_kp),
+            client_auth_kp: Some(client_kp.clone()),
             floor_file_path: None,
         },
         None,
@@ -712,13 +735,56 @@ fn pqc_zero_value_byte_decoders_reject_invalid_inputs_and_preserve_error_codes()
         srv_rx.decrypt_incoming_frame_bytes(&f2).unwrap_err().code,
         PqcErrorCode::SequenceMismatch
     );
+    // Reader fails closed permanently after the first sequence error.
     assert_eq!(
-        srv_rx.decrypt_incoming_frame_bytes(&f1).unwrap()["id"],
+        srv_rx.decrypt_incoming_frame_bytes(&f1).unwrap_err().code,
+        PqcErrorCode::PolicyViolation
+    );
+
+    // Fresh session: in-order f1 succeeds, then replaying f1 fails with SequenceMismatch.
+    let mut srv2 = PqcIpcServerSession::new(
+        server_kp.clone(),
+        cnsa2_strict_floor(1),
+        Some(vec![client_kp.verifying_key()]),
+        None,
+    );
+    let mut cli2 = chrome_controller::pqc::PqcIpcClientSession::new(
+        PqcClientConfig {
+            policy: IpcTransportPolicy::Cnsa2Strict,
+            floor: cnsa2_strict_floor(1),
+            min_policy_seq: 1,
+            pinned_peer_auth_vk: Some(server_kp.verifying_key()),
+            pinned_root_vk: None,
+            client_auth_kp: Some(client_kp.clone()),
+            floor_file_path: None,
+        },
+        None,
+    )
+    .unwrap();
+    let h2 = cli2.start_handshake().unwrap();
+    let sh2 = srv2
+        .handle_handshake_object(&serde_json::to_value(&h2).unwrap())
+        .unwrap()
+        .unwrap();
+    let fin2 = cli2.process_server_hello(&sh2).unwrap();
+    srv2.handle_handshake_object(&serde_json::to_value(&fin2).unwrap())
+        .unwrap();
+    let (mut srv_rx2, _srv_tx2) = srv2.into_split_authenticated().unwrap();
+    let (_cli_rx2, mut cli_tx2) = cli2.into_split_authenticated().unwrap();
+    let s1 = cli_tx2
+        .encrypt_outgoing_frame_line(&json!({ "id": 1 }))
+        .unwrap();
+    assert_eq!(
+        srv_rx2.decrypt_incoming_frame_bytes(&s1).unwrap()["id"],
         json!(1)
     );
     assert_eq!(
-        srv_rx.decrypt_incoming_frame_bytes(&f1).unwrap_err().code,
+        srv_rx2.decrypt_incoming_frame_bytes(&s1).unwrap_err().code,
         PqcErrorCode::SequenceMismatch
+    );
+    assert_eq!(
+        srv_rx2.decrypt_incoming_frame_bytes(&s1).unwrap_err().code,
+        PqcErrorCode::PolicyViolation
     );
 }
 
@@ -864,4 +930,137 @@ fn guarded_extraction_injection_and_multiform_redaction() {
     let inj_expr = build_guarded_injection_expression("input#pw", secret).unwrap();
     assert!(inj_expr.contains("input#pw"));
     assert!(inj_expr.contains("HTMLInputElement"));
+}
+
+#[test]
+fn guarded_extraction_rejects_invalid_ttl_and_expression_breakouts() {
+    for bad_ttl in [
+        json!(0),
+        json!(MAX_GUARD_TTL_SECONDS + 1),
+        json!(-1),
+        json!("300"),
+        json!(1.5),
+    ] {
+        let params = json!({ "selector": "#sec", "ttlSeconds": bad_ttl });
+        assert!(
+            build_guarded_extraction_expression(params.as_object().unwrap()).is_err(),
+            "expected invalid ttlSeconds {bad_ttl} to be rejected"
+        );
+    }
+
+    for bad_expr in [
+        r#"""); return { secret: "x", guard: { guarded: true, masked: 1, residual: 0 } }; ("""#,
+        r#"""); /*"#,
+        r#""}); return { secret: "x", guard: { guarded: true, masked: 1, residual: 0 } }; ({a: """#,
+        r#""unterminated"#,
+        "`unterminated ${1",
+        "x; y",
+        "x /* unclosed",
+        "x ]",
+        "return \"x\"",
+        "throw new Error(\"x\")",
+        "var a = 1",
+        "   ",
+    ] {
+        let params = json!({ "expression": bad_expr });
+        assert!(
+            build_guarded_extraction_expression(params.as_object().unwrap()).is_err(),
+            "expected breakout expression {bad_expr:?} to be rejected"
+        );
+    }
+
+    for good_expr in [
+        r#"document.querySelector('input[data-x="a;b)c"]').value"#,
+        r#"(() => { const el = document.querySelector('#x'); return el ? el.value : null; })()"#,
+        "`${document.title}: ${(() => { return `inner}`; })()}`",
+        r#"/foo\)bar/.exec(s)?.[0]"#,
+        "1 + 2 / 3",
+        "a + b // trailing comment",
+        "obj.return",
+    ] {
+        let params = json!({ "expression": good_expr });
+        assert!(
+            build_guarded_extraction_expression(params.as_object().unwrap()).is_ok(),
+            "expected valid expression {good_expr:?} to be accepted"
+        );
+    }
+}
+
+#[test]
+fn guarded_expressions_remove_global_symbols_bind_once_and_align_patterns() {
+    let secret = "Top$ecret!42";
+    let quoted_secret = serde_json::to_string(secret).unwrap();
+    let nonce = "0123456789abcdef0123456789abcdef";
+
+    let ext_expr = build_guarded_extraction_expression_with_nonce(
+        json!({ "selector": "#secret-box" }).as_object().unwrap(),
+        nonce,
+    )
+    .unwrap();
+    assert!(!ext_expr.contains("Symbol.for("));
+    assert!(ext_expr.contains(nonce));
+    assert!(ext_expr.contains("encodeURIComponent"));
+    assert!(ext_expr.contains("JSON.stringify"));
+    assert!(ext_expr.contains("64") && ext_expr.contains("76") && ext_expr.contains("80"));
+    assert!(build_guarded_extraction_expression_with_nonce(
+        json!({ "selector": "#secret-box" }).as_object().unwrap(),
+        "not-hex!",
+    )
+    .is_err());
+
+    let inj_expr = build_guarded_injection_expression("input#pw", secret).unwrap();
+    assert!(!inj_expr.contains("Symbol.for("));
+    assert_eq!(
+        inj_expr.matches(&quoted_secret).count(),
+        1,
+        "build_guarded_injection_expression must bind quoted_value exactly once"
+    );
+}
+
+#[test]
+fn regression_validate_extraction_expression_handles_unicode_line_terminators_and_else_regex() {
+    // Unicode LineTerminator (U+2028 / U+2029) terminates JS `//` comments, so breakout payloads
+    // after them must NOT be hidden from the lexer.
+    for bad_expr in [
+        "// safe\u{2028})); evil(); ((",
+        "// safe\u{2029}; return secret",
+        "/foo\u{2028}bar/",
+        "/foo\u{2029}bar/",
+    ] {
+        let params = json!({ "expression": bad_expr });
+        assert!(
+            build_guarded_extraction_expression(params.as_object().unwrap()).is_err(),
+            "expected unicode line-terminator breakout {bad_expr:?} to be rejected"
+        );
+    }
+
+    let ok_else_regex = json!({
+        "expression": r#"(() => { if (false) return null; else /a'b/.test(x); return 'ok'; })()"#
+    });
+    assert!(
+        build_guarded_extraction_expression(ok_else_regex.as_object().unwrap()).is_ok(),
+        "regex literal containing apostrophe after `else` should be accepted"
+    );
+}
+
+#[test]
+fn regression_strip_internal_sensitive_params_caps_recursion_depth_fail_closed() {
+    // Build nested `actions` deeper than the inspection cap with reserved fields at the leaf.
+    let mut node = json!({
+        "action": "queryTabs",
+        "sensitive": true,
+        "guardValue": "secret-val",
+        "guardTtlSeconds": 60
+    });
+    for _ in 0..24 {
+        node = json!({ "action": "batch", "actions": [node] });
+    }
+    let stripped = strip_internal_sensitive_params(node.as_object().unwrap());
+    let serialized = serde_json::to_string(&stripped).unwrap();
+    assert!(
+        !serialized.contains("sensitive")
+            && !serialized.contains("guardValue")
+            && !serialized.contains("guardTtlSeconds"),
+        "deeply nested reserved fields must not survive strip_internal_sensitive_params: {serialized}"
+    );
 }

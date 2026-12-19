@@ -1,9 +1,9 @@
 {
   "name": "com.dst.chrome_controller",
   "description": "Chrome Controller Native Messaging Host for AI Agents",
-  "path": "/path/to/chrome-controller/scripts/native-host-launcher.sh",
+  "path": "~/.chrome-controller/bin/chrome-controller",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://*/"
+    "chrome-extension://<YOUR_32_CHAR_EXTENSION_ID>/"
   ]
 }

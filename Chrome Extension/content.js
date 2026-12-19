@@ -1,49 +1,103 @@
+const IS_TOP_FRAME = window === window.top;
 const ROOT_ID = 'chrome-controller-overlay-root';
 const BADGE_CONTAINER_ID = 'chrome-controller-badges-container';
 const MAX_FEED_ITEMS = 5;
 const TITLE_PREFIX = '🤖 ';
-const ROBOT_FAVICON_ID = 'chrome-controller-robot-favicon';
-const STORAGE_KEY_HIDE_OVERLAY = 'chrome_controller_hide_overlay';
-const STORAGE_KEY_HUD_POS = 'chrome_controller_hud_pos';
+const PX_VALUE_RE = /^\d{1,5}px$/;
+const SENSITIVE_AUTOCOMPLETE_TOKENS = new Set([
+  'current-password',
+  'new-password',
+  'one-time-code',
+  'cc-number',
+  'cc-csc',
+  'cc-exp',
+  'cc-exp-month',
+  'cc-exp-year',
+]);
+const NON_EDITABLE_INPUT_TYPES = new Set([
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+  'image',
+  'file',
+  'range',
+  'color',
+]);
 
-function getStoredOverlayHidden() {
-  try {
-    return sessionStorage.getItem(STORAGE_KEY_HIDE_OVERLAY) === 'true';
-  } catch {
-    return false;
-  }
+// Keep private isolated-world element references so page DOM clobbering
+// (e.g., pre-inserting <div id="chrome-controller-overlay-root">) cannot hijack
+// or conceal extension nodes.
+let overlayRoot = null;
+let badgeContainerEl = null;
+
+function validHudPosition(pos) {
+  if (!pos || typeof pos !== 'object' || Array.isArray(pos)) return null;
+  if (typeof pos.left !== 'string' || typeof pos.top !== 'string') return null;
+  if (!PX_VALUE_RE.test(pos.left) || !PX_VALUE_RE.test(pos.top)) return null;
+  return { left: pos.left, top: pos.top };
 }
 
-function setStoredOverlayHidden(hidden) {
+function sendExtensionMessage(message) {
   try {
-    if (hidden) {
-      sessionStorage.setItem(STORAGE_KEY_HIDE_OVERLAY, 'true');
-    } else {
-      sessionStorage.removeItem(STORAGE_KEY_HIDE_OVERLAY);
+    if (typeof chrome !== 'undefined' && chrome?.runtime?.sendMessage) {
+      const result = chrome.runtime.sendMessage(message);
+      if (result && typeof result.then === 'function') {
+        return result.catch(() => null);
+      }
+      return Promise.resolve(result ?? null);
     }
   } catch {
-    // Ignore storage errors on restricted origins
+    // Ignore messaging errors when context is invalidated
   }
+  return Promise.resolve(null);
 }
 
-function getStoredHudPosition() {
-  try {
-    const raw = sessionStorage.getItem(STORAGE_KEY_HUD_POS);
-    if (raw) return JSON.parse(raw);
-  } catch {
-    // Ignore storage errors
-  }
-  return null;
+function applyHudPosition(root, pos) {
+  const valid = validHudPosition(pos);
+  if (!valid || !root) return;
+  const hudEl = root.querySelector('.chrome-controller-hud');
+  if (!hudEl) return;
+  hudEl.style.left = valid.left;
+  hudEl.style.top = valid.top;
+  hudEl.style.right = 'auto';
+  hudEl.style.bottom = 'auto';
 }
 
 function setStoredHudPosition(left, top) {
-  try {
-    if (left && top) {
-      sessionStorage.setItem(STORAGE_KEY_HUD_POS, JSON.stringify({ left, top }));
-    }
-  } catch {
-    // Ignore storage errors
+  const valid = validHudPosition({ left, top });
+  if (!valid) return;
+  state.hudPosition = valid;
+  void sendExtensionMessage({ action: 'setHudPosition', left: valid.left, top: valid.top });
+}
+
+function isSensitiveInput(el) {
+  if (!el || el.nodeType !== 1) return false;
+  const tag = String(el.tagName || '').toUpperCase();
+  const propType = String(el.type || '').trim().toLowerCase();
+  const attrType = String(el.getAttribute?.('type') || '').trim().toLowerCase();
+  if (tag === 'INPUT' && (propType === 'password' || attrType === 'password')) return true;
+  const autocomplete = String(el.getAttribute?.('autocomplete') || '').trim().toLowerCase();
+  if (autocomplete) {
+    const tokens = autocomplete.split(/\s+/);
+    if (tokens.some((token) => SENSITIVE_AUTOCOMPLETE_TOKENS.has(token))) return true;
   }
+  return false;
+}
+
+function isEditableTarget(target) {
+  if (!target || target.nodeType !== 1) return false;
+  const tag = String(target.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = String(target.type || target.getAttribute?.('type') || 'text').toLowerCase();
+    return !NON_EDITABLE_INPUT_TYPES.has(type);
+  }
+  if (target.isContentEditable) return true;
+  return Boolean(
+    target.closest?.('[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]')
+  );
 }
 
 const state = {
@@ -56,10 +110,15 @@ const state = {
   audioMuted: true,
   lastSoundAt: 0,
   sparkleTimer: null,
-  overlayHidden: getStoredOverlayHidden(),
+  overlayHidden: false,
+  hudPosition: null,
 };
 
 // ── Continuous Error Logging Ring Buffer ────────────────────────────────────
+// NOTE: This content script runs in MV3's ISOLATED world, where monkey-patching
+// `console.error` cannot observe page-world console calls. Only `window` error
+// and unhandledrejection events cross worlds; use CDP `getConsoleLogs`
+// (`Runtime.consoleAPICalled`) to capture page-world console output.
 const capturedErrors = [];
 const MAX_CAPTURED_ERRORS = 50;
 
@@ -78,35 +137,15 @@ function recordError(type, message, source, lineno, colno, stack) {
   }
 }
 
-window.addEventListener('error', (event) => {
-  recordError('error', event.message, event.filename, event.lineno, event.colno, event.error?.stack);
-});
+if (IS_TOP_FRAME) {
+  window.addEventListener('error', (event) => {
+    recordError('error', event.message, event.filename, event.lineno, event.colno, event.error?.stack);
+  });
 
-window.addEventListener('unhandledrejection', (event) => {
-  recordError('unhandledrejection', event.reason?.message || event.reason, location.href, 0, 0, event.reason?.stack);
-});
-
-// Patch console.error
-function formatConsoleArg(arg) {
-  if (arg instanceof Error) {
-    return arg.stack || arg.message || String(arg);
-  }
-  if (typeof arg === 'object' && arg !== null) {
-    try {
-      return JSON.stringify(arg, (_key, val) => (typeof val === 'bigint' ? `${val}n` : val));
-    } catch {
-      return Object.prototype.toString.call(arg);
-    }
-  }
-  return String(arg);
+  window.addEventListener('unhandledrejection', (event) => {
+    recordError('unhandledrejection', event.reason?.message || event.reason, location.href, 0, 0, event.reason?.stack);
+  });
 }
-
-const origConsoleError = console.error;
-console.error = function (...args) {
-  const firstError = args.find((a) => a instanceof Error);
-  recordError('console.error', args.map(formatConsoleArg).join(' '), location.href, 0, 0, firstError?.stack);
-  origConsoleError.apply(console, args);
-};
 
 // ── Helper Utilities ────────────────────────────────────────────────────────
 function truncate(value, length) {
@@ -115,10 +154,9 @@ function truncate(value, length) {
 }
 
 function ensureOverlay() {
-  let root = document.getElementById(ROOT_ID);
-  if (root) return root;
+  if (overlayRoot && overlayRoot.isConnected) return overlayRoot;
 
-  root = document.createElement('div');
+  const root = document.createElement('div');
   root.id = ROOT_ID;
   root.className = 'chrome-controller-overlay-root';
   root.innerHTML = `
@@ -151,16 +189,9 @@ function ensureOverlay() {
 
   const mount = document.body || document.documentElement;
   mount.appendChild(root);
+  overlayRoot = root;
 
-  const storedPos = getStoredHudPosition();
-  if (storedPos && storedPos.left && storedPos.top) {
-    const hudEl = root.querySelector('.chrome-controller-hud');
-    if (hudEl) {
-      hudEl.style.left = storedPos.left;
-      hudEl.style.top = storedPos.top;
-      hudEl.style.right = 'auto';
-    }
-  }
+  applyHudPosition(root, state.hudPosition);
 
   if (state.overlayHidden) {
     root.classList.add('chrome-controller-hidden-overlay');
@@ -211,16 +242,22 @@ function wireOverlayControls(root) {
         hud.style.bottom = 'auto';
       };
 
-      const onMouseUp = () => {
+      const finishDrag = () => {
         root.classList.remove('chrome-controller-dragging');
         statusRow.style.cursor = 'grab';
         window.removeEventListener('mousemove', onMouseMove, true);
         window.removeEventListener('mouseup', onMouseUp, true);
+        window.removeEventListener('blur', finishDrag);
+      };
+
+      const onMouseUp = () => {
+        finishDrag();
         setStoredHudPosition(hud.style.left, hud.style.top);
       };
 
       window.addEventListener('mousemove', onMouseMove, true);
       window.addEventListener('mouseup', onMouseUp, true);
+      window.addEventListener('blur', finishDrag);
     });
   }
 
@@ -337,29 +374,25 @@ function setAudioMuted(muted) {
   }
 }
 
-function setOverlayHidden(hidden) {
+function setOverlayHidden(hidden, options = {}) {
+  const persist = options.persist !== false;
   state.overlayHidden = Boolean(hidden);
-  setStoredOverlayHidden(state.overlayHidden);
   setRootClass('chrome-controller-hidden-overlay', state.overlayHidden);
 
-  const root = document.getElementById(ROOT_ID);
-  if (root) {
-    const toggle = root.querySelector('.chrome-controller-hide-toggle');
+  if (overlayRoot && overlayRoot.isConnected) {
+    const toggle = overlayRoot.querySelector('.chrome-controller-hide-toggle');
     if (toggle && toggle.checked !== state.overlayHidden) {
       toggle.checked = state.overlayHidden;
     }
   }
 
-  const badges = document.getElementById(BADGE_CONTAINER_ID);
-  if (badges) {
-    badges.style.display = state.overlayHidden ? 'none' : '';
+  if (badgeContainerEl && badgeContainerEl.isConnected) {
+    badgeContainerEl.style.display = state.overlayHidden ? 'none' : '';
   }
 
-  try {
-    if (typeof chrome !== 'undefined' && chrome?.runtime?.sendMessage) {
-      chrome.runtime.sendMessage({ action: 'setOverlayHidden', hidden: state.overlayHidden }).catch(() => {});
-    }
-  } catch {}
+  if (persist) {
+    void sendExtensionMessage({ action: 'setOverlayHidden', hidden: state.overlayHidden });
+  }
 }
 
 function flashSelectedTab() {
@@ -374,10 +407,18 @@ function flashSelectedTab() {
 function snapshotElements(options = {}) {
   const showOverlay = options.showOverlay !== false && !state.overlayHidden;
 
-  // Clear existing badge overlay container if present
-  let badgeContainer = document.getElementById(BADGE_CONTAINER_ID);
-  if (badgeContainer) badgeContainer.remove();
+  // Clear existing extension-owned badge overlay container if present
+  if (badgeContainerEl) {
+    badgeContainerEl.remove();
+    badgeContainerEl = null;
+  }
 
+  // Clear stale data-cc-id attributes before re-tagging
+  for (const prev of document.querySelectorAll('[data-cc-id]')) {
+    prev.removeAttribute('data-cc-id');
+  }
+
+  let badgeContainer = null;
   if (showOverlay) {
     badgeContainer = document.createElement('div');
     badgeContainer.id = BADGE_CONTAINER_ID;
@@ -390,6 +431,7 @@ function snapshotElements(options = {}) {
     badgeContainer.style.zIndex = '2147483640';
     const mount = document.body || document.documentElement;
     mount.appendChild(badgeContainer);
+    badgeContainerEl = badgeContainer;
   }
 
   const selectors = [
@@ -404,17 +446,31 @@ function snapshotElements(options = {}) {
   let idCounter = 1;
 
   for (const el of rawElements) {
-    if (el.closest(`#${ROOT_ID}`) || el.closest(`#${BADGE_CONTAINER_ID}`)) continue;
+    if ((overlayRoot && overlayRoot.contains(el)) || (badgeContainerEl && badgeContainerEl.contains(el))) {
+      continue;
+    }
 
     const rect = el.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0 || el.offsetParent === null) continue;
+    if (rect.width === 0 || rect.height === 0) continue;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+      continue;
+    }
 
     const id = idCounter++;
     el.setAttribute('data-cc-id', String(id));
 
     const tag = el.tagName.toUpperCase();
     const type = el.getAttribute('type') || '';
-    const text = (el.innerText || el.ariaLabel || el.placeholder || el.value || el.title || '').trim().slice(0, 100);
+    const sensitive = isSensitiveInput(el);
+    const text = (
+      el.innerText ||
+      el.ariaLabel ||
+      el.placeholder ||
+      (sensitive ? '' : el.value) ||
+      el.title ||
+      ''
+    ).trim().slice(0, 100);
 
     let selector = tag.toLowerCase();
     if (el.id) {
@@ -462,10 +518,14 @@ function snapshotElements(options = {}) {
 
 function findElement(selector, elementId) {
   if (elementId != null) {
-    const el = document.querySelector(`[data-cc-id="${elementId}"]`);
+    const idNum = Number(elementId);
+    if (!Number.isSafeInteger(idNum) || idNum <= 0) {
+      throw new Error(`Invalid elementId: "${String(elementId)}"`);
+    }
+    const el = document.querySelector(`[data-cc-id="${CSS.escape(String(idNum))}"]`);
     if (el) return el;
   }
-  if (selector) {
+  if (typeof selector === 'string' && selector.length > 0) {
     const el = document.querySelector(selector);
     if (el) return el;
   }
@@ -484,8 +544,9 @@ function clickSelector(options = {}) {
 
   el.focus();
   el.click();
+  const sensitive = isSensitiveInput(el);
   logAction('Click selector', options.selector || `[${options.elementId}]`);
-  return { success: true, text: (el.innerText || el.value || '').trim() };
+  return { success: true, text: sensitive ? '' : (el.innerText || el.value || '').trim() };
 }
 
 function fillSelector(options = {}) {
@@ -512,8 +573,9 @@ function fillSelector(options = {}) {
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
 
-  logAction('Fill selector', text);
-  return { success: true, text };
+  const sensitive = isSensitiveInput(el);
+  logAction('Fill selector', sensitive ? '[redacted]' : text);
+  return sensitive ? { success: true, redacted: true } : { success: true, text };
 }
 
 function selectOption(options = {}) {
@@ -532,7 +594,7 @@ function selectOption(options = {}) {
 
 function handleControllerState(request) {
   if (typeof request.overlayHidden === 'boolean') {
-    setOverlayHidden(request.overlayHidden);
+    setOverlayHidden(request.overlayHidden, { persist: false });
   }
   state.selected = Boolean(request.selected);
   setRootClass('chrome-controller-selected', state.selected);
@@ -575,10 +637,8 @@ function handleVisualAction(request) {
   }
 
   if (type === 'typing' || type === 'insertText') {
-    if (request.sound !== false) {
-      setAudioMuted(false);
-    }
-    logAction(type === 'insertText' ? 'Insert text' : 'Type', request.detail);
+    const masked = isSensitiveInput(document.activeElement);
+    logAction(type === 'insertText' ? 'Insert text' : 'Type', masked ? '[redacted]' : request.detail);
     return;
   }
 
@@ -586,52 +646,61 @@ function handleVisualAction(request) {
   logAction('Action', request.detail || type);
 }
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  try {
-    if (request.action === 'setControllerState') {
-      handleControllerState(request);
-      sendResponse({ success: true });
-    } else if (request.action === 'visualizeAction') {
-      handleVisualAction(request);
-      sendResponse({ success: true });
-    } else if (request.action === 'snapshotElements') {
-      const res = snapshotElements(request);
-      sendResponse({ success: true, ...res });
-    } else if (request.action === 'clickSelector') {
-      const res = clickSelector(request);
-      sendResponse({ success: true, ...res });
-    } else if (request.action === 'fillSelector') {
-      const res = fillSelector(request);
-      sendResponse({ success: true, ...res });
-    } else if (request.action === 'selectOption') {
-      const res = selectOption(request);
-      sendResponse({ success: true, ...res });
-    } else if (request.action === 'getPageErrors') {
-      sendResponse({ success: true, errors: capturedErrors, count: capturedErrors.length });
-    } else if (request.action === 'setOverlayHidden') {
-      setOverlayHidden(Boolean(request.hidden));
-      sendResponse({ success: true, hidden: state.overlayHidden });
-    } else if (request.action === 'getOverlayState') {
-      sendResponse({ success: true, overlayHidden: state.overlayHidden, selected: state.selected });
-    } else {
-      sendResponse({ success: false, error: `Unknown content action: ${request.action}` });
+if (IS_TOP_FRAME) {
+  chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    try {
+      if (request.action === 'setControllerState') {
+        handleControllerState(request);
+        sendResponse({ success: true });
+      } else if (request.action === 'visualizeAction') {
+        handleVisualAction(request);
+        sendResponse({ success: true });
+      } else if (request.action === 'snapshotElements') {
+        const res = snapshotElements(request);
+        sendResponse({ success: true, ...res });
+      } else if (request.action === 'clickSelector') {
+        const res = clickSelector(request);
+        sendResponse({ success: true, ...res });
+      } else if (request.action === 'fillSelector') {
+        const res = fillSelector(request);
+        sendResponse({ success: true, ...res });
+      } else if (request.action === 'selectOption') {
+        const res = selectOption(request);
+        sendResponse({ success: true, ...res });
+      } else if (request.action === 'getPageErrors') {
+        sendResponse({ success: true, errors: capturedErrors, count: capturedErrors.length });
+      } else if (request.action === 'setOverlayHidden') {
+        setOverlayHidden(Boolean(request.hidden), { persist: false });
+        sendResponse({ success: true, hidden: state.overlayHidden });
+      } else if (request.action === 'getOverlayState') {
+        sendResponse({
+          success: true,
+          overlayHidden: state.overlayHidden,
+          hudPosition: state.hudPosition,
+          selected: state.selected,
+        });
+      } else {
+        sendResponse({ success: false, error: `Unknown content action: ${request.action}` });
+      }
+    } catch (err) {
+      sendResponse({ success: false, error: err.toString() });
     }
-  } catch (err) {
-    sendResponse({ success: false, error: err.toString() });
-  }
-  return true;
-});
+    return true;
+  });
+}
 
 // ── Global Keyboard Shortcuts ───────────────────────────────────────────────
 
 let shortcutsWired = false;
 function wireKeyboardShortcuts() {
-  if (shortcutsWired) return;
+  if (!IS_TOP_FRAME || shortcutsWired) return;
   shortcutsWired = true;
   window.addEventListener(
     'keydown',
     (e) => {
-      // Alt+O (or Option+O on macOS) toggles overlay visibility
+      if (!state.selected) return;
+      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+      // Alt+O (or Option+O on macOS) toggles overlay visibility on controlled tabs
       if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'o' || e.key === 'O' || e.code === 'KeyO')) {
         e.preventDefault();
         e.stopPropagation();
@@ -642,5 +711,26 @@ function wireKeyboardShortcuts() {
   );
 }
 
+function hydrateOverlayStateFromExtension() {
+  if (!IS_TOP_FRAME) return;
+  void sendExtensionMessage({ action: 'getOverlayState' }).then((res) => {
+    if (!res || typeof res !== 'object' || res.success !== true) return;
+    if (typeof res.overlayHidden === 'boolean') {
+      state.overlayHidden = res.overlayHidden;
+      if (overlayRoot && overlayRoot.isConnected) {
+        setOverlayHidden(res.overlayHidden, { persist: false });
+      }
+    }
+    const validPos = validHudPosition(res.hudPosition);
+    if (validPos) {
+      state.hudPosition = validPos;
+      if (overlayRoot && overlayRoot.isConnected) {
+        applyHudPosition(overlayRoot, validPos);
+      }
+    }
+  });
+}
+
 wireKeyboardShortcuts();
+hydrateOverlayStateFromExtension();
 

@@ -4,10 +4,11 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { screenshotHtml } from './generate-store-assets.js';
 import { resolveChromeControllerBinary } from './binary-path.js';
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extensionDir = path.join(repoRoot, 'Chrome Extension');
 const outputPath = path.join(repoRoot, 'store-assets', 'screenshot-1280x800.jpg');
 const provenancePath = path.join(repoRoot, 'store-assets', 'screenshot-capture.json');
@@ -197,19 +198,16 @@ async function capture() {
     });
     await delay(350);
     const overlayEvaluation = await transport.request({
-      action: 'sendCommand',
+      action: 'evaluateOnPage',
       tabId,
-      method: 'Runtime.evaluate',
-      commandParams: {
-        returnByValue: true,
-        expression: `(() => {
-          const root = document.querySelector('#chrome-controller-overlay-root');
-          const hud = document.querySelector('.chrome-controller-hud');
-          const badgeCount = document.querySelectorAll('#chrome-controller-badges-container > div').length;
-          const hudRect = hud?.getBoundingClientRect();
-          return { rootPresent: Boolean(root), badgeCount, hudExpanded: (hudRect?.width || 0) > 100 };
-        })()`,
-      },
+      returnByValue: true,
+      expression: `(() => {
+        const root = document.querySelector('#chrome-controller-overlay-root');
+        const hud = document.querySelector('.chrome-controller-hud');
+        const badgeCount = document.querySelectorAll('#chrome-controller-badges-container > div').length;
+        const hudRect = hud?.getBoundingClientRect();
+        return { rootPresent: Boolean(root), badgeCount, hudExpanded: (hudRect?.width || 0) > 100 };
+      })()`,
     });
     const overlayState = overlayEvaluation?.result?.value;
     if (!overlayState?.rootPresent || overlayState.badgeCount < 1 || !overlayState.hudExpanded) {

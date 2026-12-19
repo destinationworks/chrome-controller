@@ -103,10 +103,17 @@ function createWorker(
     tabGroupsQuery?: (queryInfo: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
     tabsSendMessage?: (tabId: number, message: Record<string, unknown>) => Promise<unknown>;
     windowsCreate?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
+    windowsGet?: (windowId: number) => Promise<Record<string, unknown>>;
     windowsGetAll?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>[]>;
+    debuggerAttach?: (target: unknown, version: string) => Promise<void>;
+    debuggerDetach?: (target: unknown) => Promise<void>;
     localStorage?: Map<string, unknown>;
     now?: () => number;
     storageReadsFailing?: boolean;
+    storageSetImpl?: (values: Record<string, unknown>) => Promise<void>;
+    distinctNativePorts?: boolean;
+    nativePostMessageImpl?: (message: Record<string, unknown>, portIndex: number) => void;
+    wsSendImpl?: (message: string) => void;
     timers?: { setTimeout: (fn: () => void, ms?: number) => unknown; clearTimeout: (id: unknown) => void };
     math?: Math;
   } = {},
@@ -114,7 +121,14 @@ function createWorker(
   const nativeMessages: Record<string, unknown>[] = [];
   const nativeOnMessage = eventHook();
   const nativeOnDisconnect = eventHook();
+  const nativePorts: Array<{
+    onMessage: ReturnType<typeof eventHook>;
+    onDisconnect: ReturnType<typeof eventHook>;
+    postMessage: (message: Record<string, unknown>) => void;
+    messages: Record<string, unknown>[];
+  }> = [];
   const debuggerOnEvent = eventHook();
+  const debuggerOnDetach = eventHook();
   const tabRemoved = eventHook();
   const alarmEvent = eventHook();
   const alarmState = new Map<string, Record<string, unknown>>();
@@ -129,7 +143,10 @@ function createWorker(
   const nativePort = {
     onMessage: nativeOnMessage,
     onDisconnect: nativeOnDisconnect,
-    postMessage(message: Record<string, unknown>) { nativeMessages.push(clone(message)); },
+    postMessage(message: Record<string, unknown>) {
+      if (options.nativePostMessageImpl) options.nativePostMessageImpl(message, nativeConnects - 1);
+      nativeMessages.push(clone(message));
+    },
   };
 
   class WebSocketMock {
@@ -156,7 +173,10 @@ function createWorker(
       this.onopen?.();
     }
 
-    send(message: string) { this.sent.push(message); }
+    send(message: string) {
+      if (options.wsSendImpl) options.wsSendImpl(message);
+      this.sent.push(message);
+    }
 
     close() {
       this.readyState = WebSocketMock.CLOSED;
@@ -171,7 +191,23 @@ function createWorker(
       onMessage: eventHook(),
       // Each connect is a fresh port: the previous port's listeners are gone.
       connectNative: () => {
+        const portIndex = nativeConnects;
         nativeConnects += 1;
+        if (options.distinctNativePorts) {
+          const messages: Record<string, unknown>[] = [];
+          const port = {
+            onMessage: eventHook(),
+            onDisconnect: eventHook(),
+            messages,
+            postMessage(message: Record<string, unknown>) {
+              if (options.nativePostMessageImpl) options.nativePostMessageImpl(message, portIndex);
+              messages.push(clone(message));
+              nativeMessages.push(clone(message));
+            },
+          };
+          nativePorts.push(port);
+          return port;
+        }
         nativeOnMessage.clear();
         nativeOnDisconnect.clear();
         return nativePort;
@@ -185,6 +221,9 @@ function createWorker(
         },
         async set(values: Record<string, unknown>) {
           if (storageWritesFailing) throw new Error('synthetic session storage failure');
+          if (options.storageSetImpl) {
+            await options.storageSetImpl(clone(values));
+          }
           for (const [key, value] of Object.entries(values)) sharedStorage.set(key, clone(value));
         },
         async remove(key: string) {
@@ -231,10 +270,14 @@ function createWorker(
         return options.tabsCreate ? options.tabsCreate(opts) : {};
       },
     },
-    ...(options.windowsCreate || options.windowsGetAll ? {
+    ...(options.windowsCreate || options.windowsGet || options.windowsGetAll ? {
       windows: {
         async create(opts: Record<string, unknown>) {
           return options.windowsCreate ? options.windowsCreate(opts) : {};
+        },
+        async get(windowId: number) {
+          if (options.windowsGet) return options.windowsGet(windowId);
+          return { id: windowId, focused: false, type: 'normal' };
         },
         async getAll(opts: Record<string, unknown> = {}) {
           return options.windowsGetAll ? options.windowsGetAll(opts) : [];
@@ -251,8 +294,14 @@ function createWorker(
     },
     debugger: {
       onEvent: debuggerOnEvent,
-      async attach() { chromeTouches.push('debugger.attach'); },
-      async detach() {},
+      onDetach: debuggerOnDetach,
+      async attach(target: unknown, version: string) {
+        chromeTouches.push('debugger.attach');
+        if (options.debuggerAttach) await options.debuggerAttach(target, version);
+      },
+      async detach(target: unknown) {
+        if (options.debuggerDetach) await options.debuggerDetach(target);
+      },
       async sendCommand(target: unknown, method: string, params?: unknown) {
         debuggerSendCalls += 1;
         return options.debuggerSendCommand ? options.debuggerSendCommand(target, method, params) : {};
@@ -283,6 +332,7 @@ function createWorker(
     alarmEvent,
     alarmState,
     context,
+    debuggerOnDetach,
     debuggerOnEvent,
     debuggerSendCalls: () => debuggerSendCalls,
     chromeTouches: () => [...chromeTouches],
@@ -292,6 +342,7 @@ function createWorker(
     nativeOnDisconnect,
     nativeOnMessage,
     nativePort,
+    nativePorts,
     queryTabsCalls: () => queryTabsCalls,
     removeTabCalls: () => removeTabCalls,
     setStorageWritesFailing(value: boolean) { storageWritesFailing = value; },
@@ -663,6 +714,8 @@ test('relay revocation closes the old transport and ignores its queued messages'
   oldSocket.open();
   const queuedHandler = oldSocket.onmessage;
 
+  // Reconnect native port so the revocation arrives from a live host port.
+  await worker.alarmEvent.emit({ name: 'reconnect' });
   await worker.nativeOnMessage.emit({ event: 'relayConfigUnavailable' });
   assert.equal(oldSocket.readyState, 3);
   assert.equal(oldSocket.onmessage, null);
@@ -688,6 +741,8 @@ test('relay rotation invalidates the old transport before connecting with the ne
   oldSocket.open();
 
   const rotatedKey = 'rotated-key-0123456789abcdef012345';
+  // Reconnect native port so the rotated config arrives from a live host port.
+  await worker.alarmEvent.emit({ name: 'reconnect' });
   await worker.nativeOnMessage.emit({
     event: 'relayConfig',
     relay: { instance: 'default', wsPort: 43113, apiKey: rotatedKey, pid: 2, startedAt: new Date().toISOString() },
@@ -1030,9 +1085,10 @@ test('the MCP input batches carry exactly what the tools were asked for', () => 
   assert.ok(click.slice(1).every((item) => item.action === 'sendCommand' && item.tabId === 42 && item.method === 'Input.dispatchMouseEvent'));
   assert.deepEqual(mouse({ type: 'press', button: 'right', clickCount: 2 })[1].commandParams, { type: 'mousePressed', x: 10, y: 20, button: 'right', clickCount: 2 });
   assert.deepEqual(mouse({ type: 'move' })[1].commandParams, { type: 'mouseMoved', x: 10, y: 20, button: 'none' });
-  // `type` wins over the legacy `action` name, and click is the default.
-  assert.equal(mouse({ type: 'release', action: 'click' }).length, 2);
-  assert.equal(mouse({}).length, 4);
+  // Matching `type` and `action` is accepted; conflicting or missing values fail closed.
+  assert.equal(mouse({ type: 'release', action: 'release' }).length, 2);
+  assert.throws(() => mouse({ type: 'release', action: 'click' }), /Conflicting mouse type/);
+  assert.throws(() => mouse({}), /Mouse action\/type is required/);
 
   const typed = (args: Record<string, unknown>) => (buildTypeTextBatch({ tabId: 42, text: 'hi', ...args }).actions as any[])[1];
   assert.deepEqual(typed({}), {
@@ -1491,7 +1547,7 @@ test('output read during a guard stays withheld after the guard expires, and lat
   await worker.nativeOnMessage.emit({ id: 72, action: 'batch', mode: 'sequential', actions: raceBatch.slice(2) });
   const fresh = worker.nativeMessages.find((message) => message.id === 72);
   assert.equal(fresh?.error, undefined);
-  assert.equal(fresh?.result.success, true);
+  assert.equal((fresh?.result as { success: boolean } | undefined)?.success, true);
   assert.equal(cdp.screenshots(), 1);
 });
 
@@ -1718,13 +1774,13 @@ test('animated typing with typingJitterMs: 0 adds zero random jitter and matches
   assert.equal(elapsed, work, `typingJitterMs: 0 must not fall back to 24ms jitter; elapsed=${elapsed}, work=${work}`);
 });
 
-test('captureVideo with both negative fps and negative duration captures 0 frames without looping', async () => {
+test('captureVideo rejects negative fps and negative duration instead of silently returning 0 frames', async () => {
   const clock = virtualClock();
   const worker = createWorker(new Map(), { timers: clock });
   const request = { id: 919, action: 'captureVideo', tabId: 42, fps: -5, duration: -3 };
   const { elapsed, response } = await timeNativeAction(clock, worker, request);
-  assert.equal(response?.error, undefined);
-  assert.equal(response?.result.count, 0);
+  assert.match(String(response?.error), /Invalid fps/);
+  assert.equal(worker.debuggerSendCalls(), 0);
   assert.equal(elapsed, 0);
 });
 
@@ -1968,18 +2024,28 @@ test('releaseTab during pending tab grouping prevents stale selected state', asy
   assert.equal(selectedStates.length, 0, 'released tab must not be re-marked selected after group await');
 });
 
-test('getConsoleLogs and captureVideo cap their timers at the extension work limit', async () => {
-  const cases: Record<string, unknown>[] = [
-    { id: 1, action: 'getConsoleLogs', tabId: 42, timeoutMs: 1e12 },
-    { id: 2, action: 'captureVideo', tabId: 42, fps: 0.001, duration: 2000 },
+test('getConsoleLogs and captureVideo reject timers exceeding the extension work limit', async () => {
+  const cases: Array<{ request: Record<string, unknown>; expectedError: RegExp }> = [
+    { request: { id: 1, action: 'getConsoleLogs', tabId: 42, timeoutMs: 1e12 }, expectedError: /Invalid timeoutMs/ },
+    { request: { id: 2, action: 'captureVideo', tabId: 42, fps: 0.001, duration: 2000 }, expectedError: /Invalid duration/ },
   ];
-  for (const request of cases) {
+  for (const { request, expectedError } of cases) {
     const clock = virtualClock();
     const worker = createWorker(new Map(), { timers: clock });
     const { elapsed, response } = await timeNativeAction(clock, worker, request);
-    assert.equal(response?.error, undefined, String(request.action));
-    assert.ok(elapsed <= MAX_CHROME_WAIT_MS, `${request.action}: waited ${elapsed}ms, limit ${MAX_CHROME_WAIT_MS}ms`);
+    assert.match(String(response?.error), expectedError, String(request.action));
+    assert.equal(elapsed, 0);
   }
+  const clock = virtualClock();
+  const worker = createWorker(new Map(), { timers: clock });
+  const { elapsed, response } = await timeNativeAction(clock, worker, {
+    id: 3,
+    action: 'getConsoleLogs',
+    tabId: 42,
+    timeoutMs: MAX_CHROME_WAIT_MS,
+  });
+  assert.equal(response?.error, undefined);
+  assert.equal(elapsed, MAX_CHROME_WAIT_MS);
 });
 
 test('an action name is never used as a console format string', async () => {
@@ -2007,4 +2073,613 @@ test('an action name is never used as a console format string', async () => {
 test('the extension timer cap equals the host wait cap', () => {
   const declared = /const MAX_TIMER_MS = (\d+);/.exec(backgroundSource);
   assert.equal(Number(declared?.[1]), MAX_CHROME_WAIT_MS);
+});
+
+test('the extension captureVideo caps match rust/chrome_wait.rs', () => {
+  const chromeWaitSource = fs.readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'rust', 'chrome_wait.rs'),
+    'utf8',
+  );
+  for (const name of ['MAX_VIDEO_FPS', 'MAX_VIDEO_DURATION_S', 'MAX_VIDEO_FRAMES']) {
+    const jsMatch = new RegExp(`const ${name} = (\\d+);`).exec(backgroundSource);
+    const rsMatch = new RegExp(`pub const ${name}: f64 = (\\d+)\\.0;`).exec(chromeWaitSource);
+    assert.ok(jsMatch, `${name} must be declared in background.js`);
+    assert.ok(rsMatch, `${name} must be declared in rust/chrome_wait.rs`);
+    assert.equal(Number(jsMatch[1]), Number(rsMatch[1]), `${name} must match between background.js and rust/chrome_wait.rs`);
+  }
+});
+
+// ── Audit Remediation Regression Tests ─────────────────────────────────────
+
+test('hasWindow returns metadata-only exists boolean without leaking URLs, titles, or tabs', async () => {
+  const worker = createWorker(new Map(), {
+    windowsGet: async (windowId) => {
+      if (windowId === 7) {
+        return { id: 7, title: 'Private Title', tabs: [{ url: 'https://secret.example/' }] };
+      }
+      throw new Error(`No window with id: ${windowId}`);
+    },
+  });
+  await flushWorkerTasks();
+
+  await worker.nativeOnMessage.emit({ id: 2001, action: 'hasWindow', windowId: 7 });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 2001), { id: 2001, result: { exists: true } });
+
+  await worker.nativeOnMessage.emit({ id: 2002, action: 'hasWindow', windowId: 999 });
+  assert.deepEqual(worker.nativeMessages.find((m) => m.id === 2002), { id: 2002, result: { exists: false } });
+
+  for (const badId of [undefined, null, -1, -2, 1.5, '7', true, false, NaN, Infinity]) {
+    await worker.nativeOnMessage.emit({ id: 2003, action: 'hasWindow', windowId: badId });
+  }
+  const badReplies = worker.nativeMessages.filter((m) => m.id === 2003);
+  assert.ok(badReplies.length === 10 && badReplies.every((m) => (m.result as { exists: boolean })?.exists === false));
+});
+
+test('debugger.onEvent blocks sibling tabs and non-tab targets when locked or epoch changes, and swallows send errors', async () => {
+  const storage = new Map<string, unknown>();
+  const worker = createWorker(storage, {
+    nativePostMessageImpl: (msg) => {
+      if (msg.event === 'debuggerEvent') throw new Error('native port closed');
+    },
+    wsSendImpl: () => { throw new Error('ws closed'); },
+  });
+  await flushWorkerTasks();
+
+  await worker.nativeOnMessage.emit({
+    event: 'relayConfig',
+    relay: { instance: 'default', wsPort: 43112, apiKey: TEST_API_KEY, pid: 1, startedAt: new Date().toISOString() },
+  });
+
+  // Protect tab 42; sibling tab 99 AND non-tab target ({}) must both be dropped.
+  await worker.nativeOnMessage.emit({
+    id: 2010,
+    action: 'syntheticSensitiveFailure',
+    tabId: 42,
+    sensitive: true,
+    guardTtlSeconds: 300,
+  });
+  const beforeCount = worker.nativeMessages.length;
+  await worker.debuggerOnEvent.emit({ tabId: 99 }, 'Runtime.consoleAPICalled', { value: 'sibling' });
+  await worker.debuggerOnEvent.emit({}, 'Target.targetCreated', { value: 'non-tab' });
+  assert.equal(worker.nativeMessages.length, beforeCount, 'sibling and non-tab debugger events must be suppressed while locked');
+
+  // After clearing guard, send errors from disconnected port/socket must not reject.
+  await worker.tabRemoved.emit(42);
+  await assert.doesNotReject(async () => {
+    await worker.debuggerOnEvent.emit({ tabId: 99 }, 'Runtime.consoleAPICalled', { value: 'after-clear' });
+  });
+});
+
+test('debugger.onEvent drops events whose pre-await epoch is invalidated by a guard starting during startup restore', async () => {
+  const resolveGets: Array<(val: Record<string, unknown>) => void> = [];
+  const eventSent: unknown[] = [];
+  const context: Record<string, unknown> = {};
+  const nativeOnMessage = eventHook();
+  const nativeOnDisconnect = eventHook();
+  const debuggerOnEvent = eventHook();
+  const alarmEvent = eventHook();
+  const tabRemoved = eventHook();
+  const chrome = {
+    runtime: {
+      id: 'a'.repeat(32),
+      lastError: undefined,
+      onMessage: eventHook(),
+      connectNative: () => ({
+        onMessage: nativeOnMessage,
+        onDisconnect: nativeOnDisconnect,
+        postMessage: (m: unknown) => eventSent.push(m),
+      }),
+    },
+    storage: {
+      session: {
+        get: () => new Promise<Record<string, unknown>>((resolve) => { resolveGets.push(resolve); }),
+        set: async () => {},
+        remove: async () => {},
+      },
+    },
+    alarms: { onAlarm: alarmEvent, async create() {}, async clear() { return true; } },
+    tabs: {
+      onRemoved: tabRemoved,
+      async query() { return []; },
+      async get(tabId: number) { return { id: tabId, windowId: 1 }; },
+      async sendMessage() { return { success: true }; },
+      async group() { return 1; },
+      async remove() {},
+      async update() { return {}; },
+      async create() { return {}; },
+    },
+    tabGroups: { onRemoved: eventHook(), async query() { return []; }, async get() { throw new Error('missing'); }, async update() { return {}; } },
+    debugger: { onEvent: debuggerOnEvent, onDetach: eventHook(), async attach() {}, async detach() {}, async sendCommand() { return {}; } },
+  };
+  Object.assign(context, {
+    chrome,
+    Date,
+    WebSocket: class { static OPEN = 1; static CONNECTING = 0; static CLOSED = 3; },
+    TextEncoder,
+    URL,
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout,
+    clearTimeout,
+    queueMicrotask,
+    structuredClone,
+  });
+  vm.runInContext(backgroundSource, vm.createContext(context), { filename: backgroundPath });
+
+  // Queue a sensitive action ahead of the debugger event while startup restore is pending:
+  // onEvent captures epoch=0 before awaiting protectedTabGuardsReady, then the sensitive
+  // action runs first on resume (bumping outputLockEpoch to 1) before onEvent checks the lock.
+  const sensitivePromise = nativeOnMessage.emit({ id: 2011, action: 'syntheticSensitiveFailure', tabId: 42, sensitive: true, guardTtlSeconds: 300 });
+  const eventPromise = debuggerOnEvent.emit({ tabId: 5 }, 'Runtime.consoleAPICalled', { value: 'early' });
+  for (const resolve of resolveGets) resolve({});
+  await Promise.all([sensitivePromise, eventPromise]);
+  assert.equal(eventSent.filter((m) => (m as Record<string, unknown>).event === 'debuggerEvent').length, 0);
+});
+
+test('stale native port cannot clobber active port or leak replies across colliding request IDs', async () => {
+  let releaseOldQuery!: (tabs: Record<string, unknown>[]) => void;
+  let queryCount = 0;
+  const worker = createWorker(new Map(), {
+    distinctNativePorts: true,
+    tabsQuery: () => {
+      queryCount += 1;
+      if (queryCount === 1) {
+        return new Promise((resolve) => { releaseOldQuery = resolve; });
+      }
+      return Promise.resolve([{ id: 2, url: 'https://new-port.example/' }]);
+    },
+  });
+  await flushWorkerTasks();
+  assert.equal(worker.nativePorts.length, 1);
+  const port1 = worker.nativePorts[0];
+
+  // Confirm handshake on port1
+  await port1.onMessage.emit({ event: 'relayConfigUnavailable' });
+  const runtimeHook = (worker.context as unknown as { chrome: { runtime: { onMessage: { emit: (...args: unknown[]) => Promise<void> } } } }).chrome.runtime.onMessage;
+  let state1: Record<string, unknown> | undefined;
+  await runtimeHook.emit({ action: 'getConnectionState' }, {}, (res: Record<string, unknown>) => { state1 = res; });
+  assert.equal(state1?.nativeState, 'connected');
+  assert.equal(state1?.nativeConnected, true);
+
+  // Start slow request id=77 on port1
+  const oldReq = port1.onMessage.emit({ id: 77, action: 'queryTabs' });
+  await flushWorkerTasks();
+
+  // Disconnect port1 and reconnect to port2
+  await port1.onDisconnect.emit();
+  await worker.alarmEvent.emit({ name: 'reconnect' });
+  assert.equal(worker.nativePorts.length, 2);
+  const port2 = worker.nativePorts[1];
+
+  // Port2 is connecting until first host message arrives
+  let state2: Record<string, unknown> | undefined;
+  await runtimeHook.emit({ action: 'getConnectionState' }, {}, (res: Record<string, unknown>) => { state2 = res; });
+  assert.equal(state2?.nativeState, 'connecting');
+  assert.equal(state2?.nativeConnected, false);
+
+  // Stale port1 disconnect and message must NOT clobber port2 or confirm handshake
+  await port1.onDisconnect.emit();
+  await port1.onMessage.emit({ id: 78, action: 'queryTabs' });
+  await runtimeHook.emit({ action: 'getConnectionState' }, {}, (res: Record<string, unknown>) => { state2 = res; });
+  assert.equal(state2?.nativeState, 'connecting');
+
+  // Resolving port1's slow request id=77 must NOT post to port2
+  releaseOldQuery([{ id: 1, url: 'https://stale-port.example/' }]);
+  await oldReq;
+  assert.equal(port2.messages.find((m) => m.id === 77), undefined, 'stale port1 reply must not leak onto port2');
+  assert.equal(port1.messages.find((m) => m.id === 77), undefined, 'disconnected port1 must not send stale reply');
+
+  // Port2 works independently with colliding id=77
+  await port2.onMessage.emit({ id: 77, action: 'queryTabs' });
+  assert.deepEqual(port2.messages.find((m) => m.id === 77)?.result, [{ id: 2, url: 'https://new-port.example/' }]);
+});
+
+test('initial native postMessage throw clears nativePort, schedules reconnect, and falls back to WS', async () => {
+  const worker = createWorker(new Map(), {
+    nativePostMessageImpl: (msg, portIndex) => {
+      if (portIndex === 0 && msg.action === 'getRelayConfig') throw new Error('port disconnected immediately');
+    },
+  });
+  await flushWorkerTasks();
+  const runtimeHook = (worker.context as unknown as { chrome: { runtime: { onMessage: { emit: (...args: unknown[]) => Promise<void> } } } }).chrome.runtime.onMessage;
+  let state: Record<string, unknown> | undefined;
+  await runtimeHook.emit({ action: 'getConnectionState' }, {}, (res: Record<string, unknown>) => { state = res; });
+  assert.equal(state?.nativeState, 'disconnected');
+  assert.equal(state?.nativeConnected, false);
+  assert.equal(worker.alarmState.has('reconnect'), true);
+});
+
+test('persistProtectedTabGuards serializes overlapping storage writes so newer guard is never overwritten', async () => {
+  const resolvers: Array<() => void> = [];
+  const writtenSnapshots: Array<Record<string, number>> = [];
+  const storage = new Map<string, unknown>();
+  const worker = createWorker(storage, {
+    storageSetImpl: (values) => {
+      if ('chromeControllerProtectedTabGuards' in values) {
+        writtenSnapshots.push(values.chromeControllerProtectedTabGuards as Record<string, number>);
+        return new Promise<void>((resolve) => { resolvers.push(resolve); });
+      }
+      return Promise.resolve();
+    },
+  });
+  // First write comes from startup restoreProtectedTabGuards()
+  await flushWorkerTasks();
+  assert.equal(resolvers.length, 1);
+  // Queue first guard while startup persist is still in flight
+  const p1 = worker.nativeOnMessage.emit({ id: 2020, action: 'syntheticSensitiveFailure', tabId: 10, sensitive: true, guardTtlSeconds: 300 });
+  await flushWorkerTasks();
+  assert.equal(resolvers.length, 1, 'second write must wait in serialization queue');
+  resolvers.shift()!();
+  await flushWorkerTasks();
+  assert.equal(resolvers.length, 2 - 1);
+  resolvers.shift()!();
+  await flushWorkerTasks();
+  // Drain finalization write
+  while (resolvers.length > 0) {
+    resolvers.shift()!();
+    await flushWorkerTasks();
+  }
+  await p1;
+  const finalMap = storage.get('chromeControllerProtectedTabGuards') as Record<string, number>;
+  assert.ok(finalMap['10'] > Date.now(), 'final persisted snapshot must retain tab 10 guard');
+  assert.ok(writtenSnapshots.length >= 2);
+});
+
+test('alarm unprotectTab failure sets protectedTabStateUnavailable and locks output', async () => {
+  let now = 1_000_000;
+  const worker = createWorker(new Map(), { now: () => now });
+  await flushWorkerTasks();
+  await worker.nativeOnMessage.emit({ id: 2030, action: 'syntheticSensitiveFailure', tabId: 42, sensitive: true, guardTtlSeconds: 1 });
+  now += 2_000;
+  worker.setStorageWritesFailing(true);
+  await worker.alarmEvent.emit({ name: 'protected-tab:42' });
+  await worker.nativeOnMessage.emit({ id: 2031, action: 'queryTabs' });
+  assert.match(String(worker.nativeMessages.find((m) => m.id === 2031)?.error), /protected-tab state is unavailable/);
+});
+
+test('WS fallback keeps reconnect alarm active and closes socket once native handshake confirms', async () => {
+  const worker = createWorker(new Map(), { distinctNativePorts: true });
+  await flushWorkerTasks();
+  const port1 = worker.nativePorts[0];
+  await port1.onMessage.emit({
+    event: 'relayConfig',
+    relay: { instance: 'default', wsPort: 43112, apiKey: TEST_API_KEY, pid: 1, startedAt: new Date().toISOString() },
+  });
+  await port1.onDisconnect.emit();
+  await flushWorkerTasks();
+  const ws = worker.sockets[0];
+  ws.open();
+  assert.equal(worker.alarmState.has('reconnect'), true, 'reconnect alarm must stay armed while on WS fallback');
+
+  // Reconnect alarm must probe connectNative even while WS is OPEN
+  await worker.alarmEvent.emit({ name: 'reconnect' });
+  assert.equal(worker.nativePorts.length, 2, 'reconnect alarm must probe native even while WS is open');
+  assert.equal(ws.readyState, 1, 'WS stays usable until native handshake confirms');
+
+  // Handshake confirmation closes WS and clears reconnect alarm
+  const port2 = worker.nativePorts[1];
+  await port2.onMessage.emit({
+    event: 'relayConfig',
+    relay: { instance: 'default', wsPort: 43112, apiKey: TEST_API_KEY, pid: 1, startedAt: new Date().toISOString() },
+  });
+  assert.equal(ws.readyState, 3, 'WS must close once native handshake confirms');
+  assert.equal(worker.alarmState.has('reconnect'), false, 'reconnect alarm clears after native handshake confirms');
+});
+
+test('captureVideo validates bounds with ?? and aborts immediately on detach, tab close, fatal CDP error, or output lock', async () => {
+  const clock = virtualClock();
+  const invalidCases = [
+    { fps: 0, duration: 1 },
+    { fps: -1, duration: 1 },
+    { fps: 31, duration: 1 },
+    { fps: NaN, duration: 1 },
+    { fps: Infinity, duration: 1 },
+    { fps: 5, duration: 0 },
+    { fps: 5, duration: -1 },
+    { fps: 5, duration: 61 },
+    { fps: 30, duration: 11 }, // 330 > 300 frames
+    { fps: 5, duration: 1, quality: -1 },
+    { fps: 5, duration: 1, quality: 101 },
+    { fps: 5, duration: 1, quality: NaN },
+    { fps: 5, duration: 1, format: 'bmp' },
+  ];
+  const worker = createWorker(new Map(), { timers: clock });
+  await flushWorkerTasks();
+  for (let i = 0; i < invalidCases.length; i += 1) {
+    const id = 2100 + i;
+    await worker.nativeOnMessage.emit({ id, action: 'captureVideo', tabId: 42, ...invalidCases[i] });
+    assert.ok(worker.nativeMessages.find((m) => m.id === id)?.error, JSON.stringify(invalidCases[i]));
+  }
+  assert.equal(worker.debuggerSendCalls(), 0, 'invalid captureVideo params must fail before CDP');
+
+  // quality: 0 is preserved via ?? (not replaced by 80)
+  let capturedQuality: unknown;
+  const qWorker = createWorker(new Map(), {
+    timers: clock,
+    debuggerSendCommand: async (_t, method, params) => {
+      if (method === 'Page.captureScreenshot') capturedQuality = (params as Record<string, unknown>).quality;
+      return { data: 'ok' };
+    },
+  });
+  await timeNativeAction(clock, qWorker, { id: 2150, action: 'captureVideo', tabId: 42, fps: 1, duration: 1, quality: 0 });
+  assert.equal(capturedQuality, 0, 'quality: 0 must not fall back to 80');
+
+  // Fatal CDP error aborts immediately
+  let fatalCalls = 0;
+  const fatalWorker = createWorker(new Map(), {
+    timers: clock,
+    debuggerSendCommand: async () => {
+      fatalCalls += 1;
+      throw new Error('Detached while handling command.');
+    },
+  });
+  const fatal = await timeNativeAction(clock, fatalWorker, { id: 2151, action: 'captureVideo', tabId: 42, fps: 10, duration: 5 });
+  assert.match(String(fatal.response?.error), /Detached/);
+  assert.equal(fatalCalls, 1, 'captureVideo must abort after fatal CDP error');
+
+  // Debugger detach aborts during sleep without waiting for full duration
+  const dClock = virtualClock();
+  const detachWorker = createWorker(new Map(), {
+    timers: dClock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Page.captureScreenshot') {
+        void detachWorker.debuggerOnDetach.emit({ tabId: 42 }, 'canceled_by_user');
+      }
+      return { data: 'frame' };
+    },
+  });
+  const detached = await timeNativeAction(dClock, detachWorker, { id: 2152, action: 'captureVideo', tabId: 42, fps: 1, duration: 10 });
+  assert.match(String(detached.response?.error), /detached/i);
+  assert.equal(detached.elapsed, 0);
+
+  // Tab close aborts immediately
+  const rClock = virtualClock();
+  const removeWorker = createWorker(new Map(), {
+    timers: rClock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Page.captureScreenshot') {
+        void removeWorker.tabRemoved.emit(42);
+      }
+      return { data: 'frame' };
+    },
+  });
+  const removed = await timeNativeAction(rClock, removeWorker, { id: 2153, action: 'captureVideo', tabId: 42, fps: 1, duration: 10 });
+  assert.match(String(removed.response?.error), /closed|removed/i);
+  assert.equal(removed.elapsed, 0);
+
+  // Guard starting mid-capture aborts and withholds frames
+  const lClock = virtualClock();
+  const lockWorker = createWorker(new Map(), {
+    timers: lClock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Page.captureScreenshot') {
+        void lockWorker.nativeOnMessage.emit({ id: 2155, action: 'syntheticSensitiveFailure', tabId: 99, sensitive: true, guardTtlSeconds: 300 });
+      }
+      return { data: 'frame' };
+    },
+  });
+  const locked = await timeNativeAction(lClock, lockWorker, { id: 2154, action: 'captureVideo', tabId: 42, fps: 5, duration: 5 });
+  assert.match(String(locked.response?.error), /Browser output is locked/);
+  assert.equal(locked.response?.result, undefined);
+});
+
+test('getConsoleLogs preserves falsy primitives, caps entries, validates timeoutMs with ??, cleans up on detach, and calls Runtime.disable', async () => {
+  const clock = virtualClock();
+  const cdpMethods: string[] = [];
+  const worker = createWorker(new Map(), {
+    timers: clock,
+    debuggerSendCommand: async (_t, method) => {
+      cdpMethods.push(method);
+      if (method === 'Runtime.enable') {
+        clock.setTimeout(() => {
+          void worker.debuggerOnEvent.emit({ tabId: 42 }, 'Runtime.consoleAPICalled', {
+            type: 'log',
+            args: [
+              { value: 0 },
+              { value: false },
+              { value: '' },
+              { value: null },
+              { description: 'Symbol(x)' },
+            ],
+          });
+          // Exceed cap (1000)
+          for (let i = 0; i < 1050; i += 1) {
+            void worker.debuggerOnEvent.emit({ tabId: 42 }, 'Runtime.consoleAPICalled', {
+              type: 'log',
+              args: [{ value: i }],
+            });
+          }
+        }, 10);
+      }
+      return {};
+    },
+  });
+
+  // Invalid timeoutMs rejected
+  for (const bad of [-1, NaN, Infinity, MAX_CHROME_WAIT_MS + 1]) {
+    await worker.nativeOnMessage.emit({ id: 2200, action: 'getConsoleLogs', tabId: 42, timeoutMs: bad });
+  }
+  const badReplies = worker.nativeMessages.filter((m) => m.id === 2200);
+  assert.equal(badReplies.length, 4);
+  assert.ok(badReplies.every((m) => Boolean(m.error)));
+
+  // timeoutMs: 0 does not fall back to 2000ms
+  const zeroRes = await timeNativeAction(clock, worker, { id: 2201, action: 'getConsoleLogs', tabId: 42, timeoutMs: 0 });
+  assert.equal(zeroRes.elapsed, 0);
+  assert.equal(zeroRes.response?.error, undefined);
+
+  cdpMethods.length = 0;
+  const res = await timeNativeAction(clock, worker, { id: 2202, action: 'getConsoleLogs', tabId: 42, timeoutMs: 500 });
+  assert.equal(res.response?.error, undefined);
+  const logs = res.response?.result.logs as Array<{ arguments: unknown[] }>;
+  assert.deepEqual(logs[0].arguments, [0, false, '', null, 'Symbol(x)']);
+  assert.equal(logs.length, 1000);
+  assert.equal(res.response?.result.count, 1000);
+  assert.equal(res.response?.result.truncated, true);
+  assert.ok(cdpMethods.includes('Runtime.disable'), 'Runtime.disable must be called in finally');
+
+  // Early cleanup on debugger detach
+  const dClock = virtualClock();
+  const dMethods: string[] = [];
+  const dWorker = createWorker(new Map(), {
+    timers: dClock,
+    debuggerSendCommand: async (_t, method) => {
+      dMethods.push(method);
+      if (method === 'Runtime.enable') {
+        dClock.setTimeout(() => { void dWorker.debuggerOnDetach.emit({ tabId: 42 }, 'target_closed'); }, 10);
+      }
+      return {};
+    },
+  });
+  const dRes = await timeNativeAction(dClock, dWorker, { id: 2203, action: 'getConsoleLogs', tabId: 42, timeoutMs: 10000 });
+  assert.equal(dRes.elapsed, 10, 'getConsoleLogs must finish immediately on debugger detach');
+  assert.ok(!dMethods.includes('Runtime.disable'), 'skip Runtime.disable after detach');
+
+  // Early cleanup on tab close
+  const tClock = virtualClock();
+  const tWorker = createWorker(new Map(), {
+    timers: tClock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Runtime.enable') {
+        tClock.setTimeout(() => { void tWorker.tabRemoved.emit(42); }, 15);
+      }
+      return {};
+    },
+  });
+  const tRes = await timeNativeAction(tClock, tWorker, { id: 2204, action: 'getConsoleLogs', tabId: 42, timeoutMs: 10000 });
+  assert.equal(tRes.elapsed, 15, 'getConsoleLogs must finish immediately on tab close');
+});
+
+test('runBatch enforces non-empty batch and MAX_BATCH = 50', async () => {
+  const empty = await nativeBatchResponse({ actions: [] });
+  assert.match(String(empty?.error), /at least one/i);
+  const tooMany = await nativeBatchResponse({ actions: Array.from({ length: 51 }, () => ({ action: 'queryTabs' })) });
+  assert.match(String(tooMany?.error), /50/);
+});
+
+test('top-level sendCommand blocks disallowed cookie, file-upload, and browser-close CDP methods', async () => {
+  const denied = [
+    'Network.getAllCookies',
+    'Network.getCookies',
+    'Network.setCookie',
+    'Network.setCookies',
+    'Network.deleteCookies',
+    'Network.clearBrowserCookies',
+    'Storage.getCookies',
+    'Storage.setCookies',
+    'Storage.clearCookies',
+    'DOM.setFileInputFiles',
+    'Browser.close',
+    'Browser.crash',
+  ];
+  const worker = createWorker(new Map());
+  await flushWorkerTasks();
+  for (let i = 0; i < denied.length; i += 1) {
+    const id = 2300 + i;
+    await worker.nativeOnMessage.emit({ id, action: 'sendCommand', tabId: 42, method: denied[i] });
+    assert.match(String(worker.nativeMessages.find((m) => m.id === id)?.error), /not allowed/i, denied[i]);
+  }
+  assert.equal(worker.debuggerSendCalls(), 0);
+  assert.deepEqual(worker.chromeTouches(), []);
+});
+
+test('setControlledTab passes tab info, avoids phantom tabId on failure, and serializes attach/detach', async () => {
+  const sentMessages: Array<Record<string, unknown>> = [];
+  const worker = createWorker(new Map(), {
+    tabsGet: async (tabId) => {
+      if (tabId === 999) throw new Error('No tab with id: 999');
+      return { id: tabId, windowId: 3, title: 'Docs', url: 'https://example.com/docs', active: true };
+    },
+    tabsSendMessage: async (_tabId, msg) => {
+      sentMessages.push(msg);
+      return { success: true };
+    },
+  });
+  await flushWorkerTasks();
+
+  await worker.nativeOnMessage.emit({ id: 2400, action: 'selectTab', tabId: 999, activate: false });
+  assert.ok(worker.nativeMessages.find((m) => m.id === 2400)?.error);
+  await worker.nativeOnMessage.emit({ id: 2401, action: 'getOverlayState' });
+  assert.deepEqual((worker.nativeMessages.find((m) => m.id === 2401)?.result as { controlledTabIds: number[] } | undefined)?.controlledTabIds, []);
+
+  await worker.nativeOnMessage.emit({ id: 2402, action: 'selectTab', tabId: 44, activate: false });
+  const stateMsg = sentMessages.find((m) => m.action === 'setControllerState' && m.selected === true);
+  assert.deepEqual(structuredClone(stateMsg?.tab), {
+    tabId: 44,
+    title: 'Docs',
+    url: 'https://example.com/docs',
+    active: true,
+    windowId: 3,
+  });
+
+  // Serialized attach/detach ordering
+  const order: string[] = [];
+  let releaseAttach!: () => void;
+  const sWorker = createWorker(new Map(), {
+    debuggerAttach: async () => {
+      order.push('attach-start');
+      await new Promise<void>((resolve) => { releaseAttach = resolve; });
+      order.push('attach-end');
+    },
+    debuggerDetach: async () => {
+      order.push('detach-start');
+      order.push('detach-end');
+    },
+  });
+  await flushWorkerTasks();
+  const a = sWorker.nativeOnMessage.emit({ id: 2403, action: 'attachDebugger', tabId: 55 });
+  await flushWorkerTasks();
+  const d = sWorker.nativeOnMessage.emit({ id: 2404, action: 'detachDebugger', tabId: 55 });
+  await flushWorkerTasks();
+  assert.deepEqual(order, ['attach-start'], 'detach must wait for in-flight attach');
+  releaseAttach();
+  await Promise.all([a, d]);
+  assert.deepEqual(order, ['attach-start', 'attach-end', 'detach-start', 'detach-end']);
+});
+
+test('HUD typing visualization never forwards raw typed text from background worker', async () => {
+  const visualDetails: string[] = [];
+  const clock = virtualClock();
+  const worker = createWorker(new Map(), {
+    timers: clock,
+    tabsSendMessage: async (_tabId, msg) => {
+      if (msg.action === 'visualizeAction') visualDetails.push(String(msg.detail ?? ''));
+      return { success: true };
+    },
+  });
+  await timeNativeAction(clock, worker, {
+    id: 2450,
+    action: 'sendCommand',
+    tabId: 42,
+    method: 'Input.insertText',
+    commandParams: { text: 's3cr3t', animateTyping: true, typingDelayMs: 12, typingJitterMs: 0, sound: false },
+  });
+  await worker.nativeOnMessage.emit({
+    id: 2451,
+    action: 'sendCommand',
+    tabId: 42,
+    method: 'Input.insertText',
+    commandParams: { text: 'top-secret-password' },
+  });
+  await worker.nativeOnMessage.emit({
+    id: 2452,
+    action: 'sendCommand',
+    tabId: 42,
+    method: 'Input.dispatchKeyEvent',
+    commandParams: { type: 'keyDown', text: 'P', key: 'P' },
+  });
+  const combined = visualDetails.join('|');
+  assert.doesNotMatch(combined, /s3cr3t|top-secret-password|P/);
+});
+
+test('background stores and returns overlayHidden and sanitized hudPosition via runtime messaging', async () => {
+  const worker = createWorker(new Map());
+  await flushWorkerTasks();
+  const runtimeHook = (worker.context as unknown as { chrome: { runtime: { onMessage: { emit: (...args: unknown[]) => Promise<void> } } } }).chrome.runtime.onMessage;
+  let res: Record<string, unknown> | undefined;
+  await runtimeHook.emit({ action: 'setHudPosition', left: '120px', top: '240px' }, {}, (r: Record<string, unknown>) => { res = r; });
+  assert.equal(res?.success, true);
+  await runtimeHook.emit({ action: 'setHudPosition', left: 'expression(alert(1))', top: '10px' }, {}, (r: Record<string, unknown>) => { res = r; });
+  assert.equal(res?.success, false);
+  await runtimeHook.emit({ action: 'getOverlayState' }, {}, (r: Record<string, unknown>) => { res = r; });
+  assert.deepEqual(structuredClone(res?.hudPosition), { left: '120px', top: '240px' });
 });

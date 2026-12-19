@@ -1402,3 +1402,596 @@ fn post_install_extension_id_failure_keeps_installed_binary_and_exits_nonzero() 
     assert_eq!(fs::read(sb.dest()).unwrap(), fs::read(&v1).unwrap());
     sb.assert_no_leftovers();
 }
+
+// --- audit regressions: install.sh --------------------------------------------
+
+#[test]
+fn native_manifest_path_only_uses_absolute_xdg_config_home_on_linux() {
+    let sb = Sandbox::new();
+    let lib = sb.root.join("install-lib.sh");
+    fs::write(
+        &lib,
+        fs::read_to_string(script())
+            .unwrap()
+            .lines()
+            .filter(|l| *l != r#"main "$@""#)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let probe = "source \"$1\"; uname() { echo Linux; }; native_manifest_path";
+    for (xdg, expected) in [
+        (
+            "relative/config",
+            sb.home()
+                .join(".config/google-chrome/NativeMessagingHosts/com.dst.chrome_controller.json"),
+        ),
+        (
+            "",
+            sb.home()
+                .join(".config/google-chrome/NativeMessagingHosts/com.dst.chrome_controller.json"),
+        ),
+        (
+            "/custom/xdg/",
+            PathBuf::from(
+                "/custom/xdg/google-chrome/NativeMessagingHosts/com.dst.chrome_controller.json",
+            ),
+        ),
+    ] {
+        let out = Command::new("/bin/bash")
+            .args(["-c", probe, "_", lib.to_str().unwrap()])
+            .env("HOME", sb.home())
+            .env("XDG_CONFIG_HOME", xdg)
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!(
+            stdout(&out).trim(),
+            expected.to_str().unwrap(),
+            "XDG_CONFIG_HOME={xdg:?}"
+        );
+    }
+}
+
+#[test]
+fn ensure_dir_rejects_special_mode_bits_and_reports_stat_failure() {
+    let sb = Sandbox::new();
+    let built = sb.good_binary("v1");
+
+    for special_mode in [0o1700u32, 0o2700u32] {
+        let dir = sb.root.join(format!("special-{special_mode:o}"));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(special_mode)).unwrap();
+        let actual = fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(actual, special_mode, "filesystem dropped special bit");
+
+        let out = sb.run(&[
+            "--prefix",
+            dir.to_str().unwrap(),
+            "--binary",
+            built.to_str().unwrap(),
+        ]);
+
+        assert_failure_mentions(&out, "special");
+    }
+
+    // `stat` failure must be captured before `read` rather than reporting bad ownership.
+    let existing = sb.root.join("existing-dir");
+    fs::create_dir(&existing).unwrap();
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
+    let fake_bin = sb.root.join("fake-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let stat_stub = fake_bin.join("stat");
+    fs::write(&stat_stub, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&stat_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+
+    let out = sb.run_with_env(
+        &[
+            "--prefix",
+            existing.to_str().unwrap(),
+            "--binary",
+            built.to_str().unwrap(),
+        ],
+        &[("PATH", &path_env)],
+    );
+
+    assert_failure_mentions(&out, "cannot inspect directory permissions");
+}
+
+#[test]
+fn cleanup_kills_lock_helper_descendants_before_closing_fd_9() {
+    let sb = Sandbox::new();
+    let helper_pid_file = sb.root.join("helper.pid");
+    let child_pid_file = sb.root.join("helper-child.pid");
+    let grandchild_pid_file = sb.root.join("helper-grandchild.pid");
+    let lock_state = sb.root.join("lock.state");
+    fs::write(&lock_state, "").unwrap();
+    let lib = sb.root.join("install-lib.sh");
+    fs::write(
+        &lib,
+        fs::read_to_string(script())
+            .unwrap()
+            .lines()
+            .filter(|l| *l != r#"main "$@""#)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let probe = format!(
+        "source \"$1\"\n\
+         LOCK_STATE='{lock_state}'\n\
+         fifo=\"$LOCK_STATE.fifo\"\n\
+         mkfifo -m 600 \"$fifo\"\n\
+         /bin/sh -c 'echo $$ > \"{helper}\"; /bin/sh -c \"echo \\$\\$ > \\\"{child}\\\"; sleep 30 & echo \\$! > \\\"{gc}\\\"; wait\" & cat >/dev/null' <\"$fifo\" &\n\
+         LOCK_HELPER_PID=$!\n\
+         exec 9>\"$fifo\"\n\
+         while [ ! -s '{gc}' ]; do sleep 0.05; done\n\
+         cleanup\n",
+        lock_state = lock_state.display(),
+        helper = helper_pid_file.display(),
+        child = child_pid_file.display(),
+        gc = grandchild_pid_file.display(),
+    );
+
+    let out = Command::new("/bin/bash")
+        .args(["-c", &probe, "_", lib.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert_success(&out);
+    let helper = read_pid(&helper_pid_file);
+    let child = read_pid(&child_pid_file);
+    let grandchild = read_pid(&grandchild_pid_file);
+    let result = (!alive(helper), !alive(child), !alive(grandchild));
+    // Ensure we never leak sleepers if the regression fails.
+    for pid in [helper, child, grandchild] {
+        if alive(pid) {
+            let _ = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status();
+        }
+    }
+    assert_eq!(
+        result,
+        (true, true, true),
+        "expected helper, child, and grandchild to be dead after cleanup()"
+    );
+}
+
+#[test]
+fn warn_stale_configs_reports_cursor_agents_and_paths_with_spaces() {
+    let sb = Sandbox::new();
+    let spaced_home = sb.root.join("home with spaces");
+    let cursor = spaced_home.join(".cursor");
+    fs::create_dir_all(&cursor).unwrap();
+    fs::write(
+        cursor.join("mcp.json"),
+        format!("{{\"command\":\"/src/{BIN}/target/release/{BIN}\"}}"),
+    )
+    .unwrap();
+    let fake_repo = sb.root.join("repo with spaces");
+    fs::create_dir_all(fake_repo.join(".agents")).unwrap();
+    fs::write(
+        fake_repo.join(".agents/mcp_config.json"),
+        format!("{{\"command\":\"/src/{BIN}/dist/mcp.js\"}}"),
+    )
+    .unwrap();
+    let dest = spaced_home.join(".chrome-controller/bin").join(BIN);
+    let lib = sb.root.join("install-lib.sh");
+    fs::write(
+        &lib,
+        fs::read_to_string(script())
+            .unwrap()
+            .lines()
+            .filter(|l| *l != r#"main "$@""#)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let probe = "source \"$1\"; warn_stale_configs \"$2\" \"$3\"";
+    let out = Command::new("/bin/bash")
+        .args([
+            "-c",
+            probe,
+            "_",
+            lib.to_str().unwrap(),
+            dest.to_str().unwrap(),
+            fake_repo.to_str().unwrap(),
+        ])
+        .env("HOME", &spaced_home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .unwrap();
+
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains("still reference target/ or dist/mcp.js"),
+        "{text}"
+    );
+    assert!(text.contains(".cursor/mcp.json"), "{text}");
+    assert!(text.contains(".agents/mcp_config.json"), "{text}");
+}
+
+#[test]
+fn warn_running_ignores_wrapper_argv_and_ppid_but_reports_real_execution() {
+    let sb = Sandbox::new();
+    assert_success(&sb.install(&sb.good_binary("v1")));
+    let dest = sb.dest();
+    let lib = sb.root.join("install-lib.sh");
+    fs::write(
+        &lib,
+        fs::read_to_string(script())
+            .unwrap()
+            .lines()
+            .filter(|l| *l != r#"main "$@""#)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // A wrapper command carrying `dest` in its argv (not executing `dest`) must not match.
+    let mut wrapper = Command::new("/bin/sh")
+        .args(["-c", "sleep 30", "_", dest.to_str().unwrap()])
+        .spawn()
+        .unwrap();
+    let probe = "source \"$1\"; warn_running \"$2\"";
+    let out_wrapper = Command::new("/bin/bash")
+        .args([
+            "-c",
+            probe,
+            "_",
+            lib.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    assert_success(&out_wrapper);
+    assert!(
+        !stdout(&out_wrapper).contains(&wrapper.id().to_string()),
+        "wrapper argv falsely matched: {}",
+        stdout(&out_wrapper)
+    );
+
+    // Executing `dest` directly still gets reported.
+    let mut direct = Command::new(&dest).arg("native-host").spawn().unwrap();
+    let out_direct = Command::new("/bin/bash")
+        .args([
+            "-c",
+            probe,
+            "_",
+            lib.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    direct.kill().unwrap();
+    direct.wait().unwrap();
+    assert_success(&out_direct);
+    assert!(
+        stdout(&out_direct).contains(&direct.id().to_string()),
+        "direct execution not reported: {}",
+        stdout(&out_direct)
+    );
+
+    // A parent script executing `dest` (as $PPID) must be excluded.
+    let ppid_driver = sb.write_executable(
+        "ppid-driver",
+        "#!/bin/bash\n\
+         /bin/bash -c 'source \"$1\"; warn_running \"$2\"' _ \"$1\" \"$2\"\n",
+    );
+    let out_ppid = Command::new("/bin/bash")
+        .args([
+            ppid_driver.to_str().unwrap(),
+            lib.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_success(&out_ppid);
+    assert!(
+        !stdout(&out_ppid).contains("until restarted"),
+        "parent wrapper falsely matched: {}",
+        stdout(&out_ppid)
+    );
+}
+
+// --- companion scripts --------------------------------------------------------
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn copy_scripts_sandbox(sb: &Sandbox, names: &[&str]) -> PathBuf {
+    let fake_repo = sb.root.join("repo");
+    fs::create_dir_all(fake_repo.join("scripts")).unwrap();
+    for name in names {
+        let src = repo_root().join("scripts").join(name);
+        let dst = fake_repo.join("scripts").join(name);
+        fs::copy(&src, &dst).unwrap();
+        let perms = fs::metadata(&src).unwrap().permissions();
+        fs::set_permissions(&dst, perms).unwrap();
+    }
+    fake_repo
+}
+
+#[test]
+fn binary_path_skips_directories_and_non_executable_files() {
+    let sb = Sandbox::new();
+    let fake_repo = copy_scripts_sandbox(&sb, &["binary-path.js"]);
+    let release_bin = fake_repo.join("target/release").join(BIN);
+    fs::create_dir_all(&release_bin).unwrap(); // directory, not a file
+    let installed_bin = sb.dest();
+    fs::create_dir_all(installed_bin.parent().unwrap()).unwrap();
+    fs::write(&installed_bin, "not executable").unwrap();
+    fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o644)).unwrap();
+    let debug_bin = fake_repo.join("target/debug").join(BIN);
+    fs::create_dir_all(debug_bin.parent().unwrap()).unwrap();
+    fs::write(&debug_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&debug_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let module_url = format!(
+        "file://{}",
+        fake_repo.join("scripts/binary-path.js").display()
+    );
+    let out = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            &format!("import {{ resolveChromeControllerBinary }} from '{module_url}'; console.log(resolveChromeControllerBinary());"),
+        ])
+        .env("HOME", sb.home())
+        .env_remove("CHROME_CONTROLLER_BIN")
+        .output()
+        .unwrap();
+
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim(), debug_bin.to_str().unwrap());
+}
+
+#[test]
+fn native_host_launcher_rejects_directories_and_handles_unset_home_and_symlinks() {
+    let sb = Sandbox::new();
+    let fake_repo = copy_scripts_sandbox(&sb, &["native-host-launcher.sh"]);
+    fs::create_dir_all(fake_repo.join("target/release").join(BIN)).unwrap(); // directory trap
+    let debug_bin = fake_repo.join("target/debug").join(BIN);
+    fs::create_dir_all(debug_bin.parent().unwrap()).unwrap();
+    fs::write(&debug_bin, "#!/bin/sh\necho \"PATH=$PATH\"\n").unwrap();
+    fs::set_permissions(&debug_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let symlink_dir = sb.root.join("linked-scripts");
+    symlink(fake_repo.join("scripts"), &symlink_dir).unwrap();
+    let out = Command::new(symlink_dir.join("native-host-launcher.sh"))
+        .env_remove("HOME")
+        .env_remove("CHROME_CONTROLLER_BIN")
+        .output()
+        .unwrap();
+
+    assert_success(&out);
+    let text = stdout(&out);
+    assert!(
+        !text.contains(":/.cargo/bin:"),
+        "empty HOME leaked /.cargo/bin into PATH: {text}"
+    );
+
+    let bad_dir = sb.root.join("not-a-bin");
+    fs::create_dir(&bad_dir).unwrap();
+    let bad_out = Command::new(fake_repo.join("scripts/native-host-launcher.sh"))
+        .env("CHROME_CONTROLLER_BIN", &bad_dir)
+        .output()
+        .unwrap();
+    assert_failure_mentions(&bad_out, "not an executable file");
+}
+
+#[test]
+fn install_native_host_checks_lstat_and_warns_when_release_is_newer() {
+    let sb = Sandbox::new();
+    let fake_repo = copy_scripts_sandbox(&sb, &["binary-path.js", "install-native-host.js"]);
+    let release_bin = fake_repo.join("target/release").join(BIN);
+    fs::create_dir_all(release_bin.parent().unwrap()).unwrap();
+    fs::write(&release_bin, "#!/bin/sh\necho \"ARGS:$*\"\n").unwrap();
+    fs::set_permissions(&release_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Symlinked installedBin must NOT count as installed binary (falls back to --launcher).
+    let target = sb.good_binary("sym-target");
+    fs::create_dir_all(sb.bin_dir()).unwrap();
+    symlink(&target, sb.dest()).unwrap();
+    let out_sym = Command::new("node")
+        .arg(fake_repo.join("scripts/install-native-host.js"))
+        .arg("abcdefghijklmnopabcdefghijklmnop")
+        .env("HOME", sb.home())
+        .env_remove("CHROME_CONTROLLER_BIN")
+        .output()
+        .unwrap();
+    assert_success(&out_sym);
+    assert!(
+        stdout(&out_sym)
+            .lines()
+            .any(|line| line.starts_with("ARGS:") && line.contains("--launcher")),
+        "symlinked installedBin must fall back to --launcher: {}",
+        stdout(&out_sym)
+    );
+
+    // Replace symlink with older regular executable -> must warn release is newer.
+    fs::remove_file(sb.dest()).unwrap();
+    fs::write(sb.dest(), "#!/bin/sh\necho old\n").unwrap();
+    fs::set_permissions(sb.dest(), fs::Permissions::from_mode(0o755)).unwrap();
+    sleep(Duration::from_millis(20));
+    fs::write(&release_bin, "#!/bin/sh\necho \"ARGS:$*\"\n").unwrap();
+    fs::set_permissions(&release_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let out_stale = Command::new("node")
+        .arg(fake_repo.join("scripts/install-native-host.js"))
+        .arg("abcdefghijklmnopabcdefghijklmnop")
+        .env("HOME", sb.home())
+        .env_remove("CHROME_CONTROLLER_BIN")
+        .output()
+        .unwrap();
+    assert_success(&out_stale);
+    assert!(
+        stderr(&out_stale).contains("newer than"),
+        "expected staleness warning on stderr:\n{}",
+        stderr(&out_stale)
+    );
+}
+
+#[test]
+fn start_js_handles_spawn_errors_early_exit_kills_both_ports_and_checks_release_bin() {
+    let sb = Sandbox::new();
+    let fake_repo = copy_scripts_sandbox(&sb, &["binary-path.js", "start.js"]);
+    fs::write(fake_repo.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+    fs::create_dir_all(fake_repo.join("rust")).unwrap();
+    fs::write(fake_repo.join("rust/main.rs"), "fn main(){}\n").unwrap();
+    let release_bin = fake_repo.join("target/release").join(BIN);
+    fs::create_dir_all(release_bin.parent().unwrap()).unwrap();
+    sleep(Duration::from_millis(20));
+    // Binary that exits 0 immediately without starting /health.
+    fs::write(&release_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&release_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let lsof_log = sb.root.join("lsof.log");
+    let npm_log = sb.root.join("npm.log");
+    let fake_bin = sb.root.join("fake-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let lsof_stub = fake_bin.join("lsof");
+    fs::write(
+        &lsof_stub,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
+            lsof_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&lsof_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let npm_stub = fake_bin.join("npm");
+    fs::write(
+        &npm_stub,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
+            npm_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&npm_stub, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:{}", fake_bin.display(), std::env::var("PATH").unwrap());
+
+    let started = Instant::now();
+    let out = Command::new("node")
+        .arg(fake_repo.join("scripts/start.js"))
+        .args(["--no-rebuild"])
+        .env("HOME", sb.home())
+        .env("HTTP_PORT", "18898")
+        .env("WS_PORT", "18899")
+        .env("PATH", &path_env)
+        .env_remove("CHROME_CONTROLLER_BIN")
+        .output()
+        .unwrap();
+
+    assert_failure_mentions(&out, "exited before becoming healthy");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "start.js should fail immediately instead of polling for 10s"
+    );
+    let lsof_args = fs::read_to_string(&lsof_log).unwrap_or_default();
+    assert!(
+        lsof_args.contains("-nP -tiTCP:18898 -sTCP:LISTEN"),
+        "{lsof_args}"
+    );
+    assert!(
+        lsof_args.contains("-nP -tiTCP:18899 -sTCP:LISTEN"),
+        "{lsof_args}"
+    );
+    assert!(
+        !stdout(&out).contains("Signaled"),
+        "must not log Signaled when 0 PIDs were signaled: {}",
+        stdout(&out)
+    );
+
+    // Spawn error (missing binary) must fail immediately rather than crashing unhandled.
+    let missing_out = Command::new("node")
+        .arg(fake_repo.join("scripts/start.js"))
+        .args(["--no-rebuild"])
+        .env("HOME", sb.home())
+        .env("HTTP_PORT", "18898")
+        .env("WS_PORT", "18899")
+        .env("PATH", &path_env)
+        .env("CHROME_CONTROLLER_BIN", sb.root.join("no-such-bin"))
+        .output()
+        .unwrap();
+    assert_failure_mentions(&missing_out, "Failed to start");
+
+    // When target/release/chrome-controller is absent, needsRebuild() must trigger
+    // `npm run build` even if a newer installed copy exists in HOME.
+    fs::remove_file(&release_bin).unwrap();
+    fs::create_dir_all(sb.bin_dir()).unwrap();
+    fs::write(sb.dest(), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(sb.dest(), fs::Permissions::from_mode(0o755)).unwrap();
+    let _rebuild_out = Command::new("node")
+        .arg(fake_repo.join("scripts/start.js"))
+        .env("HOME", sb.home())
+        .env("HTTP_PORT", "18898")
+        .env("WS_PORT", "18899")
+        .env("PATH", &path_env)
+        .env_remove("CHROME_CONTROLLER_BIN")
+        .output()
+        .unwrap();
+    assert!(
+        fs::read_to_string(&npm_log)
+            .unwrap_or_default()
+            .contains("run build"),
+        "expected start.js to trigger npm run build when target/release binary is missing"
+    );
+}
+
+#[test]
+fn package_extension_excludes_svg_and_ds_store_and_requires_manifest_version() {
+    let sb = Sandbox::new();
+    let fake_repo = copy_scripts_sandbox(&sb, &["package-extension.js"]);
+    let ext_dir = fake_repo.join("Chrome Extension");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(
+        ext_dir.join("manifest.json"),
+        r#"{"name":"ext","version":"1.4.0","author":"dst.works@gmail.com"}"#,
+    )
+    .unwrap();
+    fs::write(ext_dir.join("background.js"), "// ok\n").unwrap();
+    fs::write(ext_dir.join("icon128.svg"), "<svg/>").unwrap();
+    fs::write(ext_dir.join(".DS_Store"), "junk").unwrap();
+
+    let out = Command::new("node")
+        .arg(fake_repo.join("scripts/package-extension.js"))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    let zip_path = fake_repo.join("dist/chrome-extension-v1.4.0.zip");
+    assert!(zip_path.exists());
+    let listing = Command::new("unzip")
+        .args(["-Z1", zip_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_success(&listing);
+    let entries = stdout(&listing);
+    assert!(entries.contains("manifest.json"), "{entries}");
+    assert!(entries.contains("background.js"), "{entries}");
+    assert!(!entries.contains(".svg"), "SVG leaked into zip: {entries}");
+    assert!(
+        !entries.contains(".DS_Store"),
+        ".DS_Store leaked into zip: {entries}"
+    );
+
+    // Missing version must fail instead of falling back to '1.1.0'.
+    fs::write(ext_dir.join("manifest.json"), r#"{"name":"ext"}"#).unwrap();
+    let bad = Command::new("node")
+        .arg(fake_repo.join("scripts/package-extension.js"))
+        .output()
+        .unwrap();
+    assert_failure_mentions(&bad, "version");
+    assert!(!fake_repo.join("dist/chrome-extension-v1.1.0.zip").exists());
+}
