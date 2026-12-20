@@ -73,22 +73,26 @@ fn ts_cross_check_hashes_hkdf_hmac_aead_signatures_and_manifest() {
     assert_eq!(hash_hex, v["hashVec"].as_str().unwrap());
 
     // HKDF-SHA384 (non-empty and empty salt)
-    let hkdf_non_empty = hkdf_sha384(b"salt-123", b"ikm-456", b"info-789", 32).unwrap();
+    let hkdf_salt = v["hkdfSalt"].as_str().unwrap().as_bytes();
+    let hkdf_ikm = v["hkdfIkm"].as_str().unwrap().as_bytes();
+    let hkdf_info = v["hkdfInfo"].as_str().unwrap().as_bytes();
+    let hkdf_non_empty = hkdf_sha384(hkdf_salt, hkdf_ikm, hkdf_info, 32).unwrap();
     assert_eq!(
         encode_hex(&hkdf_non_empty),
         v["hkdfNonEmpty"].as_str().unwrap()
     );
-    let hkdf_empty = hkdf_sha384(&[], b"ikm-456", b"info-789", 48).unwrap();
+    let hkdf_empty = hkdf_sha384(&[], hkdf_ikm, hkdf_info, 48).unwrap();
     assert_eq!(
         encode_hex(&hkdf_empty),
         v["hkdfEmptySalt"].as_str().unwrap()
     );
 
     // HMAC-SHA384
-    let hmac_mac = hmac_sha384(b"hmac-key-material", msg).unwrap();
+    let hmac_key = v["hmacKey"].as_str().unwrap().as_bytes();
+    let hmac_mac = hmac_sha384(hmac_key, msg).unwrap();
     assert_eq!(encode_hex(&*hmac_mac), v["hmacVec"].as_str().unwrap());
-    hmac_sha384_verify(b"hmac-key-material", msg, &*hmac_mac).unwrap();
-    let err = hmac_sha384_verify(b"hmac-key-material", b"tampered", &*hmac_mac).unwrap_err();
+    hmac_sha384_verify(hmac_key, msg, &*hmac_mac).unwrap();
+    let err = hmac_sha384_verify(hmac_key, b"tampered", &*hmac_mac).unwrap_err();
     assert_eq!(err.code, PqcErrorCode::SignatureInvalid);
 
     // AES-256-GCM SealedBlob produced by TypeScript

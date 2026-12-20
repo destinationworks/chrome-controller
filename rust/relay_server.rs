@@ -932,6 +932,8 @@ async fn send_to_extension(
         || (action != "getConsoleLogs" && params.contains_key("timeoutMs"));
     let timeout_ms = if has_explicit_wait
         || action == "getConsoleLogs"
+        || action == "captureVideo"
+        || action == "batch"
         || chrome_work_ms(action, params) > 0.0
     {
         chrome_wait_ms(action, params)?

@@ -287,10 +287,7 @@ pub async fn pi_chrome_health(
             .and_then(Value::as_str)
             .unwrap_or("Native host answered queryTabs with success:false");
         out.insert("error".to_string(), Value::String(err.to_string()));
-        let state_fields = match probe.liveness.as_ref() {
-            Some(liveness) => liveness_to_health_fields(liveness),
-            None => pi_host_state(ipc_timeout_override_ms).await,
-        };
+        let state_fields = pi_host_state(ipc_timeout_override_ms).await;
         for (k, v) in state_fields {
             out.insert(k, v);
         }

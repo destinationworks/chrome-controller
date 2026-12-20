@@ -15,7 +15,7 @@ use crate::discovery::{normalize_instance_name, read_discovery};
 use crate::guarded::{
     build_guarded_extraction_expression_with_nonce, build_guarded_injection_expression,
     strip_internal_sensitive_params, validate_guard_ttl, SensitiveGuardRegistry,
-    MAX_SENSITIVE_VALUE_BYTES,
+    MAX_SENSITIVE_GUARDS, MAX_SENSITIVE_VALUE_BYTES,
 };
 use crate::ipc_client::{IncrementalLineReader, MAX_IPC_RESPONSE_LINE_BYTES};
 use crate::paths::{get_socket_path, pid_file_path_for_socket};
@@ -57,6 +57,9 @@ const PEER_REGISTER_DOMAIN: &[u8] = b"chrome-controller-peer-register-v1";
 /// the peer answers "is this tab yours?" for a guarded action, falling back to
 /// metadata-only admission when its own output lock refuses `hasTab`.
 const GUARDED_OWNERSHIP_PROBE: &str = "__probeGuardedTarget";
+/// Leader-to-peer recovery close after a failed leader-side guard registration.
+/// Never accepted from external IPC clients (it bypasses the output lock to close a secret tab).
+const RECOVERY_REMOVE_TAB: &str = "__recoveryRemoveTab";
 const OUTPUT_LOCK_PREFIX: &str = "Browser output is locked";
 const OUTPUT_QUARANTINED_PREFIX: &str = "Browser output is quarantined";
 
@@ -289,10 +292,26 @@ impl TargetRef {
 #[derive(Default)]
 struct GuardState {
     guards: SensitiveGuardRegistry,
+    reserved_guard_slots: usize,
     sensitive_extraction_in_progress: bool,
     browser_output_quarantined: bool,
     output_lock_epoch: u64,
     in_flight_ordinary_ops: usize,
+}
+
+struct ReservedGuardSlot {
+    inner: Arc<HostInner>,
+}
+
+impl Drop for ReservedGuardSlot {
+    fn drop(&mut self) {
+        let mut g = self
+            .inner
+            .guard_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.reserved_guard_slots = g.reserved_guard_slots.saturating_sub(1);
+    }
 }
 
 struct HostIdentity {
@@ -377,6 +396,11 @@ impl NativeHostHandle {
 
     pub fn is_closed(&self) -> bool {
         self.inner.closed.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn available_ipc_permits(&self) -> usize {
+        self.inner.ipc_conn_semaphore.available_permits()
     }
 
     /// Waits until the host closes and finishes socket/PID cleanup.
@@ -989,6 +1013,14 @@ impl HostInner {
         let guard_nonce =
             encode_hex(&*random_bytes::<16>().map_err(|e| format!("CSPRNG failure: {e}"))?);
         let expression = build_guarded_extraction_expression_with_nonce(params, &guard_nonce)?;
+        let mut eval_params = Map::new();
+        eval_params.insert("tabId".to_string(), Value::from(tab_id));
+        eval_params.insert("expression".to_string(), Value::String(expression));
+        eval_params.insert("returnByValue".to_string(), Value::Bool(true));
+        eval_params.insert("awaitPromise".to_string(), Value::Bool(true));
+        eval_params.insert("sensitive".to_string(), Value::Bool(true));
+        eval_params.insert("guardTtlSeconds".to_string(), Value::from(ttl));
+        validate_chrome_eval_frame_size(&eval_params)?;
         let mut lock = self.try_begin_guarded_op(
             "A guarded extraction or browser request is already in progress",
         )?;
@@ -998,14 +1030,6 @@ impl HostInner {
             return Err(err);
         }
         lock.quarantine_on_drop = true;
-
-        let mut eval_params = Map::new();
-        eval_params.insert("tabId".to_string(), Value::from(tab_id));
-        eval_params.insert("expression".to_string(), Value::String(expression));
-        eval_params.insert("returnByValue".to_string(), Value::Bool(true));
-        eval_params.insert("awaitPromise".to_string(), Value::Bool(true));
-        eval_params.insert("sensitive".to_string(), Value::Bool(true));
-        eval_params.insert("guardTtlSeconds".to_string(), Value::from(ttl));
 
         let attempt: Result<Value, String> = async {
             let runtime_res = self
@@ -1141,6 +1165,14 @@ impl HostInner {
             }
         }
         let expression = build_guarded_injection_expression(selector, value)?;
+        let mut eval_params = Map::new();
+        eval_params.insert("tabId".to_string(), Value::from(tab_id));
+        eval_params.insert("expression".to_string(), Value::String(expression));
+        eval_params.insert("returnByValue".to_string(), Value::Bool(true));
+        eval_params.insert("awaitPromise".to_string(), Value::Bool(true));
+        eval_params.insert("sensitive".to_string(), Value::Bool(true));
+        eval_params.insert("guardTtlSeconds".to_string(), Value::from(ttl));
+        validate_chrome_eval_frame_size(&eval_params)?;
         let mut lock = self.try_begin_guarded_op(
             "A guarded secret operation or browser request is already in progress",
         )?;
@@ -1156,13 +1188,6 @@ impl HostInner {
                 let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
                 g.guards.register(value, params.get("ttlSeconds"))?;
             }
-            let mut eval_params = Map::new();
-            eval_params.insert("tabId".to_string(), Value::from(tab_id));
-            eval_params.insert("expression".to_string(), Value::String(expression));
-            eval_params.insert("returnByValue".to_string(), Value::Bool(true));
-            eval_params.insert("awaitPromise".to_string(), Value::Bool(true));
-            eval_params.insert("sensitive".to_string(), Value::Bool(true));
-            eval_params.insert("guardTtlSeconds".to_string(), Value::from(ttl));
 
             let runtime_res = self
                 .request_from_chrome("evaluateOnPage", &eval_params, true)
@@ -1502,16 +1527,47 @@ impl HostInner {
                 profile_id,
                 writer,
             } => {
-                if action == "injectSecretGuarded" {
-                    if let Some(val) = clean
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty() && s.len() <= MAX_SENSITIVE_VALUE_BYTES)
-                    {
+                let _guard_slot = match action {
+                    "extractSecretGuarded" => {
+                        let _ = validate_guard_ttl(clean.get("ttlSeconds"))?;
                         let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
-                        g.guards.register(val, clean.get("ttlSeconds"))?;
+                        if g.guards.active_count() + g.reserved_guard_slots >= MAX_SENSITIVE_GUARDS
+                        {
+                            return Err("Sensitive output guard capacity reached".to_string());
+                        }
+                        g.reserved_guard_slots += 1;
+                        Some(ReservedGuardSlot {
+                            inner: Arc::clone(self),
+                        })
                     }
-                }
+                    "injectSecretGuarded" => {
+                        if let Some(val) = clean
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty() && s.len() <= MAX_SENSITIVE_VALUE_BYTES)
+                        {
+                            let _ = validate_guard_ttl(clean.get("ttlSeconds"))?;
+                            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                            let active = g.guards.active_count();
+                            if !g.guards.contains_value(val) {
+                                if active + g.reserved_guard_slots >= MAX_SENSITIVE_GUARDS {
+                                    return Err(
+                                        "Sensitive output guard capacity reached".to_string()
+                                    );
+                                }
+                                g.reserved_guard_slots += 1;
+                                Some(ReservedGuardSlot {
+                                    inner: Arc::clone(self),
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
                 let res = self
                     .forward_to_peer(
                         *conn_id,
@@ -1528,8 +1584,79 @@ impl HostInner {
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                     {
-                        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
-                        g.guards.register(val, clean.get("ttlSeconds"))?;
+                        let reg_res = {
+                            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.guards.register(val, clean.get("ttlSeconds"))
+                        };
+                        if let Err(err) = reg_res {
+                            {
+                                let mut g =
+                                    self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                                g.browser_output_quarantined = true;
+                                g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+                            }
+                            if let Some(tab_id) = extract_positive_int(clean.get("tabId")) {
+                                let mut rm = Map::new();
+                                rm.insert("tabId".to_string(), Value::from(tab_id));
+                                rm.insert(
+                                    "reason".to_string(),
+                                    Value::String("leaderGuardCapacityFailure".to_string()),
+                                );
+                                let _ = self
+                                    .forward_to_peer(
+                                        *conn_id,
+                                        profile_id,
+                                        writer,
+                                        RECOVERY_REMOVE_TAB,
+                                        &rm,
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            return Err(format!(
+                                "Leader guard registry failed after peer extraction; output quarantined: {err}"
+                            ));
+                        }
+                    }
+                } else if action == "injectSecretGuarded" {
+                    if let Some(val) = clean
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= MAX_SENSITIVE_VALUE_BYTES)
+                    {
+                        let reg_res = {
+                            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                            g.guards.register(val, clean.get("ttlSeconds"))
+                        };
+                        if let Err(err) = reg_res {
+                            {
+                                let mut g =
+                                    self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                                g.browser_output_quarantined = true;
+                                g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+                            }
+                            if let Some(tab_id) = extract_positive_int(clean.get("tabId")) {
+                                let mut rm = Map::new();
+                                rm.insert("tabId".to_string(), Value::from(tab_id));
+                                rm.insert(
+                                    "reason".to_string(),
+                                    Value::String("leaderGuardCapacityFailure".to_string()),
+                                );
+                                let _ = self
+                                    .forward_to_peer(
+                                        *conn_id,
+                                        profile_id,
+                                        writer,
+                                        RECOVERY_REMOVE_TAB,
+                                        &rm,
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            return Err(format!(
+                                "Leader guard registry failed after peer injection; output quarantined: {err}"
+                            ));
+                        }
                     }
                 }
                 Ok(res)
@@ -2413,9 +2540,6 @@ impl HostInner {
         if !has_cross_or_broadcast && resolved_profiles.len() == 1 {
             if let Some(single) = first_target_sample {
                 let clean_batch = build_clean_batch(&normalized);
-                let rem = overall.saturating_sub(started.elapsed().as_millis() as u64);
-                let forwarded = matches!(single, TargetRef::Peer { .. });
-                admit_batch_item("batch", &clean_batch, rem, forwarded)?;
                 let res = self
                     .invoke_on_target(&single, "batch", &clean_batch, None)
                     .await?;
@@ -2574,8 +2698,8 @@ impl HostInner {
         params: &'a Map<String, Value>,
     ) -> BoxFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            if action == GUARDED_OWNERSHIP_PROBE {
-                // Leader-to-peer only: it answers past the output lock.
+            if action == GUARDED_OWNERSHIP_PROBE || action == RECOVERY_REMOVE_TAB {
+                // Leader-to-peer only: these bypass the ordinary output lock.
                 return Err(format!("Unknown action: {action}"));
             }
             if action == "hostPing" {
@@ -3277,6 +3401,40 @@ impl HostInner {
             }));
             return;
         }
+        if act == RECOVERY_REMOVE_TAB {
+            let Some(tab_id) = extract_positive_int(params.get("tabId")) else {
+                writer.send(json!({
+                    "type": "peerResponse",
+                    "requestId": request_id,
+                    "success": false,
+                    "error": "Recovery removeTab requires a valid tabId",
+                }));
+                return;
+            };
+            let mut rm = Map::new();
+            rm.insert("tabId".to_string(), Value::from(tab_id));
+            rm.insert("sensitive".to_string(), Value::Bool(true));
+            let reason = params
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("leaderGuardCapacityFailure");
+            rm.insert("reason".to_string(), Value::String(reason.to_string()));
+            match self.request_from_chrome("removeTab", &rm, true).await {
+                Ok(result) => writer.send(json!({
+                    "type": "peerResponse",
+                    "requestId": request_id,
+                    "success": true,
+                    "result": result,
+                })),
+                Err(err) => writer.send(json!({
+                    "type": "peerResponse",
+                    "requestId": request_id,
+                    "success": false,
+                    "error": self.sanitize_sensitive_error(&err),
+                })),
+            };
+            return;
+        }
         match self.handle_local_ipc_action(act, params).await {
             Ok(result) => {
                 writer.send(json!({
@@ -3652,7 +3810,7 @@ impl HostInner {
             mesh.reconnect_attempt = 0;
             mesh.peer_rejection_halted = false;
         }
-        spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto, writer_signal);
+        let writer_handle = spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto, writer_signal);
 
         let (cur_pid, cur_ext) = {
             let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -3730,6 +3888,7 @@ impl HostInner {
                     }
                 }
             }
+            writer_handle.abort();
             {
                 let mut mesh = this.mesh.lock().unwrap_or_else(|e| e.into_inner());
                 mesh.leader_writer = None;
@@ -3987,7 +4146,7 @@ impl HostInner {
             .unwrap_or((None, None))
         };
         if is_strict {
-            if rx_crypto.is_none() || tx_crypto.is_none() || server_auth_vk.is_none() {
+            if rx_crypto.is_none() || tx_crypto.is_none() {
                 return;
             }
             line_reader.set_max_bytes(MAX_IPC_RESPONSE_LINE_BYTES);
@@ -3996,7 +4155,7 @@ impl HostInner {
         let (writer, rx, writer_signal) = ConnectionWriter::channel(IPC_WRITER_QUEUE_CAPACITY);
         let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
         let mut abort_tx_opt = Some(abort_tx);
-        spawn_ipc_writer_task(writer_half, rx, tx_crypto, writer_signal);
+        let writer_handle = spawn_ipc_writer_task(writer_half, rx, tx_crypto, writer_signal);
 
         let mut rx_crypto = rx_crypto;
         let mut peer_conn_id: Option<u64> = None;
@@ -4040,7 +4199,6 @@ impl HostInner {
             }
             if compat_first_line_pending {
                 compat_first_line_pending = false;
-                line_reader.set_max_bytes(MAX_IPC_LINE_BYTES);
             }
             let msg_map = match rx_crypto.as_mut() {
                 Some(rx) => match rx.decrypt_incoming_frame_bytes(&line) {
@@ -4105,6 +4263,9 @@ impl HostInner {
             });
         }
 
+        if writer.is_backpressured() {
+            writer_handle.abort();
+        }
         if let Some(cid) = peer_conn_id {
             let pid_name = {
                 let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -4115,6 +4276,7 @@ impl HostInner {
             };
             self.close_peer(cid, &format!("Peer profile {pid_name} disconnected"));
         }
+        drop(writer);
     }
 
     fn write_pid_file(&self) -> Result<(), String> {
@@ -4288,19 +4450,49 @@ fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
     })
 }
 
+fn validate_chrome_eval_frame_size(eval_params: &Map<String, Value>) -> Result<(), String> {
+    let mut probe = eval_params.clone();
+    probe.insert("id".to_string(), Value::from(u64::MAX));
+    probe.insert(
+        "action".to_string(),
+        Value::String("evaluateOnPage".to_string()),
+    );
+    probe.insert(
+        "requestTimeoutMs".to_string(),
+        Value::from(crate::chrome_wait::MAX_CHROME_WAIT_MS),
+    );
+    probe.insert(
+        "timeoutMs".to_string(),
+        Value::from(crate::chrome_wait::MAX_CHROME_WAIT_MS),
+    );
+    let body =
+        Zeroizing::new(serde_json::to_vec(&Value::Object(probe)).map_err(|e| e.to_string())?);
+    if body.len() > MAX_HOST_TO_EXTENSION_BYTES {
+        return Err(format!(
+            "Native Messaging payload exceeds {MAX_HOST_TO_EXTENSION_BYTES}-byte host-to-extension limit"
+        ));
+    }
+    Ok(())
+}
+
 fn spawn_ipc_writer_task<W>(
     mut writer_half: W,
     mut rx: mpsc::Receiver<Value>,
     mut tx_crypto: Option<PqcFrameWriter>,
     backpressure: WriterBackpressure,
-) where
+) -> tokio::task::JoinHandle<()>
+where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
+        let mut backpressured = false;
         loop {
             let payload = tokio::select! {
                 biased;
-                _ = backpressure.wait() => break,
+                _ = backpressure.wait() => {
+                    backpressured = true;
+                    break;
+                }
                 item = rx.recv() => match item {
                     Some(p) => p,
                     None => break,
@@ -4319,13 +4511,34 @@ fn spawn_ipc_writer_task<W>(
                     Err(_) => break,
                 },
             };
-            if writer_half.write_all(&bytes).await.is_err() {
+            let write_ok = tokio::select! {
+                biased;
+                _ = backpressure.wait() => {
+                    backpressured = true;
+                    break;
+                }
+                res = writer_half.write_all(&bytes) => res.is_ok(),
+            };
+            if !write_ok {
                 break;
             }
-            let _ = writer_half.flush().await;
+            let flush_ok = tokio::select! {
+                biased;
+                _ = backpressure.wait() => {
+                    backpressured = true;
+                    break;
+                }
+                res = writer_half.flush() => res.is_ok(),
+            };
+            if !flush_ok {
+                break;
+            }
         }
-        let _ = writer_half.shutdown().await;
-    });
+        // Skip graceful shutdown on backpressure so the socket FD and crypto keys drop at once.
+        if !backpressured {
+            let _ = writer_half.shutdown().await;
+        }
+    })
 }
 
 async fn write_plain_json_line<W: AsyncWrite + Unpin>(
@@ -4392,9 +4605,8 @@ pub fn cleanup_stale_socket(socket_path: &Path) {
                     let cur = crate::pqc::store::current_uid();
                     if meta.uid() != cur {
                         eprintln!(
-                            "Socket at {} is owned by UID {}, not current UID {cur}",
-                            socket_path.display(),
-                            meta.uid()
+                            "Socket at {} is not owned by the current user",
+                            socket_path.display()
                         );
                         return;
                     }

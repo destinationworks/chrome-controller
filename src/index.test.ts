@@ -864,3 +864,18 @@ test('runRustBridge rejects circular payloads before spawn and reports signal te
     else process.env.CHROME_CONTROLLER_BIN = prevBin;
   }
 });
+
+test('chrome_screenshot rejects invalid/path-traversal format before issuing request', async () => {
+  const pi = makeMockPi();
+  chromeControllerPiExtension(pi as unknown as ExtensionAPI);
+  await withRelayServer(
+    () => ({ body: { success: true, result: { data: 'AA==' } } }),
+    async (requests) => {
+      await assert.rejects(
+        () => pi.tools['chrome_screenshot'].execute('shot_bad', { tabId: 1, format: 'png/../../pwn' }, undefined),
+        /Invalid screenshot format/i,
+      );
+      assert.equal(requests.length, 0, 'invalid screenshot format must fail before contacting host/relay');
+    },
+  );
+});

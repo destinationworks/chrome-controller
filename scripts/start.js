@@ -102,8 +102,9 @@ function newestMtime(dir) {
 
 function needsRebuild() {
   const override = process.env.CHROME_CONTROLLER_BIN?.trim();
+  if (override) return false;
   const exe = process.platform === 'win32' ? 'chrome-controller.exe' : 'chrome-controller';
-  const bin = override || join(REPO_ROOT, 'target', 'release', exe);
+  const bin = join(REPO_ROOT, 'target', 'release', exe);
   if (!existsSync(bin)) return true;
   const binStat = statSync(bin);
   if (!binStat.isFile()) return true;
@@ -147,6 +148,7 @@ async function main() {
   info(`Starting relay server on port ${HTTP_PORT}...`);
   let spawnError = null;
   let exitInfo = null;
+  let becameHealthy = false;
   let wakeFailure = null;
   const failurePromise = new Promise((_, reject) => {
     wakeFailure = reject;
@@ -165,6 +167,12 @@ async function main() {
 
   server.once('exit', (code, signal) => {
     exitInfo = { code, signal };
+    if (becameHealthy && (code !== 0 || signal !== null)) {
+      console.error(
+        `[chrome-controller] Relay server crashed after startup (code ${code}, signal ${signal})`,
+      );
+      process.exit(code ?? 1);
+    }
     wakeFailure(new Error(`exited:${code}:${signal}`));
   });
 
@@ -197,6 +205,7 @@ async function main() {
       info(`  WS:   ws://127.0.0.1:${WS_PORT}`);
       info('Relay credentials were generated privately and paired through Native Messaging.');
       info('Load the Chrome extension in chrome://extensions to connect.');
+      becameHealthy = true;
       return;
     }
   }

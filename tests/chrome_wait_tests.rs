@@ -123,10 +123,37 @@ fn explicit_waits_and_float_safe_integers_match_js_semantics() {
         &map_from(json!({ "timeoutMs": MAX_CHROME_WAIT_MS + 1 }))
     )
     .is_err());
-    // `getConsoleLogs` ignores `timeoutMs: "soon"` (collection window) and falls back to DEFAULT
+    // `getConsoleLogs` validates `timeoutMs` with nullish default (matching background.js `?? 2000`).
+    for bad_timeout in [
+        json!("soon"),
+        json!(-1),
+        json!(MAX_CHROME_WAIT_MS + 1),
+        json!(""),
+    ] {
+        assert!(
+            chrome_wait_ms(
+                "getConsoleLogs",
+                &map_from(json!({ "timeoutMs": bad_timeout }))
+            )
+            .is_err(),
+            "expected getConsoleLogs to reject timeoutMs={bad_timeout}"
+        );
+    }
     assert_eq!(
-        chrome_wait_ms("getConsoleLogs", &map_from(json!({ "timeoutMs": "soon" }))).unwrap(),
+        chrome_wait_ms("getConsoleLogs", &map_from(json!({ "timeoutMs": 0 }))).unwrap(),
         DEFAULT_CHROME_WAIT_MS
+    );
+    assert_eq!(
+        chrome_wait_ms(
+            "getConsoleLogs",
+            &map_from(json!({ "timeoutMs": 0, "requestTimeoutMs": 1000 }))
+        )
+        .unwrap(),
+        1000
+    );
+    assert_eq!(
+        chrome_wait_ms("getConsoleLogs", &map_from(json!({ "timeoutMs": null }))).unwrap(),
+        DEFAULT_CHROME_WAIT_MS + 2000
     );
 }
 
@@ -531,6 +558,7 @@ fn js_to_number_parses_hex_bin_oct_and_rejects_non_js_literals() {
         json!({ "fps": "inf", "duration": "infinity" }),
         json!({ "fps": "Infinity", "duration": 1 }),
         json!({ "fps": "", "duration": 1 }),
+        json!({ "fps": 0.1, "duration": 1 }),
     ] {
         assert!(
             chrome_wait_ms("captureVideo", &map_from(bad.clone())).is_err(),

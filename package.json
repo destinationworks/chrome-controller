@@ -1,6 +1,6 @@
 {
   "name": "chrome-controller",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Local Chrome control bridge — Pi/AGY extension + MCP server + Native Messaging IPC",
   "license": "MIT",
   "repository": {

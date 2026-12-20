@@ -1255,3 +1255,44 @@ fn tool_helpers_fix_loops_mouse_validation_and_native_only_recursion() {
     }
     assert!(is_native_only_request("batch", nested.as_object().unwrap()));
 }
+
+#[tokio::test]
+async fn mcp_server_exits_promptly_on_shutdown_when_stdout_pipe_is_stalled() {
+    let (mut client_in_tx, server_in_rx) = tokio::io::duplex(64 * 1024);
+    // Tiny stdout buffer with no reader: quickly stalls `output.write_all` and fills `out_tx`.
+    let (server_out_tx, _never_read_stdout) = tokio::io::duplex(64);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let runner: CommandRunner = Arc::new(|_, _| Box::pin(async { Ok(json!({})) }));
+    let srv_task = tokio::spawn(async move {
+        run_mcp_server_with_stdio_and_shutdown(
+            server_in_rx,
+            server_out_tx,
+            runner,
+            None,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
+
+    // Send more than MCP_STDOUT_CHANNEL_CAPACITY + pipe capacity pings so writer & send_out block.
+    let mut batch = Vec::new();
+    for i in 1..=96 {
+        batch.extend_from_slice(
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"ping\"}}\n").as_bytes(),
+        );
+    }
+    client_in_tx.write_all(&batch).await.unwrap();
+    client_in_tx.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let started = std::time::Instant::now();
+    let _ = shutdown_tx.send(());
+    let code = tokio::time::timeout(Duration::from_secs(2), srv_task)
+        .await
+        .expect("MCP server must exit promptly on shutdown even when stdout is stalled")
+        .unwrap();
+    assert_eq!(code, 0);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}

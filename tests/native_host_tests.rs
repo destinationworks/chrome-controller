@@ -4354,3 +4354,311 @@ async fn top_level_send_command_blocks_disallowed_cdp_methods() {
     h.close();
     task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backpressured_ipc_writer_closes_socket_and_reclaims_semaphore_slot() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "bp.sock", |m| {
+        Some((
+            0,
+            json!({ "id": m["id"], "result": { "pad": "x".repeat(64 * 1024) } }),
+        ))
+    })
+    .await;
+
+    // Open a raw socket and flood 400 requests without ever reading responses.
+    let mut stalled = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let mut reqs = Vec::new();
+    for i in 1..=400 {
+        reqs.extend_from_slice(format!("{{\"id\":{i},\"action\":\"queryTabs\"}}\n").as_bytes());
+    }
+    stalled.write_all(&reqs).await.unwrap();
+    stalled.flush().await.unwrap();
+
+    // Leader should trip writer backpressure, abort the writer task, and close the socket.
+    let mut drain = vec![0u8; 64 * 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_eof_or_err = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), stalled.read(&mut drain)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                saw_eof_or_err = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            Err(_) => continue,
+        }
+    }
+    drop(stalled);
+    assert!(
+        saw_eof_or_err,
+        "backpressured IPC writer must drop writer_half and close the socket FD"
+    );
+    let ok = compat_ipc(&sock, json!({ "id": 1000, "action": "hostPing" })).await;
+    assert_eq!(ok["success"], json!(true), "{ok}");
+    // Verify the semaphore permit was actually returned (no leak).
+    let reclaimed_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while h.available_ipc_permits() < 128 && tokio::time::Instant::now() < reclaimed_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        h.available_ipc_permits(),
+        128,
+        "backpressured IPC connection must reclaim its MAX_IPC_CONNECTIONS permit"
+    );
+
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn leader_guard_capacity_checked_before_peer_extract_and_failed_peer_inject_does_not_consume_slot(
+) {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "peer-guard-cap.sock", |m| {
+        if m["action"] == "hasTab" {
+            return Some((0, json!({ "id": m["id"], "result": { "exists": false } })));
+        }
+        Some((0, json!({ "id": m["id"], "result": {} })))
+    })
+    .await;
+
+    let seen = register_fake_peer(
+        &sock,
+        "prof_peer",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" if p["tabId"] == 77 => peer_ok(json!({ "exists": true })),
+            "injectSecretGuarded" => (
+                0,
+                json!({ "success": false, "error": "Guarded target admission failed" }),
+            ),
+            "extractSecretGuarded" => peer_ok(json!({ "value": "peer-secret", "masked": 1 })),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+
+    // 64 failed peer injectSecretGuarded calls must NOT consume leader guard slots.
+    for i in 0..64 {
+        let r = compat_ipc(
+            &sock,
+            json!({
+                "id": 100 + i,
+                "action": "injectSecretGuarded",
+                "profileId": "prof_peer",
+                "tabId": 77,
+                "selector": "#pw",
+                "value": format!("failed-secret-{i:04}-padding"),
+                "ttlSeconds": 300
+            }),
+        )
+        .await;
+        assert_eq!(r["success"], json!(false), "attempt {i}: {r}");
+    }
+
+    // Because no slots were consumed, the 65th peer extract must still succeed!
+    let ok_extract = compat_ipc(
+        &sock,
+        json!({
+            "id": 200,
+            "action": "extractSecretGuarded",
+            "profileId": "prof_peer",
+            "tabId": 77,
+            "selector": "#sec",
+            "ttlSeconds": 300
+        }),
+    )
+    .await;
+    assert_eq!(ok_extract["success"], json!(true), "{ok_extract}");
+    assert_eq!(ok_extract["result"]["value"], json!("peer-secret"));
+
+    // Fill remaining 63 leader guard slots via successful peer inject (simulated by unique values).
+    let seen_ok = register_fake_peer(
+        &sock,
+        "prof_peer_ok",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" if p["tabId"] == 88 => peer_ok(json!({ "exists": true })),
+            "injectSecretGuarded" => peer_ok(json!({ "injected": true })),
+            "extractSecretGuarded" => peer_ok(json!({ "value": "should-never-run", "masked": 1 })),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    for i in 0..63 {
+        let r = compat_ipc(
+            &sock,
+            json!({
+                "id": 300 + i,
+                "action": "injectSecretGuarded",
+                "profileId": "prof_peer_ok",
+                "tabId": 88,
+                "selector": "#pw",
+                "value": format!("ok-secret-{i:04}-padding"),
+                "ttlSeconds": 300
+            }),
+        )
+        .await;
+        assert_eq!(r["success"], json!(true), "fill {i}: {r}");
+    }
+
+    let before_extracts = peer_actions(&seen_ok)
+        .iter()
+        .filter(|a| a.as_str() == "extractSecretGuarded")
+        .count();
+    let full_err = compat_ipc(
+        &sock,
+        json!({
+            "id": 400,
+            "action": "extractSecretGuarded",
+            "profileId": "prof_peer_ok",
+            "tabId": 88,
+            "selector": "#sec",
+            "ttlSeconds": 300
+        }),
+    )
+    .await;
+    assert_eq!(full_err["success"], json!(false), "{full_err}");
+    assert!(
+        peer_actions(&seen_ok)
+            .iter()
+            .filter(|a| a.as_str() == "extractSecretGuarded")
+            .count()
+            == before_extracts,
+        "leader must check guard capacity BEFORE forwarding extractSecretGuarded to peer"
+    );
+    let _ = seen;
+
+    // External IPC clients must NEVER be allowed to invoke internal __recoveryRemoveTab.
+    let rec_err = compat_ipc(
+        &sock,
+        json!({ "id": 401, "action": "__recoveryRemoveTab", "tabId": 88 }),
+    )
+    .await;
+    assert_eq!(rec_err["success"], json!(false), "{rec_err}");
+    assert!(
+        rec_err["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Unknown action"),
+        "{rec_err}"
+    );
+
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn single_target_peer_batch_succeeds_after_slow_peer_routing_probe() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "batch-jitter.sock", |m| {
+        if m["action"] == "hasTab" {
+            return Some((0, json!({ "id": m["id"], "result": { "exists": false } })));
+        }
+        Some((0, json!({ "id": m["id"], "result": {} })))
+    })
+    .await;
+
+    let _owner = register_fake_peer(
+        &sock,
+        "prof_owner",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasTab" if p["tabId"] == 51 => peer_ok(json!({ "exists": true })),
+            "batch" => peer_ok(json!({ "success": true, "results": [{ "ok": true }] })),
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+    // Unresponsive second peer stalls past PROFILE_PROBE_WAIT_MS (3000ms); owner answers immediately
+    // so settle_routing_probes exits after ROUTING_COLLISION_GRACE_MS (800ms) while still verifying
+    // the single-target peer batch fast path (note ROUTING_PROBE_WAIT_MS is 15000ms).
+    let _stalled = register_fake_peer(
+        &sock,
+        "prof_slow",
+        Arc::new(|_a: &str, _p: &Value| {
+            (
+                4000,
+                json!({ "success": true, "result": { "exists": false } }),
+            )
+        }),
+    )
+    .await;
+
+    let r = compat_ipc(
+        &sock,
+        json!({
+            "id": 1,
+            "action": "batch",
+            "mode": "sequential",
+            "actions": [{ "action": "clickSelector", "tabId": 51, "selector": "#ok" }]
+        }),
+    )
+    .await;
+    assert_eq!(
+        r["success"],
+        json!(true),
+        "single-target batch must tolerate probe jitter: {r}"
+    );
+
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn oversized_guarded_inject_envelope_fails_cleanly_without_closing_tab_or_quarantining() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "oversized-inject.sock", |m| {
+        if m["action"] == "preflightSecretTarget" {
+            return Some((0, json!({ "id": m["id"], "result": { "ok": true } })));
+        }
+        Some((0, json!({ "id": m["id"], "result": {} })))
+    })
+    .await;
+
+    // Exactly 1 MiB passes MAX_SENSITIVE_VALUE_BYTES, but exceeds MAX_HOST_TO_EXTENSION_BYTES once wrapped in JS.
+    let big_secret = "S".repeat(1024 * 1024);
+    let r = compat_ipc(
+        &sock,
+        json!({
+            "id": 1,
+            "action": "injectSecretGuarded",
+            "tabId": 12,
+            "selector": "#pw",
+            "value": big_secret,
+            "ttlSeconds": 300
+        }),
+    )
+    .await;
+    assert_eq!(r["success"], json!(false), "{r}");
+    assert!(
+        r["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("host-to-extension limit"),
+        "{r}"
+    );
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|a| a == "removeTab" || a == "evaluateOnPage"),
+        "oversized inject must fail before touching tab or sending removeTab: {:?}",
+        *log.lock().unwrap()
+    );
+    let ping = compat_ipc(&sock, json!({ "id": 2, "action": "hostPing" })).await;
+    assert_eq!(
+        ping["result"]["browserOutputQuarantined"],
+        json!(false),
+        "{ping}"
+    );
+
+    h.close();
+    task.abort();
+}

@@ -268,12 +268,15 @@ pub fn hkdf_sha384(
     if out_len == 0 {
         return Ok(Zeroizing::new(Vec::new()));
     }
-    let actual_salt = if salt.is_empty() {
-        &[0u8; SHA384_DIGEST_LEN][..]
-    } else {
-        salt
-    };
-    let prk = hmac_sha384(actual_salt, ikm)?;
+    // RFC 5869 §2.2 + RFC 2104: SHA-384 HMAC block size (128 bytes) exceeds digest
+    // length (48 bytes), so an empty salt slice zero-pads to the exact same 128-byte
+    // all-zero block key as a 48-byte zero salt without embedding a hard-coded array.
+    let mut extract = <Hmac<Sha384> as HmacKeyInit>::new_from_slice(salt)
+        .map_err(|_| PqcError::new(PqcErrorCode::InvalidKey, "Invalid HKDF salt"))?;
+    extract.update(ikm);
+    let prk_bytes = extract.finalize().into_bytes();
+    let mut prk = Zeroizing::new([0u8; SHA384_DIGEST_LEN]);
+    prk.copy_from_slice(&prk_bytes);
     let mut out = Zeroizing::new(vec![0u8; out_len]);
     let mut t = Zeroizing::new([0u8; SHA384_DIGEST_LEN]);
     let mut t_len = 0usize;

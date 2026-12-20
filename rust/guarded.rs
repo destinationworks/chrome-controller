@@ -404,9 +404,6 @@ fn is_regex_preceding_keyword(ident: &str) -> bool {
             | "new"
             | "throw"
             | "case"
-            | "of"
-            | "await"
-            | "yield"
             | "else"
             | "do"
     )
@@ -627,6 +624,16 @@ fn validate_extraction_expression(expr: &str) -> Result<(), String> {
                 after_dot = true;
                 can_start_regex = false;
                 i += 1;
+            }
+            '+' if chars.get(i + 1) == Some(&'+') => {
+                // Keep `can_start_regex` unchanged: postfix `x++` leaves it false so a
+                // following `/` is parsed as division, while prefix `++x` leaves it true.
+                after_dot = false;
+                i += 2;
+            }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                after_dot = false;
+                i += 2;
             }
             ',' | ':' | '?' | '=' | '!' | '&' | '|' | '^' | '~' | '+' | '-' | '*' | '%' | '<'
             | '>' | '/' => {
@@ -1090,6 +1097,11 @@ impl SensitiveGuardRegistry {
 
     pub fn contains_value(&self, value: &str) -> bool {
         self.guards.iter().any(|g| g.value == value)
+    }
+
+    pub fn active_count(&mut self) -> usize {
+        self.remove_expired(Instant::now());
+        self.guards.len()
     }
 
     pub fn assert_capacity(&mut self) -> Result<(), String> {
