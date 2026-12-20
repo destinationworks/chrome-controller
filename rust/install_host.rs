@@ -52,6 +52,28 @@ fn validate_regular_owned_file(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn validate_hosts_dir(hosts_dir: &Path, require_exists: bool) -> Result<(), String> {
+    match std::fs::symlink_metadata(hosts_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Refusing symlinked NativeMessagingHosts directory: {}",
+                    hosts_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "NativeMessagingHosts path is not a directory: {}",
+                    hosts_dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require_exists => Ok(()),
+        Err(err) => Err(format!("Error inspecting {}: {err}", hosts_dir.display())),
+    }
+}
+
 /// Installs `com.dst.chrome_controller.json` pointing to `~/.chrome-controller/bin/chrome-controller`
 /// when present (or `scripts/native-host-launcher.sh` / the resolved binary path) and provisions `~/.chrome-controller/pqc`.
 pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
@@ -116,31 +138,16 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
             return 1;
         }
     };
-    match std::fs::symlink_metadata(&hosts_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                eprintln!(
-                    "Error: Refusing symlinked NativeMessagingHosts directory: {}",
-                    hosts_dir.display()
-                );
-                return 1;
-            }
-            if !meta.is_dir() {
-                eprintln!(
-                    "Error: NativeMessagingHosts path is not a directory: {}",
-                    hosts_dir.display()
-                );
-                return 1;
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            eprintln!("Error inspecting {}: {err}", hosts_dir.display());
-            return 1;
-        }
+    if let Err(err) = validate_hosts_dir(&hosts_dir, false) {
+        eprintln!("Error: {err}");
+        return 1;
     }
     if let Err(err) = std::fs::create_dir_all(&hosts_dir) {
         eprintln!("Error creating {}: {err}", hosts_dir.display());
+        return 1;
+    }
+    if let Err(err) = validate_hosts_dir(&hosts_dir, true) {
+        eprintln!("Error: {err}");
         return 1;
     }
 
@@ -159,7 +166,8 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
                 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
                 use std::os::unix::io::AsRawFd;
                 let mut opts = std::fs::OpenOptions::new();
-                opts.read(true).custom_flags(libc::O_NOFOLLOW);
+                opts.read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
                 match opts.open(&launcher_path) {
                     Ok(file) => {
                         let meta = match file.metadata() {
@@ -181,14 +189,19 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
                             );
                             return 1;
                         }
-                        // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by this process.
-                        let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o755) };
-                        if rc != 0 {
-                            let err = std::io::Error::last_os_error();
-                            eprintln!(
-                                "Warning: Failed setting permissions on {}: {err}",
-                                launcher_path.display()
-                            );
+                        let new_mode = (meta.mode() & 0o777) | 0o100;
+                        if (meta.mode() & 0o777) != new_mode {
+                            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by this process.
+                            let rc =
+                                unsafe { libc::fchmod(file.as_raw_fd(), new_mode as libc::mode_t) };
+                            if rc != 0 {
+                                let err = std::io::Error::last_os_error();
+                                eprintln!(
+                                    "Error: Failed setting permissions on {}: {err}",
+                                    launcher_path.display()
+                                );
+                                return 1;
+                            }
                         }
                     }
                     Err(err) => {
@@ -218,6 +231,33 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
         }
     }
 
+    let target_path = hosts_dir.join("com.dst.chrome_controller.json");
+    match std::fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                eprintln!(
+                    "Error: Refusing to overwrite symlink or non-regular manifest at {}",
+                    target_path.display()
+                );
+                return 1;
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            eprintln!("Error inspecting {}: {err}", target_path.display());
+            return 1;
+        }
+    }
+
+    // Provision/verify the PQC store BEFORE replacing the Native Messaging manifest on disk.
+    let store = match ensure_provisioned_pqc_store(None) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Error: Failed provisioning CNSA 2.0 PQC store: {err}");
+            return 1;
+        }
+    };
+
     let manifest = json!({
         "name": "com.dst.chrome_controller",
         "description": "Chrome Controller Native Messaging Host for AI Agents",
@@ -226,7 +266,6 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
         "allowed_origins": [format!("chrome-extension://{ext_id}/")],
     });
 
-    let target_path = hosts_dir.join("com.dst.chrome_controller.json");
     let serialized = match serde_json::to_string_pretty(&manifest) {
         Ok(s) => format!("{s}\n"),
         Err(err) => {
@@ -234,18 +273,26 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
             return 1;
         }
     };
-    let rand_hex = random_bytes::<6>()
-        .map(|b| encode_hex(&*b))
-        .unwrap_or_else(|_| "0".to_string());
+    let rand_hex = match random_bytes::<6>() {
+        Ok(b) => encode_hex(&*b),
+        Err(err) => {
+            eprintln!("Error generating temporary manifest filename: {err}");
+            return 1;
+        }
+    };
     let tmp_path = hosts_dir.join(format!(
         ".com.dst.chrome_controller.{}.{rand_hex}.tmp",
         std::process::id()
     ));
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_path)?;
         use std::io::Write;
         f.write_all(serialized.as_bytes())?;
         f.sync_all()?;
@@ -266,26 +313,18 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
     println!("Allowed extension origin:\n  chrome-extension://{ext_id}/");
     println!("Points to launcher:\n  {}", launcher_path.display());
 
-    match ensure_provisioned_pqc_store(None) {
-        Ok(store) => {
-            let fp_prefix = &encode_hex(&store.root_vk.fingerprint())[..24];
-            let status = if store.created {
-                "initialized"
-            } else {
-                "verified"
-            };
-            println!(
-                "CNSA 2.0 PQC store ({status}) at:\n  {}",
-                store.pqc_dir.display()
-            );
-            println!("SLH-DSA root fingerprint prefix:\n  {fp_prefix}");
-            0
-        }
-        Err(err) => {
-            eprintln!("Warning: Failed provisioning CNSA 2.0 PQC store: {err}");
-            1
-        }
-    }
+    let fp_prefix = &encode_hex(&store.root_vk.fingerprint())[..24];
+    let status = if store.created {
+        "initialized"
+    } else {
+        "verified"
+    };
+    println!(
+        "CNSA 2.0 PQC store ({status}) at:\n  {}",
+        store.pqc_dir.display()
+    );
+    println!("SLH-DSA root fingerprint prefix:\n  {fp_prefix}");
+    0
 }
 
 fn resolve_launcher_path(

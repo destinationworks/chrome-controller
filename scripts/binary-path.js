@@ -24,6 +24,16 @@ export function installedChromeControllerBinary() {
  * 4. Local `target/debug` build
  * 5. Executable name on `PATH`
  */
+function isExecutableFile(filePath) {
+  try {
+    if (!fs.statSync(filePath).isFile()) return false;
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveChromeControllerBinary() {
   const override = process.env.CHROME_CONTROLLER_BIN?.trim();
   if (override) return override;
@@ -35,7 +45,7 @@ export function resolveChromeControllerBinary() {
     path.join(REPO_ROOT, 'target', 'debug', exe),
   ];
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (isExecutableFile(candidate)) return candidate;
   }
 
   return exe;

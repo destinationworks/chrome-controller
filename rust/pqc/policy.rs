@@ -4,7 +4,8 @@ use super::primitives::{
     aead_id_byte, hash_id_byte, parse_bool_field, parse_safe_u64, slh_dsa_id_byte, suite_id_byte,
     CanonicalSha384Hasher, HybridSignature, HybridSigningKeypair, HybridVerifyingKey,
     SlhDsaRootKeypair, SlhDsaRootSignature, SlhDsaRootVerifyingKey, AEAD_PROFILE_AES256_GCM,
-    CRYPTO_SUITE_CNSA2, CURRENT_PROTOCOL_VERSION, HASH_PROFILE_SHA384, SHA384_DIGEST_LEN,
+    CRYPTO_SUITE_CNSA2, CURRENT_PROTOCOL_VERSION, HASH_PROFILE_SHA384, MAX_JS_SAFE_INT,
+    SHA384_DIGEST_LEN,
 };
 use crate::error::{PqcError, PqcErrorCode};
 use serde::{Deserialize, Serialize};
@@ -133,7 +134,7 @@ impl AntiDowngradeFloor {
             obj.get("min_policy_seq"),
             "floor.min_policy_seq",
             0,
-            9_007_199_254_740_991,
+            MAX_JS_SAFE_INT,
         )?;
         let require_hybrid_kem =
             parse_bool_field(obj.get("require_hybrid_kem"), "floor.require_hybrid_kem")?;
@@ -220,10 +221,30 @@ impl AntiDowngradeFloor {
     }
 
     pub fn validate_monotonic_floor(&self, candidate: &AntiDowngradeFloor) -> Result<(), PqcError> {
+        if candidate.min_protocol_version == 0
+            || candidate.min_protocol_version > CURRENT_PROTOCOL_VERSION
+        {
+            return Err(PqcError::new(
+                PqcErrorCode::DowngradeRejected,
+                format!(
+                    "Embedded floor min_protocol_version {} out of bounds [1, {CURRENT_PROTOCOL_VERSION}]",
+                    candidate.min_protocol_version
+                ),
+            ));
+        }
         if candidate.min_protocol_version < self.min_protocol_version {
             return Err(PqcError::new(
                 PqcErrorCode::DowngradeRejected,
                 "Embedded floor weakens min_protocol_version",
+            ));
+        }
+        if candidate.min_policy_seq > MAX_JS_SAFE_INT {
+            return Err(PqcError::new(
+                PqcErrorCode::DowngradeRejected,
+                format!(
+                    "Embedded floor min_policy_seq {} exceeds safe maximum {MAX_JS_SAFE_INT}",
+                    candidate.min_policy_seq
+                ),
             ));
         }
         if candidate.min_policy_seq < self.min_policy_seq {
@@ -277,13 +298,13 @@ impl PersistedPolicyFloor {
             obj.get("min_protocol_version"),
             "floor.min_protocol_version",
             1,
-            u32::MAX as u64,
+            CURRENT_PROTOCOL_VERSION as u64,
         )? as u32;
         let min_policy_seq = parse_safe_u64(
             obj.get("min_policy_seq"),
             "floor.min_policy_seq",
             1,
-            9_007_199_254_740_991,
+            MAX_JS_SAFE_INT,
         )?;
         let ipc_policy = IpcTransportPolicy::parse_wire(obj.get("ipc_policy"))?;
         Ok(Self {
@@ -320,17 +341,13 @@ impl PolicyManifestBody {
             0,
             u32::MAX as u64,
         )? as u32;
-        let policy_seq = parse_safe_u64(
-            obj.get("policy_seq"),
-            "body.policy_seq",
-            0,
-            9_007_199_254_740_991,
-        )?;
+        let policy_seq =
+            parse_safe_u64(obj.get("policy_seq"), "body.policy_seq", 0, MAX_JS_SAFE_INT)?;
         let issued_at_ms = parse_safe_u64(
             obj.get("issued_at_ms"),
             "body.issued_at_ms",
             0,
-            9_007_199_254_740_991,
+            MAX_JS_SAFE_INT,
         )?;
         let suite = obj
             .get("suite")
@@ -505,6 +522,30 @@ impl SignedPolicyManifest {
             &self.body.hash,
         )?;
         enforced_floor.validate_monotonic_floor(&self.body.floor)?;
+        if self.body.floor.min_protocol_version > self.body.protocol_version {
+            return Err(PqcError::new(
+                PqcErrorCode::DowngradeRejected,
+                format!(
+                    "Manifest protocol_version {} below embedded floor {}",
+                    self.body.protocol_version, self.body.floor.min_protocol_version
+                ),
+            ));
+        }
+        if self.body.floor.min_policy_seq > self.body.policy_seq {
+            return Err(PqcError::new(
+                PqcErrorCode::DowngradeRejected,
+                format!(
+                    "Manifest policy_seq {} below embedded floor {}",
+                    self.body.policy_seq, self.body.floor.min_policy_seq
+                ),
+            ));
+        }
+        self.body.floor.validate_suite(
+            self.body.protocol_version,
+            &self.body.suite,
+            &self.body.aead,
+            &self.body.hash,
+        )?;
 
         if !self.body.slh_dsa_root.constant_time_eq(pinned_root_vk) {
             return Err(PqcError::new(

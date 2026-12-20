@@ -3,8 +3,8 @@
 use crate::paths::default_pqc_dir;
 use crate::pqc::primitives::{encode_hex, HybridVerifyingKey, MAX_POLICY_FILE_BYTES};
 use crate::pqc::store::{
-    authorize_client_verifying_key, ensure_provisioned_pqc_store, load_pqc_client_config,
-    load_pqc_server_config, read_bounded_private_file,
+    authorize_client_verifying_key, ensure_provisioned_pqc_store, inspect_pqc_client_config,
+    inspect_pqc_server_config, path_present_no_follow, read_bounded_private_file,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -69,14 +69,21 @@ pub fn run_pqc_cli(argv: &[String]) -> i32 {
         }
         "status" => {
             let resolved_dir = pqc_dir.unwrap_or_else(default_pqc_dir);
-            let client_cfg = match load_pqc_client_config(Some(&resolved_dir)) {
+            let pqc_dir_exists = match path_present_no_follow(&resolved_dir) {
+                Ok(exists) => exists,
+                Err(err) => {
+                    eprintln!("Failed inspecting PQC directory: {err}");
+                    return 1;
+                }
+            };
+            let client_cfg = match inspect_pqc_client_config(Some(&resolved_dir)) {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("Failed loading PQC client config: {err}");
                     return 1;
                 }
             };
-            let server_cfg = match load_pqc_server_config(Some(&resolved_dir), false) {
+            let server_cfg = match inspect_pqc_server_config(Some(&resolved_dir)) {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("Failed loading PQC server config: {err}");
@@ -89,7 +96,7 @@ pub fn run_pqc_cli(argv: &[String]) -> i32 {
                 .map(|vk| encode_hex(&vk.fingerprint())[..24].to_string());
             let out = json!({
                 "pqcDir": resolved_dir,
-                "pqcDirExists": resolved_dir.exists(),
+                "pqcDirExists": pqc_dir_exists,
                 "clientPolicy": client_cfg.policy.cli_string(),
                 "serverPolicy": server_cfg.policy.cli_string(),
                 "minProtocolVersion": client_cfg.floor.min_protocol_version,

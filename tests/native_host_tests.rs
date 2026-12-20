@@ -1,14 +1,16 @@
 //! Integration tests for `NativeMessagingHost`: Chrome stdio framing, CNSA 2.0 IPC,
 //! guarded secret extraction/injection & quarantine, multi-profile routing, and failover.
 
-use chrome_controller::constants::MAX_IPC_LINE_BYTES;
+use chrome_controller::constants::{
+    MAX_BATCH_ACTIONS, MAX_HOST_TO_EXTENSION_BYTES, MAX_IPC_LINE_BYTES,
+};
 use chrome_controller::guarded::MAX_SENSITIVE_VALUE_BYTES;
 use chrome_controller::ipc_client::send_ipc_request_with_config;
 use chrome_controller::native_host::{start_native_host_with_stdio, NativeHostHandle};
 use chrome_controller::paths::pid_file_path_for_socket;
 use chrome_controller::pqc::{
     cnsa2_strict_floor, ensure_provisioned_pqc_store, load_pqc_client_config,
-    reset_accepted_manifest_seq_cache_for_tests,
+    reset_accepted_manifest_seq_cache_for_tests, HybridSigningKeypair, PqcIpcClientSession,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -272,13 +274,17 @@ async fn pqc_strict_host_end_to_end_and_guarded_extraction_and_quarantine() {
                     json!({ "id": id, "result": { "tabId": tid, "admitted": true } })
                 }
                 ("evaluateOnPage", Some(10)) => {
+                    let nonce = msg["expression"]
+                        .as_str()
+                        .map(extract_guard_nonce)
+                        .unwrap_or_default();
                     json!({
                         "id": id,
                         "result": {
                             "result": {
                                 "value": {
                                     "secret": "UltraSecretToken#99",
-                                    "guard": { "guarded": true, "masked": 1, "residual": 0 }
+                                    "guard": { "guarded": true, "masked": 1, "residual": 0, "guardNonce": nonce }
                                 }
                             }
                         }
@@ -337,7 +343,7 @@ async fn pqc_strict_host_end_to_end_and_guarded_extraction_and_quarantine() {
     let large_payload = "B".repeat(3 * 1024 * 1024);
     let large_ok = send_ipc_request_with_config(
         &sock,
-        &json!({ "id": 100, "action": "echoLargeTest", "blob": large_payload }),
+        &json!({ "id": 100, "action": "hostPing", "blob": large_payload }),
         10_000,
         client_cfg.clone(),
         None,
@@ -345,6 +351,31 @@ async fn pqc_strict_host_end_to_end_and_guarded_extraction_and_quarantine() {
     .await
     .unwrap();
     assert_eq!(large_ok["success"], json!(true));
+
+    // >1 MiB payload destined for Chrome stdout must fail closed BEFORE writing to Chrome.
+    let before_large_chrome = chrome_log.lock().unwrap().len();
+    let large_chrome = send_ipc_request_with_config(
+        &sock,
+        &json!({ "id": 101, "action": "echoLargeTest", "blob": large_payload }),
+        10_000,
+        client_cfg.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(large_chrome["success"], json!(false));
+    assert!(
+        large_chrome["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&MAX_HOST_TO_EXTENSION_BYTES.to_string()),
+        "expected 1 MiB host-to-extension limit error, got {large_chrome:?}"
+    );
+    assert_eq!(
+        chrome_log.lock().unwrap().len(),
+        before_large_chrome,
+        "oversized host-to-extension message must never be written to Chrome stdout"
+    );
 
     // 2. Guarded extraction happy path (single profile)
     let ok_ext = send_ipc_request_with_config(
@@ -980,14 +1011,33 @@ async fn start_compat_two_profile_mesh(
     )
 }
 
-fn guarded_eval_reply(id: Value, secret: &str) -> Value {
+fn extract_guard_nonce(expr: &str) -> String {
+    let call_idx = expr
+        .rfind(")(secret,")
+        .expect("guard IIFE invocation missing from extraction expression");
+    let tail = &expr[call_idx..];
+    let q_end = tail
+        .rfind('"')
+        .expect("closing quote for guardNonce missing");
+    let q_start = tail[..q_end]
+        .rfind('"')
+        .expect("opening quote for guardNonce missing");
+    tail[q_start + 1..q_end].to_string()
+}
+
+fn guarded_eval_reply_for(msg: &Value, secret: &str) -> Value {
+    let id = msg["id"].clone();
+    let nonce = msg["expression"]
+        .as_str()
+        .map(extract_guard_nonce)
+        .unwrap_or_default();
     json!({
         "id": id,
         "result": {
             "result": {
                 "value": {
                     "secret": secret,
-                    "guard": { "guarded": true, "residual": 0, "masked": 1 }
+                    "guard": { "guarded": true, "residual": 0, "masked": 1, "guardNonce": nonce }
                 }
             }
         }
@@ -1149,7 +1199,9 @@ async fn guarded_extraction_reaches_owning_profile_while_protecting_another_tab(
                         json!({ "id": id, "result": { "tabId": msg["targetTabId"] } }),
                     ))
                 }
-                "evaluateOnPage" => Some((0, guarded_eval_reply(id, "SyntheticOwnerLockedValue"))),
+                "evaluateOnPage" => {
+                    Some((0, guarded_eval_reply_for(msg, "SyntheticOwnerLockedValue")))
+                }
                 other => panic!("unexpected owner action {other}"),
             }
         };
@@ -1365,7 +1417,7 @@ async fn slow_owner_past_collision_grace_succeeds_for_tab_guarded_create_and_bat
             )),
             "evaluateOnPage" => {
                 if msg.get("sensitive") == Some(&json!(true)) {
-                    Some((0, guarded_eval_reply(id, "SyntheticSlowOwnerSecret")))
+                    Some((0, guarded_eval_reply_for(msg, "SyntheticSlowOwnerSecret")))
                 } else {
                     Some((
                         0,
@@ -1496,7 +1548,7 @@ async fn abandoned_routing_probe_never_blocks_guarded_while_page_request_does() 
                 0,
                 json!({ "id": id, "result": { "tabId": msg["targetTabId"] } }),
             )),
-            "evaluateOnPage" => Some((0, guarded_eval_reply(id, "SyntheticAfterOrphanValue"))),
+            "evaluateOnPage" => Some((0, guarded_eval_reply_for(msg, "SyntheticAfterOrphanValue"))),
             "snapshotElements" => Some((600, json!({ "id": id, "result": { "elements": [] } }))),
             _ => Some((0, json!({ "id": id, "result": {} }))),
         }
@@ -1847,7 +1899,7 @@ async fn preupgrade_peer_fallback_epoch_contention_and_late_guarded_second_owner
                     0,
                     json!({ "id": id, "result": { "tabId": msg["targetTabId"] } }),
                 )),
-                "evaluateOnPage" => Some((0, guarded_eval_reply(id, "EpochContentionSecret"))),
+                "evaluateOnPage" => Some((0, guarded_eval_reply_for(msg, "EpochContentionSecret"))),
                 _ => Some((0, json!({ "id": id, "result": {} }))),
             }
         });
@@ -1862,7 +1914,7 @@ async fn preupgrade_peer_fallback_epoch_contention_and_late_guarded_second_owner
                     0,
                     json!({ "id": id, "result": { "tabId": msg["targetTabId"] } }),
                 )),
-                "evaluateOnPage" => Some((0, guarded_eval_reply(id, "PreUpgradePeerSecret"))),
+                "evaluateOnPage" => Some((0, guarded_eval_reply_for(msg, "PreUpgradePeerSecret"))),
                 _ => Some((0, json!({ "id": id, "result": {} }))),
             }
         });
@@ -2050,6 +2102,7 @@ async fn create_tab_window_routing_fallback_and_multi_profile_batch_fanout() {
     let (l_task, l_log) = spawn_delayed_mock_chrome_responder(l_out, l_in, |msg| {
         let id = msg["id"].clone();
         match msg["action"].as_str().unwrap_or("") {
+            "hasWindow" => Some((0, json!({ "id": id, "error": "Unknown action: hasWindow" }))),
             "getProfileSummary" => Some((0, json!({ "id": id, "error": "summary unsupported" }))),
             "queryTabs" => {
                 if msg["queryInfo"]["windowId"] == 999 {
@@ -2081,6 +2134,7 @@ async fn create_tab_window_routing_fallback_and_multi_profile_batch_fanout() {
     let (p_task, p_log) = spawn_delayed_mock_chrome_responder(p_out, p_in, |msg| {
         let id = msg["id"].clone();
         match msg["action"].as_str().unwrap_or("") {
+            "hasWindow" => Some((0, json!({ "id": id, "error": "Unknown action: hasWindow" }))),
             "getProfileSummary" => Some((
                 0,
                 json!({ "id": id, "result": { "windowCount": 1, "hasFocusedWindow": true, "tabCount": 2 } }),
@@ -2564,7 +2618,7 @@ async fn guarded_ownership_probes_fail_closed_on_wrong_malformed_busy_or_doubled
                     0,
                     json!({ "id": id, "result": { "tabId": m["targetTabId"] } }),
                 ),
-                "evaluateOnPage" => (1500, guarded_eval_reply(id, "SyntheticBusyValue")),
+                "evaluateOnPage" => (1500, guarded_eval_reply_for(m, "SyntheticBusyValue")),
                 "hasTab" => (0, json!({ "id": id, "result": { "exists": false } })),
                 _ => (0, json!({ "id": id, "result": {} })),
             })
@@ -2722,7 +2776,7 @@ async fn guarded_routing_waits_for_every_profile_and_gives_peers_the_forward_mar
                     "preflightSecretTarget" => {
                         json!({ "id": id, "result": { "tabId": m["targetTabId"] } })
                     }
-                    "evaluateOnPage" => guarded_eval_reply(id, "SyntheticWaitAllValue"),
+                    "evaluateOnPage" => guarded_eval_reply_for(m, "SyntheticWaitAllValue"),
                     _ => json!({ "id": id, "error": "unexpected" }),
                 },
             ))
@@ -2900,7 +2954,7 @@ async fn guarded_routing_reports_qualified_success_and_a_clean_zero_owner_failur
                 "preflightSecretTarget" => {
                     json!({ "id": id, "result": { "tabId": m["targetTabId"] } })
                 }
-                "evaluateOnPage" => guarded_eval_reply(id, "SyntheticQualifiedValue"),
+                "evaluateOnPage" => guarded_eval_reply_for(m, "SyntheticQualifiedValue"),
                 _ => json!({ "id": id, "error": "unexpected" }),
             },
         ))
@@ -3398,4 +3452,905 @@ async fn peer_registration_and_updates_keep_one_connection_per_profile() {
     assert!(first.contains("peerRejected"), "{first}");
     assert_eq!(h.host_topology_snapshot()["profileId"], json!("prof_a"));
     h.close();
+}
+
+// ── Adversarial audit regression tests ────────────────────────────────────────
+
+#[cfg(unix)]
+#[tokio::test]
+async fn strict_mode_rejects_unsigned_and_forged_peer_registration_and_allows_signed_peer() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let pqc_dir = tmp.path().join("pqc");
+    let sock = tmp.path().join("strict-peer-auth.sock");
+    let _store = ensure_provisioned_pqc_store(Some(&pqc_dir)).unwrap();
+
+    let (l_in, mut l_in_tx) = tokio::io::duplex(256 * 1024);
+    let (l_out_rx, l_out) = tokio::io::duplex(256 * 1024);
+    let (p_in, mut p_in_tx) = tokio::io::duplex(256 * 1024);
+    let (p_out_rx, p_out) = tokio::io::duplex(256 * 1024);
+
+    let (leader_h, client_cfg, peer_h) = {
+        reset_accepted_manifest_seq_cache_for_tests();
+        let _env = EnvReset::set(&[
+            ("CHROME_CONTROLLER_IPC_POLICY", Some("cnsa2-strict")),
+            ("CHROME_CONTROLLER_PQC_DIR", Some(pqc_dir.to_str().unwrap())),
+        ]);
+        let leader = start_native_host_with_stdio(
+            Some(sock.clone()),
+            Some(pqc_dir.clone()),
+            &[],
+            l_in,
+            l_out,
+        );
+        leader.ready().await.unwrap();
+        let cfg = load_pqc_client_config(Some(&pqc_dir)).unwrap();
+        let peer = start_native_host_with_stdio(
+            Some(sock.clone()),
+            Some(pqc_dir.clone()),
+            &[],
+            p_in,
+            p_out,
+        );
+        peer.ready().await.unwrap();
+        (leader, cfg, peer)
+    };
+
+    write_native_frame(
+        &mut l_in_tx,
+        &json!({ "action": "hello", "profileId": "strict_lead" }),
+    )
+    .await;
+    write_native_frame(
+        &mut p_in_tx,
+        &json!({ "action": "hello", "profileId": "strict_peer" }),
+    )
+    .await;
+    wait_for_peer_connected(&leader_h, "strict_peer").await;
+
+    let forged_kp = HybridSigningKeypair::generate().unwrap();
+    let wrong_sig = forged_kp
+        .sign(b"chrome-controller-peer-register-v1", &[0u8; 48])
+        .unwrap();
+    let client_kp_sig = client_cfg
+        .client_auth_kp
+        .as_ref()
+        .unwrap()
+        .sign(b"chrome-controller-peer-register-v1", &[0u8; 48])
+        .unwrap();
+
+    for (label, extra_sig) in [
+        ("unsigned", None),
+        (
+            "forged-random-key",
+            Some(serde_json::to_value(&wrong_sig).unwrap()),
+        ),
+        (
+            "client-key-instead-of-server",
+            Some(serde_json::to_value(&client_kp_sig).unwrap()),
+        ),
+    ] {
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut br = BufReader::new(r).lines();
+
+        let mut sess = PqcIpcClientSession::new(client_cfg.clone(), None).unwrap();
+        let hello = sess.start_handshake().unwrap();
+        let mut hb = serde_json::to_vec(&hello).unwrap();
+        hb.push(b'\n');
+        w.write_all(&hb).await.unwrap();
+        w.flush().await.unwrap();
+
+        let sh_line = br.next_line().await.unwrap().unwrap();
+        let sh_val: Value = serde_json::from_str(&sh_line).unwrap();
+        let finish = sess.process_server_hello(&sh_val).unwrap();
+        let mut fb = serde_json::to_vec(&finish).unwrap();
+        fb.push(b'\n');
+
+        let mut reg = json!({
+            "action": "__registerPeer",
+            "profileId": format!("attacker_{label}"),
+            "pid": 9999,
+        });
+        if let Some(sig_val) = extra_sig {
+            reg["peerAuthSignature"] = sig_val;
+        }
+        let reg_line = sess.encrypt_outgoing_frame_line(&reg).unwrap();
+        w.write_all(&fb).await.unwrap();
+        w.write_all(&reg_line).await.unwrap();
+        w.flush().await.unwrap();
+
+        let resp_line = br.next_line().await.unwrap().unwrap();
+        let resp_raw: Value = serde_json::from_str(&resp_line).unwrap();
+        let resp = sess.decrypt_incoming_frame(&resp_raw).unwrap();
+        assert_eq!(resp["type"], json!("peerRejected"), "{label}: {resp:?}");
+        let eof = tokio::time::timeout(Duration::from_secs(2), br.next_line()).await;
+        assert!(
+            matches!(eof, Ok(Ok(None)) | Ok(Err(_))),
+            "{label}: leader must close rejected connection, got {eof:?}"
+        );
+    }
+
+    // Legitimate peer remained intact and attacker never entered topology
+    let peers = topology_peers(&leader_h);
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].0, "strict_peer");
+
+    drop((l_in_tx, l_out_rx, p_in_tx, p_out_rx));
+    peer_h.close();
+    leader_h.close();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn register_peer_rejected_after_ordinary_request_and_max_peers_enforced() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "peer-gates.sock", |m| {
+        Some((0, json!({ "id": m["id"], "result": [] })))
+    })
+    .await;
+
+    // 1. Ordinary request first -> __registerPeer must be rejected and connection closed.
+    let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    let mut lines = BufReader::new(r).lines();
+    w.write_all(b"{\"id\":1,\"action\":\"hostPing\"}\n")
+        .await
+        .unwrap();
+    let pong = lines.next_line().await.unwrap().unwrap();
+    assert!(pong.contains("\"pong\":true"), "{pong}");
+    w.write_all(
+        format!(
+            "{}\n",
+            json!({ "action": "__registerPeer", "profileId": "late_peer", "pid": 555 })
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let rej = lines.next_line().await.unwrap().unwrap();
+    assert!(rej.contains("peerRejected"), "{rej}");
+    let closed = tokio::time::timeout(Duration::from_secs(2), lines.next_line()).await;
+    assert!(matches!(closed, Ok(Ok(None)) | Ok(Err(_))), "{closed:?}");
+
+    // 2. Register 32 distinct peers -> OK; 33rd -> rejected; re-registering existing peer -> OK.
+    let mut kept = Vec::new();
+    for i in 0..32 {
+        let (first, lr, lw) = raw_peer(&sock, &format!("p_{i}"), 1000 + i as u64).await;
+        assert!(first.contains("peerRegistered"), "peer {i}: {first}");
+        kept.push((lr, lw));
+    }
+    let (overflow, _or, _ow) = raw_peer(&sock, "p_overflow", 2000).await;
+    assert!(
+        overflow.contains("peerRejected") && overflow.contains("Maximum peer limit"),
+        "{overflow}"
+    );
+    let (replace_ok, _rr, _rw) = raw_peer(&sock, "p_0", 3000).await;
+    assert!(replace_ok.contains("peerRegistered"), "{replace_ok}");
+
+    drop(kept);
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stale_peer_update_cannot_evict_replacement_peer() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, _log) = start_compat_leader(&tmp, "stale-update.sock", |m| {
+        Some((0, json!({ "id": m["id"], "result": [] })))
+    })
+    .await;
+
+    let (first1, mut old_lines, mut old_w) = raw_peer(&sock, "prof_x", 101).await;
+    assert!(first1.contains("peerRegistered"));
+    let (first2, _new_lines, _new_w) = raw_peer(&sock, "prof_x", 202).await;
+    assert!(first2.contains("peerRegistered"));
+    wait_for_peers(&h, &[("prof_x", 202)]).await;
+
+    // Even if a peerUpdate races from the evicted connection, replacement pid 202 must survive.
+    let _ = old_w
+        .write_all(
+            format!(
+                "{}\n",
+                json!({ "type": "peerUpdate", "profileId": "prof_x" })
+            )
+            .as_bytes(),
+        )
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), old_lines.next_line()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(topology_peers(&h), vec![("prof_x".to_string(), 202)]);
+
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permanent_peer_rejection_stops_reconnect_storm_and_recovers_on_rename() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let empty_pqc = tmp.path().join("no-pqc");
+    let _env = EnvReset::set(&[
+        (
+            "CHROME_CONTROLLER_IPC_POLICY",
+            Some("compatibility-local-unix"),
+        ),
+        (
+            "CHROME_CONTROLLER_PQC_DIR",
+            Some(empty_pqc.to_str().unwrap()),
+        ),
+    ]);
+
+    // 1. Initial permanent rejection fails ready() and does not retry.
+    let fake_sock2 = tmp.path().join("storm2.sock");
+    let listener2 = tokio::net::UnixListener::bind(&fake_sock2).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_sock2, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let count2 = Arc::new(AtomicU64::new(0));
+    let count2_c = Arc::clone(&count2);
+    let server2 = tokio::spawn(async move {
+        while let Ok((s, _)) = listener2.accept().await {
+            let count2_c = Arc::clone(&count2_c);
+            tokio::spawn(async move {
+                let (r, mut w) = s.into_split();
+                let mut lines = BufReader::new(r).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                        if msg["action"] == "__registerPeer" {
+                            count2_c.fetch_add(1, Ordering::Relaxed);
+                            let _ = w
+                                .write_all(
+                                    b"{\"type\":\"peerRejected\",\"success\":false,\"error\":\"Peer profileId conflicts with leader profileId\"}\n",
+                                )
+                                .await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let (p_in2, _p_in2_tx) = tokio::io::duplex(64 * 1024);
+    let (_p_out2_rx, p_out2) = tokio::io::duplex(64 * 1024);
+    let storm_peer = start_native_host_with_stdio(
+        Some(fake_sock2),
+        Some(empty_pqc.clone()),
+        &[],
+        p_in2,
+        p_out2,
+    );
+    let res = storm_peer.ready().await;
+    assert!(res.is_err(), "permanent rejection must fail ready()");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        count2.load(Ordering::Relaxed),
+        1,
+        "permanently rejected peer must not retry"
+    );
+
+    // 2. Post-registration peerRejected frame halts reconnection until profileId changes via hello.
+    let fake_sock3 = tmp.path().join("storm3.sock");
+    let listener3 = tokio::net::UnixListener::bind(&fake_sock3).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_sock3, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let count3 = Arc::new(AtomicU64::new(0));
+    let count3_c = Arc::clone(&count3);
+    let server3 = tokio::spawn(async move {
+        while let Ok((s, _)) = listener3.accept().await {
+            let count3_c = Arc::clone(&count3_c);
+            tokio::spawn(async move {
+                let (r, mut w) = s.into_split();
+                let mut lines = BufReader::new(r).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(msg) = serde_json::from_str::<Value>(&line) {
+                        if msg["action"] == "__registerPeer" {
+                            let n = count3_c.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 {
+                                let _ = w
+                                    .write_all(
+                                        b"{\"type\":\"peerRegistered\",\"profileId\":\"p3\",\"leaderProfileId\":\"lead\"}\n",
+                                    )
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(40)).await;
+                                let _ = w
+                                    .write_all(
+                                        b"{\"type\":\"peerRejected\",\"success\":false,\"error\":\"Peer profileId conflicts with leader profileId\"}\n",
+                                    )
+                                    .await;
+                                return;
+                            }
+                            let _ = w
+                                .write_all(
+                                    b"{\"type\":\"peerRegistered\",\"profileId\":\"p3\",\"leaderProfileId\":\"lead\"}\n",
+                                )
+                                .await;
+                            while let Ok(Some(_)) = lines.next_line().await {}
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let (p_in3, mut p_in3_tx) = tokio::io::duplex(64 * 1024);
+    let (_p_out3_rx, p_out3) = tokio::io::duplex(64 * 1024);
+    let peer3 = start_native_host_with_stdio(Some(fake_sock3), Some(empty_pqc), &[], p_in3, p_out3);
+    peer3.ready().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        count3.load(Ordering::Relaxed),
+        1,
+        "peer receiving peerRejected must stop automatic re-election storm"
+    );
+
+    write_native_frame(
+        &mut p_in3_tx,
+        &json!({ "action": "hello", "profileId": "prof_fixed" }),
+    )
+    .await;
+    let recover_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while count3.load(Ordering::Relaxed) < 2 {
+        assert!(
+            tokio::time::Instant::now() < recover_deadline,
+            "peer did not reconnect after profileId changed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    peer3.close();
+    storm_peer.close();
+    server2.abort();
+    server3.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_extraction_rejects_missing_or_wrong_guard_nonce() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "nonce.sock", |m| {
+        let id = m["id"].clone();
+        match (
+            m["action"].as_str().unwrap_or(""),
+            m.get("tabId")
+                .or_else(|| m.get("targetTabId"))
+                .and_then(Value::as_u64),
+        ) {
+            ("preflightSecretTarget", Some(tid)) => {
+                Some((0, json!({ "id": id, "result": { "tabId": tid } })))
+            }
+            ("evaluateOnPage", Some(10)) => Some((
+                0,
+                json!({
+                    "id": id,
+                    "result": {
+                        "result": {
+                            "value": {
+                                "secret": "ForgedMissingNonce#1",
+                                "guard": { "guarded": true, "masked": 1, "residual": 0 }
+                            }
+                        }
+                    }
+                }),
+            )),
+            ("evaluateOnPage", Some(20)) => Some((
+                0,
+                json!({
+                    "id": id,
+                    "result": {
+                        "result": {
+                            "value": {
+                                "secret": "ForgedWrongNonce#2",
+                                "guard": {
+                                    "guarded": true,
+                                    "masked": 1,
+                                    "residual": 0,
+                                    "guardNonce": "00000000000000000000000000000000"
+                                }
+                            }
+                        }
+                    }
+                }),
+            )),
+            ("removeTab", _) => Some((0, json!({ "id": id, "result": { "removed": true } }))),
+            _ => Some((0, json!({ "id": id, "result": {} }))),
+        }
+    })
+    .await;
+
+    for (req_id, tab_id, secret) in [
+        (1, 10, "ForgedMissingNonce#1"),
+        (2, 20, "ForgedWrongNonce#2"),
+    ] {
+        let before_rm = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| *a == "removeTab")
+            .count();
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": req_id, "action": "extractSecretGuarded", "tabId": tab_id, "selector": "#s" }),
+        )
+        .await;
+        assert_eq!(r["success"], json!(false), "{r}");
+        let dumped = serde_json::to_string(&r).unwrap();
+        assert!(!dumped.contains(secret), "secret leaked: {dumped}");
+        let after_rm = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| *a == "removeTab")
+            .count();
+        assert_eq!(
+            after_rm,
+            before_rm + 1,
+            "failed nonce verification on tab {tab_id} must close source tab"
+        );
+    }
+
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn leader_redacts_cross_profile_secrets_and_propagates_peer_lock_quarantine() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let empty_pqc = tmp.path().join("no-pqc");
+    let _env = EnvReset::set(&[
+        (
+            "CHROME_CONTROLLER_IPC_POLICY",
+            Some("compatibility-local-unix"),
+        ),
+        (
+            "CHROME_CONTROLLER_PQC_DIR",
+            Some(empty_pqc.to_str().unwrap()),
+        ),
+    ]);
+    let sock = tmp.path().join("cross-redact.sock");
+    let (leader_h, l_in, l_out, peer_h, p_in, p_out) =
+        start_compat_two_profile_mesh(&sock, "prof_lead", "prof_peer").await;
+
+    let (l_task, _l_log) = spawn_delayed_mock_chrome_responder(l_out, l_in, |msg| {
+        let id = msg["id"].clone();
+        match msg["action"].as_str().unwrap_or("") {
+            "hasTab" => Some((
+                0,
+                json!({ "id": id, "result": { "exists": msg["tabId"] == 10 } }),
+            )),
+            "preflightSecretTarget" => Some((
+                0,
+                json!({ "id": id, "result": { "tabId": msg["targetTabId"] } }),
+            )),
+            "evaluateOnPage" => {
+                if msg.get("sensitive") == Some(&json!(true)) {
+                    Some((0, guarded_eval_reply_for(msg, "LeaderOnlySecret#11")))
+                } else {
+                    Some((
+                        0,
+                        json!({
+                            "id": id,
+                            "result": { "echo": "PeerOnlySecret#22 and PeerInjectedCross#33" }
+                        }),
+                    ))
+                }
+            }
+            "queryTabs" => Some((0, json!({ "id": id, "result": [{ "id": 10 }] }))),
+            _ => Some((0, json!({ "id": id, "result": { "success": true } }))),
+        }
+    });
+    let (p_task, _p_log) = spawn_delayed_mock_chrome_responder(p_out, p_in, |msg| {
+        let id = msg["id"].clone();
+        match (
+            msg["action"].as_str().unwrap_or(""),
+            msg.get("tabId").and_then(Value::as_u64),
+        ) {
+            ("hasTab", Some(tid)) => Some((
+                0,
+                json!({ "id": id, "result": { "exists": tid == 20 || tid == 30 } }),
+            )),
+            ("preflightSecretTarget", _) => Some((
+                0,
+                json!({ "id": id, "result": { "tabId": msg["targetTabId"] } }),
+            )),
+            ("evaluateOnPage", Some(20)) => {
+                if msg.get("sensitive") == Some(&json!(true)) {
+                    let expr = msg["expression"].as_str().unwrap_or("");
+                    if expr.contains("guardNonce") {
+                        Some((0, guarded_eval_reply_for(msg, "PeerOnlySecret#22")))
+                    } else {
+                        Some((
+                            0,
+                            json!({ "id": id, "result": { "result": { "value": { "injected": true } } } }),
+                        ))
+                    }
+                } else {
+                    Some((
+                        0,
+                        json!({
+                            "id": id,
+                            "result": { "echo": "leaked LeaderOnlySecret#11" }
+                        }),
+                    ))
+                }
+            }
+            ("evaluateOnPage", Some(30)) => Some((0, json!({ "id": id, "error": "boom" }))),
+            ("removeTab", Some(30)) => Some((0, json!({ "id": id, "error": "cannot close" }))),
+            _ => Some((0, json!({ "id": id, "result": {} }))),
+        }
+    });
+
+    // 1. Extract on leader -> peer output containing leader secret must be redacted by leader.
+    let l_ext = compat_ipc(
+        &sock,
+        json!({ "id": 1, "action": "extractSecretGuarded", "tabId": 10, "selector": "#s" }),
+    )
+    .await;
+    assert_eq!(l_ext["result"]["value"], json!("LeaderOnlySecret#11"));
+    let p_echo = compat_ipc(
+        &sock,
+        json!({ "id": 2, "action": "evaluateOnPage", "tabId": 20, "expression": "1" }),
+    )
+    .await;
+    let p_dump = serde_json::to_string(&p_echo).unwrap();
+    assert!(!p_dump.contains("LeaderOnlySecret#11"), "{p_dump}");
+    assert!(p_dump.contains("[SECURE_CLIPBOARD_REDACTED]"), "{p_dump}");
+
+    // 2. Extract and inject on peer -> leader output containing peer secrets must be redacted by leader.
+    let p_ext = compat_ipc(
+        &sock,
+        json!({ "id": 3, "action": "extractSecretGuarded", "tabId": 20, "selector": "#s" }),
+    )
+    .await;
+    assert_eq!(p_ext["result"]["value"], json!("PeerOnlySecret#22"));
+    let p_inj = compat_ipc(
+        &sock,
+        json!({
+            "id": 4,
+            "action": "injectSecretGuarded",
+            "tabId": 20,
+            "selector": "#pw",
+            "value": "PeerInjectedCross#33"
+        }),
+    )
+    .await;
+    assert_eq!(p_inj["success"], json!(true), "{p_inj}");
+    let l_echo = compat_ipc(
+        &sock,
+        json!({ "id": 5, "action": "evaluateOnPage", "tabId": 10, "expression": "1" }),
+    )
+    .await;
+    let l_dump = serde_json::to_string(&l_echo).unwrap();
+    assert!(!l_dump.contains("PeerOnlySecret#22"), "{l_dump}");
+    assert!(!l_dump.contains("PeerInjectedCross#33"), "{l_dump}");
+
+    // 3. Quarantine on peer propagates to leader hostPing (scalar-only) and hostStatus (per-profile),
+    //    and fan-out actions fail closed instead of dropping the quarantine error.
+    let q_res = compat_ipc(
+        &sock,
+        json!({ "id": 6, "action": "extractSecretGuarded", "tabId": 30, "selector": "#s" }),
+    )
+    .await;
+    assert_eq!(q_res["success"], json!(false));
+    assert!(q_res["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("quarantined"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let ping = leader_h.liveness_snapshot();
+        if ping["anyBrowserOutputQuarantined"] == json!(true) {
+            assert_eq!(ping["browserOutputQuarantined"], json!(false));
+            for (k, v) in ping.as_object().unwrap() {
+                assert!(
+                    !v.is_array() && !v.is_object(),
+                    "hostPing key {k} must stay scalar, got {v}"
+                );
+            }
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer quarantine did not propagate: {ping}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let status = compat_ipc(&sock, json!({ "id": 7, "action": "hostStatus" })).await;
+    assert_eq!(status["result"]["anyBrowserOutputQuarantined"], json!(true));
+    let peer_entry = status["result"]["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["profileId"] == "prof_peer")
+        .unwrap();
+    assert_eq!(peer_entry["browserOutputQuarantined"], json!(true));
+
+    for (req_id, act) in [
+        (8, "queryTabs"),
+        (9, "cleanupManagedTabs"),
+        (10, "setOverlayHidden"),
+        (11, "getOverlayState"),
+    ] {
+        let r = compat_ipc(&sock, json!({ "id": req_id, "action": act })).await;
+        assert_eq!(r["success"], json!(false), "{act} must fail closed: {r}");
+        assert!(
+            r["error"].as_str().unwrap_or("").contains("quarantined"),
+            "{act} must surface quarantine error: {r}"
+        );
+    }
+
+    peer_h.close();
+    leader_h.close();
+    l_task.abort();
+    p_task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn batch_validation_broadcast_routing_and_single_target_annotation() {
+    let _g = ENV_LOCK.lock().await;
+
+    // Part A: single profile validation (empty, >MAX_BATCH_ACTIONS, invalid item profileId)
+    {
+        let tmp = TempDir::new().unwrap();
+        let (_env, sock, h, task, log) = start_compat_leader(&tmp, "batch-single.sock", |m| {
+            Some((0, json!({ "id": m["id"], "result": [] })))
+        })
+        .await;
+
+        let empty = compat_ipc(&sock, json!({ "id": 1, "action": "batch", "actions": [] })).await;
+        assert_eq!(empty["success"], json!(false), "{empty}");
+
+        let too_many: Vec<Value> = (0..=MAX_BATCH_ACTIONS)
+            .map(|_| json!({ "action": "queryTabs" }))
+            .collect();
+        let over = compat_ipc(
+            &sock,
+            json!({ "id": 2, "action": "batch", "actions": too_many }),
+        )
+        .await;
+        assert_eq!(over["success"], json!(false), "{over}");
+
+        let bad_item_pid = compat_ipc(
+            &sock,
+            json!({
+                "id": 3,
+                "action": "batch",
+                "actions": [{ "action": "queryTabs", "profileId": "../evil" }]
+            }),
+        )
+        .await;
+        assert_eq!(bad_item_pid["success"], json!(false), "{bad_item_pid}");
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "invalid batch must not reach Chrome"
+        );
+
+        h.close();
+        task.abort();
+    }
+
+    // Part B: multi-profile invalid timeout rejected before probing, stray tabId on queryTabs
+    // still broadcasts, and single-target batch annotates profileId on queryTabs/createTab.
+    {
+        let tmp = TempDir::new().unwrap();
+        let (_env, sock, h, task, log) = start_compat_leader(&tmp, "batch-multi.sock", |m| {
+            let id = m["id"].clone();
+            match m["action"].as_str().unwrap_or("") {
+                "hasTab" => Some((0, json!({ "id": id, "result": { "exists": false } }))),
+                "queryTabs" => Some((0, json!({ "id": id, "result": [{ "id": 11 }] }))),
+                _ => Some((0, json!({ "id": id, "result": {} }))),
+            }
+        })
+        .await;
+        let seen = register_fake_peer(
+            &sock,
+            "prof_peer",
+            Arc::new(|a: &str, p: &Value| match a {
+                "hasTab" => peer_ok(json!({ "exists": p["tabId"] == 22 })),
+                "queryTabs" => peer_ok(json!([{ "id": 22 }])),
+                "batch" => peer_ok(json!({
+                    "mode": "sequential",
+                    "success": true,
+                    "results": [
+                        { "index": 0, "action": "queryTabs", "success": true, "result": [{ "id": 22 }] },
+                        { "index": 1, "action": "createTab", "success": true, "result": { "id": 23 } }
+                    ]
+                })),
+                _ => (0, json!({ "success": false, "error": "unexpected" })),
+            }),
+        )
+        .await;
+
+        let bad_to = compat_ipc(
+            &sock,
+            json!({
+                "id": 1,
+                "action": "batch",
+                "requestTimeoutMs": 0,
+                "actions": [
+                    { "action": "clickSelector", "tabId": 22, "selector": "#a" },
+                    { "action": "queryTabs" }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(bad_to["success"], json!(false), "{bad_to}");
+        assert!(
+            peer_actions(&seen).is_empty(),
+            "invalid batch timeout must reject before probing"
+        );
+
+        let bc = compat_ipc(
+            &sock,
+            json!({
+                "id": 2,
+                "action": "batch",
+                "mode": "sequential",
+                "actions": [
+                    { "action": "queryTabs", "tabId": 22 }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(bc["success"], json!(true), "{bc}");
+        assert_eq!(
+            bc["result"]["results"][0]["result"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{bc}"
+        );
+        assert!(log.lock().unwrap().iter().any(|a| a == "queryTabs"));
+
+        let single = compat_ipc(
+            &sock,
+            json!({
+                "id": 3,
+                "action": "batch",
+                "profileId": "prof_peer",
+                "mode": "sequential",
+                "actions": [
+                    { "action": "queryTabs" },
+                    { "action": "createTab", "url": "https://x.test" }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(single["success"], json!(true), "{single}");
+        let sres = single["result"]["results"].as_array().unwrap();
+        assert_eq!(
+            sres[0]["result"][0]["profileId"],
+            json!("prof_peer"),
+            "{single}"
+        );
+        assert_eq!(
+            sres[1]["result"]["profileId"],
+            json!("prof_peer"),
+            "{single}"
+        );
+
+        h.close();
+        task.abort();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn choose_create_target_uses_has_window_and_fails_closed_on_indeterminate() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "has-window.sock", |m| {
+        let id = m["id"].clone();
+        match m["action"].as_str().unwrap_or("") {
+            "hasWindow" => Some((0, json!({ "id": id, "result": { "exists": false } }))),
+            "getProfileSummary" => Some((
+                0,
+                json!({ "id": id, "result": { "windowCount": 1, "hasFocusedWindow": true, "tabCount": 1 } }),
+            )),
+            "createTab" => panic!("must not fall through to leader when peer window probe is indeterminate or owns window"),
+            _ => Some((0, json!({ "id": id, "result": {} }))),
+        }
+    })
+    .await;
+    let seen = register_fake_peer(
+        &sock,
+        "prof_peer",
+        Arc::new(|a: &str, p: &Value| match a {
+            "hasWindow" if p["windowId"] == 555 => peer_ok(json!({ "exists": true })),
+            "hasWindow" if p["windowId"] == 666 => (
+                0,
+                json!({ "success": false, "error": "Browser output is locked" }),
+            ),
+            "createTab" => peer_ok(json!({ "id": 88, "windowId": 555 })),
+            "getProfileSummary" => {
+                peer_ok(json!({ "windowCount": 1, "hasFocusedWindow": false, "tabCount": 1 }))
+            }
+            _ => (0, json!({ "success": false, "error": "unexpected" })),
+        }),
+    )
+    .await;
+
+    let ok = compat_ipc(
+        &sock,
+        json!({ "id": 1, "action": "createTab", "windowId": 555, "url": "https://w.test" }),
+    )
+    .await;
+    assert_eq!(ok["success"], json!(true), "{ok}");
+    assert_eq!(ok["result"]["profileId"], json!("prof_peer"));
+    assert!(!peer_actions(&seen).iter().any(|a| a == "queryTabs"));
+    assert!(!log.lock().unwrap().iter().any(|a| a == "queryTabs"));
+
+    let blocked = compat_ipc(
+        &sock,
+        json!({ "id": 2, "action": "createTab", "windowId": 666, "url": "https://w.test" }),
+    )
+    .await;
+    assert_eq!(blocked["success"], json!(false), "{blocked}");
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Cannot verify windowId 666"),
+        "{blocked}"
+    );
+
+    h.close();
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn top_level_send_command_blocks_disallowed_cdp_methods() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let (_env, sock, h, task, log) = start_compat_leader(&tmp, "cdp-block.sock", |m| {
+        Some((0, json!({ "id": m["id"], "result": { "ok": true } })))
+    })
+    .await;
+
+    for method in [
+        "Network.getCookies",
+        "Browser.close",
+        "DOM.setFileInputFiles",
+    ] {
+        let r = compat_ipc(
+            &sock,
+            json!({ "id": 1, "action": "sendCommand", "tabId": 1, "method": method }),
+        )
+        .await;
+        assert_eq!(r["success"], json!(false), "{method}: {r}");
+        assert!(
+            r["error"].as_str().unwrap_or("").contains("disallowed"),
+            "{method}: {r}"
+        );
+    }
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "blocked CDP methods must never reach Chrome"
+    );
+
+    let allowed = compat_ipc(
+        &sock,
+        json!({ "id": 2, "action": "sendCommand", "tabId": 1, "method": "Runtime.evaluate" }),
+    )
+    .await;
+    assert_eq!(allowed["success"], json!(true), "{allowed}");
+
+    h.close();
+    task.abort();
 }

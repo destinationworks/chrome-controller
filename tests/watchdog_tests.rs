@@ -116,6 +116,10 @@ async fn probe_host_distinguishes_down_stale_wedged_spam_and_alive() {
     let stale = tmp.path().join("stale.sock");
     {
         let listener = std::os::unix::net::UnixListener::bind(&stale).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stale, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         drop(listener);
         let _g = ENV_LOCK.lock().await;
         let _e = EnvReset::set(&[
@@ -133,6 +137,10 @@ async fn probe_host_distinguishes_down_stale_wedged_spam_and_alive() {
     // 3. Silent accepting socket -> Wedged after timeout
     let wedged_sock = tmp.path().join("wedged.sock");
     let wedged_listener = tokio::net::UnixListener::bind(&wedged_sock).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&wedged_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let _wedged_task = tokio::spawn(async move {
         if let Ok((s, _)) = wedged_listener.accept().await {
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -153,9 +161,13 @@ async fn probe_host_distinguishes_down_stale_wedged_spam_and_alive() {
     assert_eq!(r_wedged.state, HostState::Wedged);
     assert!(format_report(&r_wedged, None).contains("--recover"));
 
-    // 4. Streaming >1MB without newline -> Wedged immediately
+    // 4. Streaming >1MB without newline -> Error immediately (NOT Wedged)
     let spam_sock = tmp.path().join("spam.sock");
     let spam_listener = tokio::net::UnixListener::bind(&spam_sock).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&spam_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     tokio::spawn(async move {
         if let Ok((mut s, _)) = spam_listener.accept().await {
             let chunk = vec![b'A'; 128 * 1024];
@@ -177,7 +189,7 @@ async fn probe_host_distinguishes_down_stale_wedged_spam_and_alive() {
         ]);
         probe_host(&spam_sock, 2000).await
     };
-    assert_eq!(r_spam.state, HostState::Wedged);
+    assert_eq!(r_spam.state, HostState::Error);
     assert!(r_spam.detail.contains("1048576"));
 
     // 5. Live CNSA 2.0 strict NativeMessagingHost -> Alive with liveness + exit code 0
@@ -234,6 +246,12 @@ fn is_host_process_command_matches_legacy_and_rust_without_false_positives() {
     assert!(is_host_process_command(
         "C:\\Program Files\\chrome-controller.exe native-host"
     ));
+    assert!(is_host_process_command(
+        "/usr/local/bin/chrome-controller-native-host"
+    ));
+    assert!(is_host_process_command(
+        "/usr/local/bin/node --inspect=9229 /app/dist/native-host.js chrome-extension://aaa/"
+    ));
     assert!(!is_host_process_command(
         "/usr/local/bin/chrome-controller watchdog --recover"
     ));
@@ -241,6 +259,20 @@ fn is_host_process_command_matches_legacy_and_rust_without_false_positives() {
         "/usr/local/bin/chrome-controller mcp"
     ));
     assert!(!is_host_process_command("/bin/sleep 60"));
+    assert!(!is_host_process_command("vim src/native-host.ts"));
+    assert!(!is_host_process_command("cat /app/dist/native-host.js"));
+    assert!(!is_host_process_command(
+        "/bin/sh -c echo chrome-controller native-host"
+    ));
+    assert!(!is_host_process_command(
+        "/usr/local/bin/node /app/other.js native-host.js"
+    ));
+    assert!(!is_host_process_command(
+        "/usr/local/bin/node -e console.log('native-host.js')"
+    ));
+    assert!(!is_host_process_command(
+        "/bin/sh /tmp/chrome-controller native-host"
+    ));
 }
 
 #[tokio::test]
@@ -264,16 +296,20 @@ async fn real_recover_host_enforces_identity_handles_clean_sigterm_escalates_and
     assert!(process_alive(bystander.pid()));
     drop(bystander);
 
-    // 2. Real clean-SIGTERM exit matching `chrome-controller native-host` in argv
+    // 2. Real clean-SIGTERM exit with real executable basename `chrome-controller` and `native-host` arg
+    let bin_dir = TempDir::new().unwrap();
+    let fake_host = bin_dir.path().join("chrome-controller");
+    std::os::unix::fs::symlink("/bin/sh", &fake_host).unwrap();
+    let clean_script = bin_dir.path().join("native-host");
+    fs::write(
+        &clean_script,
+        "trap 'kill $child 2>/dev/null; exit 0' TERM\nprintf 'r\\n'\n/bin/sleep 30 & child=$!\nwait $child\n",
+    )
+    .unwrap();
     let mut clean_child = ChildGuard(Some(
-        Command::new("/bin/sh")
-            .args([
-                "-c",
-                "trap 'kill $child 2>/dev/null; exit 0' TERM; printf 'r\\n'; /bin/sleep 30 & child=$!; wait $child",
-                "sh",
-                "chrome-controller",
-                "native-host",
-            ])
+        Command::new(&fake_host)
+            .current_dir(bin_dir.path())
+            .arg("native-host")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -291,21 +327,25 @@ async fn real_recover_host_enforces_identity_handles_clean_sigterm_escalates_and
         .read_exact(&mut r1)
         .unwrap();
     let rec_clean = recover_host(clean_child.pid(), 200).await;
-    assert!(rec_clean.attempted);
+    assert!(rec_clean.attempted, "detail: {}", rec_clean.detail);
     assert!(rec_clean.killed);
     assert!(!rec_clean.escalated_to_sigkill);
     clean_child.wait_exit(Duration::from_secs(2));
 
     // 3. Real SIGTERM-trapping process matching host identity -> recover_host escalates to SIGKILL & EOF!
+    let trap_dir = TempDir::new().unwrap();
+    let trap_host = trap_dir.path().join("chrome-controller");
+    std::os::unix::fs::symlink("/bin/sh", &trap_host).unwrap();
+    let trap_script = trap_dir.path().join("native-host");
+    fs::write(
+        &trap_script,
+        "trap '' TERM\nprintf 'r\\n'\nwhile true; do :; done\n",
+    )
+    .unwrap();
     let mut trap_child = ChildGuard(Some(
-        Command::new("/bin/sh")
-            .args([
-                "-c",
-                "trap '' TERM; printf 'r\\n'; while true; do :; done",
-                "sh",
-                "chrome-controller",
-                "native-host",
-            ])
+        Command::new(&trap_host)
+            .current_dir(trap_dir.path())
+            .arg("native-host")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -351,6 +391,7 @@ async fn real_recover_host_enforces_identity_handles_clean_sigterm_escalates_and
     let sym_sock = tmp.path().join("sym.sock");
     std::os::unix::fs::symlink(&real_sock, &sym_sock).unwrap();
     let sym_probe = probe_host(&sym_sock, 200).await;
+    assert_eq!(sym_probe.state, HostState::Error);
     assert!(sym_probe.detail.contains("symlink"));
 }
 
@@ -366,6 +407,7 @@ async fn recover_host_refuses_recycled_pid_and_escalates_sigterm_to_sigkill() {
         |_| ProcessIdentity {
             is_host: false,
             command: Some("python3 -m http.server".to_string()),
+            start_time: Some("Sun Dec 20 09:00:00 2026".to_string()),
         },
         move |_, _| {
             s1.store(true, Ordering::SeqCst);
@@ -391,6 +433,7 @@ async fn recover_host_refuses_recycled_pid_and_escalates_sigterm_to_sigkill() {
             ProcessIdentity {
                 is_host: *n == 1,
                 command: Some("other-process".to_string()),
+                start_time: Some("Sun Dec 20 09:00:00 2026".to_string()),
             }
         },
         move |_, is_sigkill| {
@@ -402,6 +445,37 @@ async fn recover_host_refuses_recycled_pid_and_escalates_sigterm_to_sigkill() {
     assert_eq!(*calls.lock().unwrap(), vec![false]); // only SIGTERM, NO SIGKILL!
     assert!(!rec_recycled.escalated_to_sigkill);
     assert!(rec_recycled.detail.contains("not escalating to SIGKILL"));
+
+    // 2b. lstart changes while is_host stays true -> refuse SIGKILL (recycled into another host)
+    let calls_lstart = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let cl = Arc::clone(&calls_lstart);
+    let check_lstart = Arc::new(Mutex::new(0usize));
+    let rec_lstart = recover_host_with_hooks(
+        77777,
+        5,
+        |_| true,
+        move |_| {
+            let mut n = check_lstart.lock().unwrap();
+            *n += 1;
+            ProcessIdentity {
+                is_host: true,
+                command: Some("chrome-controller native-host".to_string()),
+                start_time: Some(if *n == 1 {
+                    "Sun Dec 20 09:00:00 2026".to_string()
+                } else {
+                    "Sun Dec 20 09:00:05 2026".to_string()
+                }),
+            }
+        },
+        move |_, is_sigkill| {
+            cl.lock().unwrap().push(is_sigkill);
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(*calls_lstart.lock().unwrap(), vec![false]);
+    assert!(!rec_lstart.escalated_to_sigkill);
+    assert!(rec_lstart.detail.contains("not escalating to SIGKILL"));
 
     // 3. Real OS child process that swallows SIGTERM -> escalated to SIGKILL, killed, and pipe EOF!
     #[cfg(unix)]
@@ -436,6 +510,7 @@ async fn recover_host_refuses_recycled_pid_and_escalates_sigterm_to_sigkill() {
             |p| ProcessIdentity {
                 is_host: p == pid,
                 command: Some("chrome-controller native-host".to_string()),
+                start_time: Some("Sun Dec 20 09:00:00 2026".to_string()),
             },
             |target, sigkill| {
                 let sig = if sigkill {
@@ -478,4 +553,191 @@ fn remove_host_pid_file_respects_expected_pid() {
 
     assert!(remove_host_pid_file(&sock, 12345));
     assert!(!pid_file.exists());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn regression_watchdog_error_classification_and_socket_security() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let empty_pqc = tmp.path().join("no-pqc");
+    let pqc_str = empty_pqc.to_str().unwrap();
+
+    // 1. Regular file (not socket) -> Error (NOT Wedged)
+    let not_sock = tmp.path().join("regular.sock");
+    fs::write(&not_sock, b"").unwrap();
+    fs::set_permissions(&not_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[
+            (
+                "CHROME_CONTROLLER_IPC_POLICY",
+                Some("compatibility-local-unix"),
+            ),
+            ("CHROME_CONTROLLER_PQC_DIR", Some(pqc_str)),
+        ]);
+        let r = probe_host(&not_sock, 300).await;
+        assert_eq!(r.state, HostState::Error);
+    }
+
+    // 2. Group/world-readable socket (0644) -> Error (NOT Wedged)
+    let loose_sock = tmp.path().join("loose.sock");
+    let _loose_listener = tokio::net::UnixListener::bind(&loose_sock).unwrap();
+    fs::set_permissions(&loose_sock, fs::Permissions::from_mode(0o644)).unwrap();
+    {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[
+            (
+                "CHROME_CONTROLLER_IPC_POLICY",
+                Some("compatibility-local-unix"),
+            ),
+            ("CHROME_CONTROLLER_PQC_DIR", Some(pqc_str)),
+        ]);
+        let r = probe_host(&loose_sock, 300).await;
+        assert_eq!(r.state, HostState::Error);
+    }
+
+    // 3. Invalid PQC config -> Error (NOT Wedged)
+    let real_sock = tmp.path().join("real.sock");
+    let _real_listener = tokio::net::UnixListener::bind(&real_sock).unwrap();
+    fs::set_permissions(&real_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[("CHROME_CONTROLLER_IPC_POLICY", Some("not-a-policy"))]);
+        let r = probe_host(&real_sock, 300).await;
+        assert_eq!(r.state, HostState::Error);
+    }
+
+    // 4. Active host error JSON response -> Error (NOT Alive or Wedged)
+    let err_sock = tmp.path().join("err-reply.sock");
+    let err_listener = tokio::net::UnixListener::bind(&err_sock).unwrap();
+    fs::set_permissions(&err_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = err_listener.accept().await {
+            let _ = s
+                .write_all(b"{\"id\":1,\"success\":false,\"error\":\"boom\"}\n")
+                .await;
+        }
+    });
+    {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[
+            (
+                "CHROME_CONTROLLER_IPC_POLICY",
+                Some("compatibility-local-unix"),
+            ),
+            ("CHROME_CONTROLLER_PQC_DIR", Some(pqc_str)),
+        ]);
+        let r = probe_host(&err_sock, 500).await;
+        assert_eq!(r.state, HostState::Error);
+        assert!(r.detail.contains("boom"));
+    }
+
+    // 5. Unexpected EOF on close -> Error (NOT Wedged)
+    let eof_sock = tmp.path().join("eof.sock");
+    let eof_listener = tokio::net::UnixListener::bind(&eof_sock).unwrap();
+    fs::set_permissions(&eof_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    tokio::spawn(async move {
+        if let Ok((s, _)) = eof_listener.accept().await {
+            drop(s);
+        }
+    });
+    {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[
+            (
+                "CHROME_CONTROLLER_IPC_POLICY",
+                Some("compatibility-local-unix"),
+            ),
+            ("CHROME_CONTROLLER_PQC_DIR", Some(pqc_str)),
+        ]);
+        let r = probe_host(&eof_sock, 500).await;
+        assert_eq!(r.state, HostState::Error);
+    }
+
+    // 6. paths.rs: relative XDG_RUNTIME_DIR ignored; read_host_pid rejects writable & oversized PID files
+    {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[("XDG_RUNTIME_DIR", Some("relative/dir"))]);
+        let resolved = chrome_controller::paths::get_socket_path();
+        assert!(!resolved.to_string_lossy().contains("relative/dir"));
+    }
+    let pid_sock = tmp.path().join("p.sock");
+    let pid_path = tmp.path().join("chrome-controller.pid");
+    fs::write(&pid_path, "42\n").unwrap();
+    fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o664)).unwrap();
+    assert_eq!(chrome_controller::paths::read_host_pid(&pid_sock), None);
+    fs::set_permissions(&pid_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(chrome_controller::paths::read_host_pid(&pid_sock), Some(42));
+    fs::write(&pid_path, format!("{}\n", "9".repeat(70))).unwrap();
+    assert_eq!(chrome_controller::paths::read_host_pid(&pid_sock), None);
+
+    // 7. install_host.rs: preserves 0600 launcher as 0700 (never widens to 0755) & refuses
+    //    manifest overwrite if PQC store verification fails.
+    let fake_home = tmp.path().join("ih-home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let launcher = tmp.path().join("my-launcher.sh");
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o600)).unwrap();
+    let bad_pqc = tmp.path().join("bad-pqc");
+    fs::create_dir_all(&bad_pqc).unwrap();
+    fs::set_permissions(&bad_pqc, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(bad_pqc.join("root-vk.hex"), "corrupt\n").unwrap();
+    let bin = env!("CARGO_BIN_EXE_chrome-controller");
+    let bad_out = Command::new(bin)
+        .args([
+            "install-host",
+            "abcdefghijklmnopabcdefghijklmnop",
+            "--launcher",
+            launcher.to_str().unwrap(),
+        ])
+        .env("HOME", &fake_home)
+        .env("XDG_CONFIG_HOME", fake_home.join(".config"))
+        .env("CHROME_CONTROLLER_PQC_DIR", &bad_pqc)
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    assert_eq!(
+        fs::metadata(&launcher).unwrap().permissions().mode() & 0o777,
+        0o700,
+        "install-host must add only owner execute bit (0600 -> 0700), never widen to 0755"
+    );
+    let hosts_dir = {
+        let _g = ENV_LOCK.lock().await;
+        let _e = EnvReset::set(&[
+            ("HOME", Some(fake_home.to_str().unwrap())),
+            (
+                "XDG_CONFIG_HOME",
+                Some(fake_home.join(".config").to_str().unwrap()),
+            ),
+        ]);
+        chrome_controller::paths::native_messaging_hosts_dir().unwrap()
+    };
+    assert!(
+        !hosts_dir.join("com.dst.chrome_controller.json").exists(),
+        "manifest must not be installed when PQC store provisioning fails"
+    );
+
+    // 8. --recover via CLI refuses HostState::Error (never kills a PID for Error state)
+    let err_sock_cli = tmp.path().join("err-cli.sock");
+    let err_cli_listener = std::os::unix::net::UnixListener::bind(&err_sock_cli).unwrap();
+    fs::set_permissions(&err_sock_cli, fs::Permissions::from_mode(0o600)).unwrap();
+    let cli_srv = std::thread::spawn(move || {
+        use std::io::Write;
+        if let Ok((mut s, _)) = err_cli_listener.accept() {
+            let _ = s.write_all(b"{\"id\":1,\"success\":false,\"error\":\"boom\"}\n");
+            let _ = s.flush();
+        }
+    });
+    let cli_err = Command::new(bin)
+        .args(["watchdog", "--recover", "--json"])
+        .env("CHROME_CONTROLLER_SOCKET", &err_sock_cli)
+        .env("CHROME_CONTROLLER_IPC_POLICY", "compatibility-local-unix")
+        .env("CHROME_CONTROLLER_PQC_DIR", pqc_str)
+        .output()
+        .unwrap();
+    cli_srv.join().unwrap();
+    let parsed_err: serde_json::Value = serde_json::from_slice(&cli_err.stdout).unwrap();
+    assert_eq!(parsed_err["state"], serde_json::json!("error"));
+    assert!(parsed_err.get("recovery").is_none());
 }

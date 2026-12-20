@@ -17,6 +17,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const MAX_IPC_TIMEOUT_MS = 2 ** 31 - 1;
+const MAX_BRIDGE_STDOUT_BYTES = 64 * 1024 * 1024;
+const MAX_BRIDGE_STDERR_BYTES = 1024 * 1024;
+const MOUSE_ACTIONS = new Set(['move', 'press', 'release', 'click']);
+const MOUSE_BUTTONS = new Set(['left', 'middle', 'right', 'none']);
 
 type ChromeAction = {
   action: string;
@@ -41,6 +45,18 @@ export type ChromeControllerPiOptions = {
   ipcTimeoutMs?: number;
 };
 
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!fs.statSync(candidate).isFile()) return false;
+    if (process.platform !== 'win32') {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveBinary(): string {
   const override = process.env.CHROME_CONTROLLER_BIN?.trim();
   if (override) return override;
@@ -51,7 +67,7 @@ export function resolveBinary(): string {
     path.join(REPO_ROOT, 'target', 'debug', exe),
   ];
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (isExecutableFile(candidate)) return candidate;
   }
   return exe;
 }
@@ -79,6 +95,17 @@ function runRustBridge<T = ChromeResponse>(
     return Promise.reject((signal.reason as Error) ?? new Error('Aborted'));
   }
 
+  let serializedPayload: string;
+  try {
+    const encoded = JSON.stringify(payload);
+    if (encoded === undefined) {
+      return Promise.reject(new Error('Failed to serialize chrome-controller request payload: undefined result'));
+    }
+    serializedPayload = encoded;
+  } catch (err) {
+    return Promise.reject(new Error(`Failed to serialize chrome-controller request payload: ${(err as Error).message}`));
+  }
+
   return new Promise<T>((resolve, reject) => {
     const bin = resolveBinary();
     const args = ['call', '--op', op];
@@ -91,9 +118,46 @@ function runRustBridge<T = ChromeResponse>(
     });
 
     let settled = false;
+    let childClosed = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
 
+    const clearKillTimer = () => {
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+    const destroyStreams = () => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
+    const terminateChild = () => {
+      if (!childClosed) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* ignore */
+        }
+        if (killTimer === undefined) {
+          killTimer = setTimeout(() => {
+            if (!childClosed) {
+              try {
+                child.kill('SIGKILL');
+              } catch {
+                /* ignore */
+              }
+            }
+          }, 250);
+          killTimer.unref?.();
+        }
+      }
+      destroyStreams();
+    };
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort);
     };
@@ -110,27 +174,49 @@ function runRustBridge<T = ChromeResponse>(
       resolve(val);
     };
     const onAbort = () => {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        /* ignore */
-      }
+      terminateChild();
       finishErr((signal?.reason as Error) ?? new Error('Aborted'));
     };
 
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdin.on('error', () => {});
-    child.stdout.on('data', (chunk: Buffer) => { stdoutChunks.push(chunk); });
-    child.stderr.on('data', (chunk: Buffer) => { stderrChunks.push(chunk); });
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_BRIDGE_STDOUT_BYTES) {
+        terminateChild();
+        finishErr(new Error(`chrome-controller response exceeded maximum buffer size (${MAX_BRIDGE_STDOUT_BYTES} bytes)`));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      if (stderrBytes >= MAX_BRIDGE_STDERR_BYTES) return;
+      const remaining = MAX_BRIDGE_STDERR_BYTES - stderrBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      stderrBytes += slice.length;
+      stderrChunks.push(slice);
+    });
+    child.on('exit', () => {
+      childClosed = true;
+      clearKillTimer();
+    });
     child.on('error', (err) => {
+      childClosed = true;
+      clearKillTimer();
       finishErr(new Error(`Failed to invoke chrome-controller binary (${bin}): ${err.message}`));
     });
-    child.on('close', (code) => {
+    child.on('close', (code, termSignal) => {
+      childClosed = true;
+      clearKillTimer();
       if (settled) return;
       const stdout = Buffer.concat(stdoutChunks).toString('utf8');
       const stderr = Buffer.concat(stderrChunks).toString('utf8');
       if (code !== 0) {
-        const msg = stderr.trim() || `chrome-controller call (${op}) failed with exit code ${code}`;
+        const detail = termSignal
+          ? `terminated by signal ${termSignal}`
+          : `exit code ${code ?? 'unknown'}`;
+        const msg = stderr.trim() || `chrome-controller call (${op}) failed with ${detail}`;
         finishErr(new Error(msg));
         return;
       }
@@ -141,8 +227,20 @@ function runRustBridge<T = ChromeResponse>(
       }
     });
 
-    child.stdin.end(JSON.stringify(payload));
+    child.stdin.end(serializedPayload);
   });
+}
+
+function decodeStrictBase64(raw: string): Buffer {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
+    throw new Error('Screenshot response contained invalid base64 image data');
+  }
+  const buf = Buffer.from(trimmed, 'base64');
+  if (buf.length === 0 || buf.toString('base64') !== trimmed) {
+    throw new Error('Screenshot response contained invalid base64 image data');
+  }
+  return buf;
 }
 
 function debuggerBatch(tabId: number, actions: ChromeAction[], profileId?: string) {
@@ -411,12 +509,22 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     promptGuidelines: ['Use chrome_mouse for real CDP mouse move/click actions.'],
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
-      type: Type.Union([
-        Type.Literal('move'),
-        Type.Literal('press'),
-        Type.Literal('release'),
-        Type.Literal('click'),
-      ]),
+      type: Type.Optional(
+        Type.Union([
+          Type.Literal('move'),
+          Type.Literal('press'),
+          Type.Literal('release'),
+          Type.Literal('click'),
+        ])
+      ),
+      action: Type.Optional(
+        Type.Union([
+          Type.Literal('move'),
+          Type.Literal('press'),
+          Type.Literal('release'),
+          Type.Literal('click'),
+        ])
+      ),
       x: Type.Number({ description: 'Viewport x coordinate.' }),
       y: Type.Number({ description: 'Viewport y coordinate.' }),
       button: Type.Optional(
@@ -427,10 +535,37 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
           Type.Literal('none'),
         ])
       ),
+      clickCount: Type.Optional(Type.Number({ description: 'Click count (integer >= 1). Defaults to 1.' })),
       profileId: PROFILE_ID_PARAM,
     }),
     async execute(_toolCallId, params, signal) {
-      const button = params.button ?? 'left';
+      const rawType = params.type;
+      const rawAction = params.action;
+      if (rawType !== undefined && (typeof rawType !== 'string' || !MOUSE_ACTIONS.has(rawType))) {
+        throw new Error(`Invalid mouse type: ${String(rawType)}`);
+      }
+      if (rawAction !== undefined && (typeof rawAction !== 'string' || !MOUSE_ACTIONS.has(rawAction))) {
+        throw new Error(`Invalid mouse action: ${String(rawAction)}`);
+      }
+      if (rawType !== undefined && rawAction !== undefined && rawType !== rawAction) {
+        throw new Error(`Conflicting mouse type (${rawType}) and action (${rawAction})`);
+      }
+      const mouseType = rawType ?? rawAction;
+      if (mouseType === undefined) {
+        throw new Error('Mouse action/type must be one of: move, press, release, click');
+      }
+      if (typeof params.x !== 'number' || !Number.isFinite(params.x) || typeof params.y !== 'number' || !Number.isFinite(params.y)) {
+        throw new Error('Mouse coordinates x and y must be finite numbers');
+      }
+      const button = params.button ?? (mouseType === 'move' ? 'none' : 'left');
+      if (typeof button !== 'string' || !MOUSE_BUTTONS.has(button)) {
+        throw new Error(`Invalid mouse button: ${String(button)}`);
+      }
+      const clickCount = params.clickCount ?? 1;
+      if (typeof clickCount !== 'number' || !Number.isInteger(clickCount) || clickCount < 1) {
+        throw new Error(`Invalid mouse clickCount: must be an integer >= 1, got ${String(clickCount)}`);
+      }
+
       const move = {
         action: 'sendCommand',
         tabId: params.tabId,
@@ -441,20 +576,32 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
         action: 'sendCommand',
         tabId: params.tabId,
         method: 'Input.dispatchMouseEvent',
-        commandParams: { type: 'mousePressed', x: params.x, y: params.y, button, clickCount: 1 },
+        commandParams: { type: 'mousePressed', x: params.x, y: params.y, button, clickCount },
       };
       const release = {
         action: 'sendCommand',
         tabId: params.tabId,
         method: 'Input.dispatchMouseEvent',
-        commandParams: { type: 'mouseReleased', x: params.x, y: params.y, button, clickCount: 1 },
+        commandParams: { type: 'mouseReleased', x: params.x, y: params.y, button, clickCount },
       };
 
-      const actions =
-        params.type === 'move' ? [move] :
-        params.type === 'press' ? [press] :
-        params.type === 'release' ? [release] :
-        [move, press, release];
+      let actions: ChromeAction[];
+      switch (mouseType) {
+        case 'move':
+          actions = [move];
+          break;
+        case 'press':
+          actions = [press];
+          break;
+        case 'release':
+          actions = [release];
+          break;
+        case 'click':
+          actions = [move, press, release];
+          break;
+        default:
+          throw new Error(`Invalid mouse action: ${String(mouseType)}`);
+      }
 
       return textResult(await request(debuggerBatch(params.tabId, actions, params.profileId), signal));
     },
@@ -566,14 +713,18 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
       if (!base64Data) {
         throw new Error('Screenshot response contained no image data');
       }
-      const binary = Buffer.from(base64Data, 'base64');
-      if (binary.length === 0) {
-        throw new Error('Screenshot response contained invalid empty image data');
+      const binary = decodeStrictBase64(base64Data);
+      const shotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-controller-shot-'));
+      if (process.platform !== 'win32') {
+        fs.chmodSync(shotDir, 0o700);
       }
-      const shotDir = fs.mkdtempSync('/tmp/chrome-controller-shot-');
-      fs.chmodSync(shotDir, 0o700);
       const filePath = path.join(shotDir, `browser_last_screenshot_${Date.now()}.${ext}`);
-      fs.writeFileSync(filePath, binary, { flag: 'wx', mode: 0o600 });
+      try {
+        fs.writeFileSync(filePath, binary, { flag: 'wx', mode: 0o600 });
+      } catch (err) {
+        fs.rmSync(shotDir, { recursive: true, force: true });
+        throw err;
+      }
 
       return textResult({ success: true, path: filePath });
     },

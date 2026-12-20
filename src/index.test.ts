@@ -244,7 +244,16 @@ test('chrome_screenshot saves PNG, JPEG, WebP, and nested data files', async () 
         const parsed = JSON.parse(res.content[0].text) as { success: boolean; path: string };
         createdFiles.push(path.dirname(parsed.path));
         assert.equal(parsed.success, true);
-        assert.match(parsed.path, /^\/tmp\/chrome-controller-shot-[^/]+\/browser_last_screenshot_\d+\.png$/);
+        const expectedPrefix = path.join(os.tmpdir(), 'chrome-controller-shot-');
+        assert.ok(
+          parsed.path.startsWith(expectedPrefix),
+          `expected screenshot path under ${expectedPrefix}, got ${parsed.path}`,
+        );
+        assert.match(path.basename(parsed.path), /^browser_last_screenshot_\d+\.png$/);
+        if (process.platform !== 'win32') {
+          assert.equal(fs.statSync(path.dirname(parsed.path)).mode & 0o777, 0o700);
+          assert.equal(fs.statSync(parsed.path).mode & 0o777, 0o600);
+        }
         assert.equal(fs.readFileSync(parsed.path, 'utf8'), 'mock_image_data');
       },
     );
@@ -658,6 +667,199 @@ test('runRustBridge rejects cleanly when CHROME_CONTROLLER_BIN points to a missi
       /Failed to invoke chrome-controller binary \(\/nonexistent\/bin\)/,
     );
   } finally {
+    if (prevBin === undefined) delete process.env.CHROME_CONTROLLER_BIN;
+    else process.env.CHROME_CONTROLLER_BIN = prevBin;
+  }
+});
+
+test('chrome_screenshot rejects invalid base64 and chrome_mouse validates action/type/clickCount/coords', async () => {
+  const pi = makeMockPi();
+  chromeControllerPiExtension(pi as unknown as ExtensionAPI);
+
+  await withRelayServer(
+    () => ({ status: 200, body: { success: true, result: { data: 'not-base64!!!' } } }),
+    async () => {
+      await assert.rejects(
+        () => pi.tools['chrome_screenshot'].execute('b1', { tabId: 1 }, undefined),
+        /invalid base64/,
+      );
+    },
+  );
+
+  await withRelayServer(
+    () => ({ status: 200, body: { success: true, result: { data: '====' } } }),
+    async () => {
+      await assert.rejects(
+        () => pi.tools['chrome_screenshot'].execute('b2', { tabId: 1 }, undefined),
+        /invalid base64/,
+      );
+    },
+  );
+
+  await withRelayServer(
+    () => ({ status: 200, body: { success: true, result: {} } }),
+    async (requests) => {
+      await pi.tools['chrome_mouse'].execute(
+        'm1',
+        { tabId: 5, action: 'press', x: 10, y: 20, clickCount: 2 },
+        undefined,
+      );
+      const actions = requests[0].body?.actions as Array<{ commandParams?: Record<string, unknown> }>;
+      assert.equal(actions[1].commandParams?.type, 'mousePressed');
+      assert.equal(actions[1].commandParams?.clickCount, 2);
+
+      await assert.rejects(
+        () => pi.tools['chrome_mouse'].execute('m2', { tabId: 5, type: 'mousePressed', x: 1, y: 2 }, undefined),
+        /mouse/i,
+      );
+      await assert.rejects(
+        () => pi.tools['chrome_mouse'].execute('m3', { tabId: 5, action: 'bogus', x: 1, y: 2 }, undefined),
+        /mouse/i,
+      );
+      await assert.rejects(
+        () => pi.tools['chrome_mouse'].execute('m4', { tabId: 5, type: 'click', x: Number.NaN, y: 2 }, undefined),
+        /coordinate|finite/i,
+      );
+      await assert.rejects(
+        () => pi.tools['chrome_mouse'].execute('m5', { tabId: 5, type: 'click', x: 1, y: 2, clickCount: 0 }, undefined),
+        /clickCount/i,
+      );
+      await assert.rejects(
+        () => pi.tools['chrome_mouse'].execute('m6', { tabId: 5, type: 'move', action: 'click', x: 1, y: 2 }, undefined),
+        /mismatch|match|mouse/i,
+      );
+    },
+  );
+});
+
+test('chrome_extract_content and chrome_extract_regions enforce row and maxResults caps at runtime', async () => {
+  const pi = makeMockPi();
+  chromeControllerPiExtension(pi as unknown as ExtensionAPI);
+
+  await withRelayServer(
+    () => ({ body: { success: true, result: {} } }),
+    async (requests) => {
+      await pi.tools['chrome_extract_content'].execute('e1', { tabId: 1, includeLinks: false }, undefined);
+      await pi.tools['chrome_extract_regions'].execute('e2', { tabId: 1, maxResults: 2, minTextLength: 10 }, undefined);
+      await pi.tools['chrome_extract_regions'].execute('e3', { tabId: 1, maxResults: 0, minTextLength: 10 }, undefined);
+
+      const contentExpr = String(requests[0].body?.expression);
+      const regionsExpr2 = String(requests[1].body?.expression);
+      const regionsExpr0 = String(requests[2].body?.expression);
+
+      const rows = Array.from({ length: 30 }, (_, i) => ({
+        querySelectorAll: () => [{ innerText: `cell-${i}` }],
+      }));
+      const fixedRect = { width: 120, height: 24 };
+      const zeroRect = { width: 0, height: 0 };
+      const headings = [
+        { tagName: 'H2', innerText: 'Fixed Header', offsetParent: null, getBoundingClientRect: () => fixedRect, _style: { display: 'block', visibility: 'visible' } },
+        { tagName: 'H2', innerText: 'Hidden Header', offsetParent: {}, getBoundingClientRect: () => fixedRect, _style: { display: 'none', visibility: 'visible' } },
+      ];
+      const tables = [
+        { offsetParent: null, getBoundingClientRect: () => fixedRect, _style: { display: 'table', visibility: 'visible' }, querySelectorAll: () => rows },
+      ];
+      const cards = [
+        {
+          offsetParent: null,
+          className: 'card-fixed',
+          innerText: 'fixed card text long enough to extract',
+          getBoundingClientRect: () => fixedRect,
+          _style: { display: 'block', visibility: 'visible' },
+          closest: () => null,
+          querySelectorAll: () => [],
+        },
+        {
+          offsetParent: {},
+          className: 'card-hidden-vis',
+          innerText: 'hidden visibility card text long enough',
+          getBoundingClientRect: () => fixedRect,
+          _style: { display: 'block', visibility: 'hidden' },
+          closest: () => null,
+          querySelectorAll: () => [],
+        },
+        {
+          offsetParent: {},
+          className: 'card-zero',
+          innerText: 'zero rect card text long enough',
+          getBoundingClientRect: () => zeroRect,
+          _style: { display: 'block', visibility: 'visible' },
+          closest: () => null,
+          querySelectorAll: () => [],
+        },
+        ...Array.from({ length: 5 }, (_, i) => ({
+          offsetParent: {},
+          className: `card-${i}`,
+          innerText: `card text number ${i} long enough`,
+          getBoundingClientRect: () => fixedRect,
+          _style: { display: 'block', visibility: 'visible' },
+          closest: () => null,
+          querySelectorAll: () => [],
+        })),
+      ];
+
+      const origDoc = (globalThis as { document?: unknown }).document;
+      const origWin = (globalThis as { window?: unknown }).window;
+      (globalThis as { window?: unknown }).window = {
+        getComputedStyle: (el: { _style?: { display: string; visibility: string } }) =>
+          el._style ?? { display: 'block', visibility: 'visible' },
+      };
+      (globalThis as { document?: unknown }).document = {
+        querySelectorAll: (sel: string) => {
+          if (sel === 'h1, h2, h3, h4, h5, h6') return headings;
+          if (sel === 'table') return tables;
+          if (sel.includes('[class*="card"]')) return cards;
+          return [];
+        },
+      };
+      try {
+        const contentRes = (0, eval)(contentExpr) as { headings: Array<{ text: string }>; tables: unknown[][][] };
+        assert.deepEqual(contentRes.headings.map((h) => h.text), ['Fixed Header']);
+        assert.equal(contentRes.tables.length, 1);
+        assert.equal(contentRes.tables[0].length, 20);
+
+        const regions2 = (0, eval)(regionsExpr2) as Array<{ class: string }>;
+        assert.equal(regions2.length, 2);
+        assert.equal(regions2[0].class, 'card-fixed');
+        assert.equal(regions2[1].class, 'card-0');
+
+        const regions0 = (0, eval)(regionsExpr0) as unknown[];
+        assert.equal(regions0.length, 0);
+      } finally {
+        if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
+        else (globalThis as { document?: unknown }).document = origDoc;
+        if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+        else (globalThis as { window?: unknown }).window = origWin;
+      }
+    },
+  );
+});
+
+test('runRustBridge rejects circular payloads before spawn and reports signal termination', async () => {
+  const prevBin = process.env.CHROME_CONTROLLER_BIN;
+  const pi = makeMockPi();
+  chromeControllerPiExtension(pi as unknown as ExtensionAPI);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-bridge-test-'));
+  const marker = path.join(tmpDir, 'spawned');
+  const stub = path.join(tmpDir, 'stub.sh');
+  fs.writeFileSync(stub, `#!/bin/sh\ntouch "${marker}"\nkill -9 $$\n`, { mode: 0o755 });
+
+  try {
+    process.env.CHROME_CONTROLLER_BIN = stub;
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    await assert.rejects(
+      () => pi.tools['chrome_query_tabs'].execute('circ', { queryInfo: circular }, undefined),
+      /serialize/i,
+    );
+    assert.equal(fs.existsSync(marker), false, 'must not spawn child when payload serialization fails');
+
+    await assert.rejects(
+      () => pi.tools['chrome_query_tabs'].execute('sig', {}, undefined),
+      /SIGKILL/,
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
     if (prevBin === undefined) delete process.env.CHROME_CONTROLLER_BIN;
     else process.env.CHROME_CONTROLLER_BIN = prevBin;
   }

@@ -3,7 +3,7 @@
 use crate::discovery::{normalize_instance_name, read_discovery, validate_relay_api_key};
 use crate::error::ControllerError;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Map, Value};
@@ -14,6 +14,8 @@ use url::Url;
 
 pub const DEFAULT_HTTP_PORT: u16 = 8898;
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:8898";
+/// Maximum HTTP response body size accepted from the loopback relay (64 MiB).
+pub const MAX_RELAY_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayClientConfig {
@@ -46,7 +48,7 @@ pub fn parse_relay_port(value: Option<&str>, fallback: u16) -> Result<u16, Contr
     Ok(port)
 }
 
-/// Validates that an explicit relay URL is unauthenticated HTTP pointing to loopback.
+/// Validates that an explicit relay URL is unauthenticated root-path HTTP pointing to loopback.
 pub fn validate_loopback_relay_url(value: &str) -> Result<(String, u16), ControllerError> {
     let parsed = Url::parse(value).map_err(|e| {
         ControllerError::InvalidInput(format!("Invalid Chrome Controller relay URL: {e}"))
@@ -57,84 +59,54 @@ pub fn validate_loopback_relay_url(value: &str) -> Result<(String, u16), Control
         || !loopback
         || !parsed.username().is_empty()
         || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
     {
         return Err(ControllerError::InvalidInput(
-            "Chrome Controller relay URL must be an unauthenticated HTTP loopback URL".to_string(),
+            "Chrome Controller relay URL must be an unauthenticated root-path HTTP loopback URL"
+                .to_string(),
         ));
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
+    if port == 0 {
+        return Err(ControllerError::InvalidInput(
+            "Chrome Controller relay HTTP port must be an integer from 1 to 65535".to_string(),
+        ));
+    }
     let normalized = parsed.as_str().trim_end_matches('/').to_string();
     Ok((normalized, port))
 }
 
-/// Resolves relay config for MCP (`HTTP_PORT`, `API_KEY`, private discovery file).
-pub fn resolve_mcp_relay_config() -> Result<RelayClientConfig, ControllerError> {
+fn resolve_relay_config(missing_key_error: &str) -> Result<RelayClientConfig, ControllerError> {
     let instance_raw =
         non_empty_env("CHROME_CONTROLLER_INSTANCE").unwrap_or_else(|| "default".into());
     let instance = normalize_instance_name(&instance_raw).map_err(ControllerError::InvalidInput)?;
     let discovery = read_discovery(&instance);
 
-    if let Some(raw_key) = non_empty_env("API_KEY") {
-        let http_port = parse_relay_port(
-            non_empty_env("HTTP_PORT").as_deref(),
-            discovery
-                .as_ref()
-                .map_or(DEFAULT_HTTP_PORT, |d| d.http_port),
-        )?;
-        let api_key = validate_relay_api_key(&raw_key).map_err(ControllerError::InvalidInput)?;
-        return Ok(RelayClientConfig {
-            base_url: format!("http://127.0.0.1:{http_port}"),
-            http_port,
-            api_key,
-        });
-    }
-
-    if let Some(raw_port) = non_empty_env("HTTP_PORT") {
-        let http_port = parse_relay_port(Some(&raw_port), DEFAULT_HTTP_PORT)?;
-        if let Some(d) = discovery {
-            if d.http_port == http_port {
-                return Ok(RelayClientConfig {
-                    base_url: format!("http://127.0.0.1:{http_port}"),
-                    http_port,
-                    api_key: d.api_key,
-                });
+    let explicit_url = match non_empty_env("CHROME_CONTROLLER_URL") {
+        Some(url) => Some(validate_loopback_relay_url(&url)?),
+        None => match non_empty_env("HTTP_PORT") {
+            Some(raw_port) => {
+                let port = parse_relay_port(Some(&raw_port), DEFAULT_HTTP_PORT)?;
+                Some((format!("http://127.0.0.1:{port}"), port))
             }
-        }
-        return Err(ControllerError::Relay(
-            "RELAY_CONFIG_UNAVAILABLE: HTTP_PORT requires API_KEY or a matching private discovery file"
-                .to_string(),
-        ));
-    }
-
-    if let Some(d) = discovery {
-        return Ok(RelayClientConfig {
-            base_url: format!("http://127.0.0.1:{}", d.http_port),
-            http_port: d.http_port,
-            api_key: d.api_key,
-        });
-    }
-
-    Err(ControllerError::Relay(
-        "RELAY_CONFIG_UNAVAILABLE: no private Chrome Controller discovery file or explicit API_KEY is available"
-            .to_string(),
-    ))
-}
-
-/// Resolves relay config for the Pi bridge (`CHROME_CONTROLLER_URL`, `CHROME_CONTROLLER_API_KEY`, `HTTP_PORT`, `API_KEY`, discovery).
-pub fn resolve_pi_relay_config() -> Result<RelayClientConfig, ControllerError> {
-    let instance_raw =
-        non_empty_env("CHROME_CONTROLLER_INSTANCE").unwrap_or_else(|| "default".into());
-    let instance = normalize_instance_name(&instance_raw).map_err(ControllerError::InvalidInput)?;
-    let discovery = read_discovery(&instance);
-
-    let explicit_url = non_empty_env("CHROME_CONTROLLER_URL")
-        .or_else(|| non_empty_env("HTTP_PORT").map(|p| format!("http://127.0.0.1:{p}")));
+            None => None,
+        },
+    };
     let explicit_key =
         non_empty_env("CHROME_CONTROLLER_API_KEY").or_else(|| non_empty_env("API_KEY"));
 
     if explicit_url.is_some() || explicit_key.is_some() {
-        let target_url = explicit_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
-        let (normalized_url, port) = validate_loopback_relay_url(target_url)?;
+        let (normalized_url, port) = match explicit_url {
+            Some(pair) => pair,
+            None => {
+                let p = discovery
+                    .as_ref()
+                    .map_or(DEFAULT_HTTP_PORT, |d| d.http_port);
+                (format!("http://127.0.0.1:{p}"), p)
+            }
+        };
         if let Some(key) = explicit_key {
             let valid_key = validate_relay_api_key(&key).map_err(ControllerError::InvalidInput)?;
             return Ok(RelayClientConfig {
@@ -144,7 +116,7 @@ pub fn resolve_pi_relay_config() -> Result<RelayClientConfig, ControllerError> {
             });
         }
         if let Some(d) = discovery {
-            if normalized_url == format!("http://127.0.0.1:{}", d.http_port) {
+            if port == d.http_port {
                 return Ok(RelayClientConfig {
                     base_url: normalized_url,
                     http_port: d.http_port,
@@ -152,10 +124,7 @@ pub fn resolve_pi_relay_config() -> Result<RelayClientConfig, ControllerError> {
                 });
             }
         }
-        return Err(ControllerError::Relay(
-            "RELAY_CONFIG_UNAVAILABLE: an explicit relay URL requires CHROME_CONTROLLER_API_KEY"
-                .to_string(),
-        ));
+        return Err(ControllerError::Relay(missing_key_error.to_string()));
     }
 
     if let Some(d) = discovery {
@@ -170,6 +139,20 @@ pub fn resolve_pi_relay_config() -> Result<RelayClientConfig, ControllerError> {
         "RELAY_CONFIG_UNAVAILABLE: no private Chrome Controller discovery file or explicit relay credentials are available"
             .to_string(),
     ))
+}
+
+/// Resolves relay config for MCP (`CHROME_CONTROLLER_URL`, `CHROME_CONTROLLER_API_KEY`, `HTTP_PORT`, `API_KEY`, private discovery file).
+pub fn resolve_mcp_relay_config() -> Result<RelayClientConfig, ControllerError> {
+    resolve_relay_config(
+        "RELAY_CONFIG_UNAVAILABLE: explicit relay URL/HTTP_PORT requires CHROME_CONTROLLER_API_KEY, API_KEY, or a matching private discovery file",
+    )
+}
+
+/// Resolves relay config for the Pi bridge (`CHROME_CONTROLLER_URL`, `CHROME_CONTROLLER_API_KEY`, `HTTP_PORT`, `API_KEY`, private discovery file).
+pub fn resolve_pi_relay_config() -> Result<RelayClientConfig, ControllerError> {
+    resolve_relay_config(
+        "RELAY_CONFIG_UNAVAILABLE: an explicit relay URL requires CHROME_CONTROLLER_API_KEY, API_KEY, or a matching private discovery file",
+    )
 }
 
 /// Sends a POST JSON command to the local HTTP relay and returns the raw JSON body object.
@@ -272,11 +255,18 @@ async fn send_loopback_http_json(
             .await
             .map_err(|e| ControllerError::Relay(format!("HTTP relay request error: {e}")))?;
         let status = resp.status();
-        let bytes = resp
-            .into_body()
+        let bytes = Limited::new(resp.into_body(), MAX_RELAY_RESPONSE_BYTES)
             .collect()
             .await
-            .map_err(|e| ControllerError::Relay(format!("HTTP relay body error: {e}")))?
+            .map_err(|e| {
+                if e.downcast_ref::<LengthLimitError>().is_some() {
+                    ControllerError::Relay(format!(
+                        "HTTP relay response exceeded maximum size limit ({MAX_RELAY_RESPONSE_BYTES} bytes)"
+                    ))
+                } else {
+                    ControllerError::Relay(format!("HTTP relay body error: {e}"))
+                }
+            })?
             .to_bytes();
         let parsed: Value = serde_json::from_slice(&bytes)
             .map_err(|e| ControllerError::Relay(format!("Failed to parse response: {e}")))?;

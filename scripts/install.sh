@@ -137,6 +137,14 @@ cleanup() {
     SMOKE_PID=""
   fi
   if [ -n "$LOCK_HELPER_PID" ]; then
+    local lock_desc=""
+    lock_desc=$(collect_descendants "$LOCK_HELPER_PID")
+    if [ -n "$lock_desc" ]; then
+      kill -KILL $lock_desc 2>/dev/null || true
+    fi
+    if command -v pkill >/dev/null 2>&1; then
+      pkill -KILL -P "$LOCK_HELPER_PID" 2>/dev/null || true
+    fi
     kill -KILL "$LOCK_HELPER_PID" 2>/dev/null || true
     wait "$LOCK_HELPER_PID" 2>/dev/null || true
     LOCK_HELPER_PID=""
@@ -277,13 +285,13 @@ parse_smoke_timeout() {
 dir_uid_and_mode() {
   local dir=$1
   case $(uname -s) in
-    Darwin) stat -f '%u %OLp' "$dir" ;;
+    Darwin) stat -f '%u %p' "$dir" ;;
     *) stat -c '%u %a' "$dir" ;;
   esac
 }
 
 ensure_dir() {
-  local dir uid mode my_uid
+  local dir uid mode my_uid meta perm_octal
   dir=$(strip_trailing_slashes "$1")
   if [ -L "$dir" ]; then
     die "refusing to use a symlink: $dir"
@@ -296,15 +304,23 @@ ensure_dir() {
     return 0
   fi
   my_uid=$(id -u)
+  meta=$(dir_uid_and_mode "$dir") || die "cannot inspect directory permissions: $dir"
+  uid=""
+  mode=""
   read -r uid mode <<EOF
-$(dir_uid_and_mode "$dir")
+$meta
 EOF
+  [ -n "$uid" ] && [ -n "$mode" ] || die "cannot parse directory permissions for $dir: $meta"
   [ "$uid" = "$my_uid" ] || die "directory is not owned by current user ($my_uid): $dir (owned by $uid)"
-  if [ $(( (8#$mode) & 022 )) -ne 0 ]; then
-    die "refusing group- or world-writable directory: $dir (mode $mode)"
+  case $mode in
+    '' | *[!0-7]*) die "unexpected directory mode for $dir: $mode" ;;
+  esac
+  perm_octal=$(printf '%o' "$(( (8#$mode) & 07777 ))")
+  if [ $(( (8#$mode) & 07022 )) -ne 0 ]; then
+    die "refusing group-, world-writable, or special-mode directory: $dir (mode $perm_octal)"
   fi
-  if [ "$mode" != "700" ]; then
-    chmod 0700 "$dir" || die "cannot set private permissions (0700) on $dir"
+  if [ $(( (8#$mode) & 07777 )) -ne $(( 8#700 )) ]; then
+    chmod u=rwx,go=,u-s,g-s,o-t "$dir" || die "cannot set private permissions (0700) on $dir"
   fi
 }
 
@@ -456,9 +472,9 @@ escape_ere() {
 warn_running() {
   local dest=$1 escaped_dest pids=""
   escaped_dest=$(escape_ere "$dest")
-  pids=$(pgrep -f -- "$escaped_dest( |\$)" 2>/dev/null || true)
-  # Deduplicate and exclude our own PID.
-  pids=$(printf '%s\n' $pids | awk -v self="$$" '$1 != "" && $1 != self && !seen[$1]++ { out = (out ? out " " : "") $1 } END { print out }')
+  pids=$(pgrep -f -- "^($escaped_dest|/bin/(ba)?sh[[:space:]]+$escaped_dest)( |\$)" 2>/dev/null || true)
+  # Deduplicate and exclude our own PID and parent wrapper PID.
+  pids=$(printf '%s\n' $pids | awk -v self="$$" -v parent="$PPID" '$1 != "" && $1 != self && $1 != parent && !seen[$1]++ { out = (out ? out " " : "") $1 } END { print out }')
   if [ -n "$pids" ]; then
     log "note: running $BIN_NAME processes keep the old binary until restarted (pids: $pids); toggle the extension in chrome://extensions if Native Host is running"
   fi
@@ -473,7 +489,16 @@ native_manifest_path() {
       printf '%s\n' "$HOME/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.dst.chrome_controller.json"
       ;;
     *)
-      printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome/NativeMessagingHosts/com.dst.chrome_controller.json"
+      local config_home="$HOME/.config"
+      case ${XDG_CONFIG_HOME:-} in
+        /*)
+          config_home=$(strip_trailing_slashes "$XDG_CONFIG_HOME")
+          if [ "$config_home" = "/" ]; then
+            config_home=""
+          fi
+          ;;
+      esac
+      printf '%s\n' "$config_home/google-chrome/NativeMessagingHosts/com.dst.chrome_controller.json"
       ;;
   esac
 }
@@ -492,27 +517,48 @@ manifest_points_to() {
 }
 
 warn_stale_configs() {
-  local dest=$1 file stale="" manifest
-  if [ -z "${HOME:-}" ]; then
-    return 0
+  local dest=$1 repo_root=${2:-} file existing dup manifest list=""
+  local -a candidates=() stale=()
+  if [ -n "${HOME:-}" ]; then
+    candidates=(
+      "$HOME/.claude.json"
+      "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.claude.json"
+      "$HOME"/.claude*/.claude.json
+      "$HOME/.codex/config.toml"
+      "$HOME/.cursor/mcp.json"
+      "$HOME/.gemini/config/mcp_config.json"
+      "$HOME/.gemini/antigravity/mcp_config.json"
+      "$HOME/.gemini/antigravity-ide/mcp_config.json"
+    )
   fi
-  for file in \
-    "$HOME/.claude.json" \
-    "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.claude.json" \
-    "$HOME"/.claude*/.claude.json \
-    "$HOME/.codex/config.toml" \
-    "$HOME/.gemini/config/mcp_config.json" \
-    "$HOME/.gemini/antigravity/mcp_config.json" \
-    "$HOME/.gemini/antigravity-ide/mcp_config.json"; do
-    if [ -f "$file" ] && grep -Eq "(/target/(release|debug)/$BIN_NAME[\"']|chrome-controller[^\"']*/dist/mcp\\.js[\"'])" "$file" 2>/dev/null; then
-      case " $stale " in
-        *" $file "*) ;;
-        *) stale="$stale $file" ;;
-      esac
-    fi
-  done
-  if [ -n "$stale" ]; then
-    log "warning: these MCP configs still reference target/ or dist/mcp.js; point them at $dest:$stale"
+  if [ -n "$repo_root" ]; then
+    candidates+=("$repo_root/.agents/mcp_config.json")
+  elif [ -f ".agents/mcp_config.json" ]; then
+    candidates+=(".agents/mcp_config.json")
+  fi
+  if [ "${#candidates[@]}" -gt 0 ]; then
+    for file in "${candidates[@]}"; do
+      if [ -f "$file" ] && grep -Eq "(/target/(release|debug)/$BIN_NAME[\"']|chrome-controller[^\"']*/dist/mcp\\.js[\"'])" "$file" 2>/dev/null; then
+        dup=0
+        if [ "${#stale[@]}" -gt 0 ]; then
+          for existing in "${stale[@]}"; do
+            if [ "$existing" = "$file" ]; then
+              dup=1
+              break
+            fi
+          done
+        fi
+        if [ "$dup" -eq 0 ]; then
+          stale+=("$file")
+        fi
+      fi
+    done
+  fi
+  if [ "${#stale[@]}" -gt 0 ]; then
+    for file in "${stale[@]}"; do
+      list="$list $file"
+    done
+    log "warning: these MCP configs still reference target/ or dist/mcp.js; point them at $dest:$list"
   fi
 
   if manifest=$(native_manifest_path) && [ -f "$manifest" ]; then
@@ -675,7 +721,7 @@ main() {
     clean_target_dir "$repo_root"
   fi
 
-  warn_stale_configs "$prefix/bin/$BIN_NAME"
+  warn_stale_configs "$prefix/bin/$BIN_NAME" "$repo_root"
 }
 
 main "$@"

@@ -340,14 +340,14 @@ async fn mcp_stdio_handles_init_notifications_split_utf8_oversize_and_eof_in_fli
     assert_eq!(ov_resp["id"], Value::Null);
     assert_eq!(ov_resp["error"]["code"], json!(-32600));
 
-    // 5. Unknown tool returns isError=true, and slow call in-flight WITHOUT trailing '\n' before EOF completes before exit!
+    // 5. Unknown tool returns JSON-RPC -32602 Invalid Params, and slow call in-flight WITHOUT trailing '\n' before EOF completes before exit!
     client_in_tx
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"unknown_tool\",\"arguments\":{}}}\n")
         .await
         .unwrap();
     let unk_resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(unk_resp["id"], json!(4));
-    assert_eq!(unk_resp["result"]["isError"], json!(true));
+    assert_eq!(unk_resp["error"]["code"], json!(-32602));
 
     client_in_tx
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"chrome_evaluate\",\"arguments\":{\"tabId\":9,\"expression\":\"1+1\"}}}")
@@ -547,7 +547,7 @@ async fn handle_mcp_tool_call_dispatches_all_remaining_tools_and_parameters() {
         ),
         (
             "chrome_mouse",
-            json!({ "tabId": 7, "type": "mousePressed", "x": 10, "y": 20, "button": "left" }),
+            json!({ "tabId": 7, "action": "press", "x": 10, "y": 20, "button": "left" }),
             "batch",
         ),
         (
@@ -680,6 +680,10 @@ async fn send_command_never_replays_protocol_or_timeout_but_allows_unavailable_r
     // 2. Timeout error on a hung socket must NOT replay over relay (even with ALLOW_RELAY=1 and valid discovery!) -> 0 relay hits!
     let hang_sock = tmp.path().join("hang.sock");
     let hang_listener = tokio::net::UnixListener::bind(&hang_sock).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hang_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let _hang_task = tokio::spawn(async move {
         if let Ok((s, _)) = hang_listener.accept().await {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -699,6 +703,10 @@ async fn send_command_never_replays_protocol_or_timeout_but_allows_unavailable_r
     // 3. Protocol error (garbage JSON from socket) must NOT replay over relay (even with ALLOW_RELAY=1!) -> 0 relay hits!
     let proto_sock = tmp.path().join("proto.sock");
     let proto_listener = tokio::net::UnixListener::bind(&proto_sock).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&proto_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let _proto_task = tokio::spawn(async move {
         if let Ok((mut s, _)) = proto_listener.accept().await {
             let mut buf = [0u8; 256];
@@ -740,4 +748,510 @@ async fn send_command_never_replays_protocol_or_timeout_but_allows_unavailable_r
     assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
 
     relay_task.abort();
+}
+
+#[tokio::test]
+async fn mcp_tool_call_distinguishes_invalid_params_from_execution_errors() {
+    use chrome_controller::constants::MAX_BATCH_ACTIONS;
+
+    let fail_runner: CommandRunner =
+        Arc::new(|_action, _params| Box::pin(async move { Err("Chrome crashed".to_string()) }));
+
+    let invalid_cases = vec![
+        ("no_such_tool", json!({})),
+        ("chrome_fill", json!({ "tabId": 1 })),
+        ("chrome_fill", json!({ "tabId": 1, "text": 123 })),
+        ("chrome_create_tab", json!({})),
+        ("chrome_create_tab", json!({ "url": 42 })),
+        ("chrome_select_option", json!({ "tabId": 1 })),
+        ("chrome_select_option", json!({ "tabId": 1, "value": true })),
+        (
+            "chrome_mouse",
+            json!({ "tabId": 1, "action": "mousePressed", "x": 1, "y": 2 }),
+        ),
+        (
+            "chrome_mouse",
+            json!({ "tabId": 1, "action": "click", "x": "10", "y": 2 }),
+        ),
+        ("chrome_mouse", json!({ "tabId": 1, "action": "click" })),
+        ("chrome_evaluate", json!({ "tabId": 1 })),
+        ("chrome_evaluate", json!({ "tabId": 1, "expression": 9 })),
+        ("chrome_batch", json!({ "actions": [] })),
+        (
+            "chrome_batch",
+            json!({
+                "actions": (0..=MAX_BATCH_ACTIONS)
+                    .map(|_| json!({ "action": "queryTabs" }))
+                    .collect::<Vec<_>>()
+            }),
+        ),
+    ];
+
+    for (tool, args_val) in invalid_cases {
+        let err = handle_mcp_tool_call(tool, args_val.as_object().unwrap(), &fail_runner, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, McpToolError::InvalidParams(_)),
+            "expected InvalidParams for {tool}({args_val}), got {err:?}"
+        );
+    }
+
+    let exec_err = handle_mcp_tool_call(
+        "chrome_query_tabs",
+        json!({}).as_object().unwrap(),
+        &fail_runner,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(exec_err, McpToolError::Execution(ref m) if m.contains("Chrome crashed")),
+        "expected Execution error, got {exec_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_stdio_rejects_bad_ids_and_params_supports_cancel_and_aborts_on_broken_stdout() {
+    let (server_in, mut client_in_tx) = tokio::io::duplex(64 * 1024);
+    let (client_out_rx, server_out) = tokio::io::duplex(64 * 1024);
+
+    let aborted = Arc::new(AtomicUsize::new(0));
+    let aborted_clone = Arc::clone(&aborted);
+    let runner: CommandRunner = Arc::new(move |action, _params| {
+        let act = action.to_string();
+        let ab = Arc::clone(&aborted_clone);
+        Box::pin(async move {
+            if act == "captureVideo" {
+                struct DropGuard(Arc<AtomicUsize>);
+                impl Drop for DropGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = DropGuard(ab);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            Ok(json!({ "ok": true }))
+        })
+    });
+
+    let srv_task = tokio::spawn(async move {
+        run_mcp_server_with_stdio(server_in, server_out, runner, None).await
+    });
+    let mut lines = BufReader::new(client_out_rx).lines();
+
+    // Invalid IDs (null, bool, float, array, object) -> -32600 Invalid Request
+    for bad_id in ["null", "true", "1.5", "[]", "{}"] {
+        let msg = format!("{{\"jsonrpc\":\"2.0\",\"id\":{bad_id},\"method\":\"ping\"}}\n");
+        client_in_tx.write_all(msg.as_bytes()).await.unwrap();
+        let resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(resp["id"], Value::Null, "bad id {bad_id}: {resp}");
+        assert_eq!(
+            resp["error"]["code"],
+            json!(-32600),
+            "bad id {bad_id}: {resp}"
+        );
+    }
+
+    // Non-object/non-null params -> -32602 Invalid params
+    for (id, bad_params) in [(301, "[]"), (302, "\"str\""), (303, "42")] {
+        let msg = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\",\"params\":{bad_params}}}\n"
+        );
+        client_in_tx.write_all(msg.as_bytes()).await.unwrap();
+        let resp: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(resp["id"], json!(id));
+        assert_eq!(resp["error"]["code"], json!(-32602));
+    }
+
+    // Execution error returns result.isError == true (not JSON-RPC error)
+    // Start a slow request (id=401), cancel it, and verify ping (id=402) arrives with NO response for 401.
+    client_in_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":401,\"method\":\"tools/call\",\"params\":{\"name\":\"chrome_capture_video\",\"arguments\":{\"tabId\":1}}}\n")
+        .await
+        .unwrap();
+    client_in_tx.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    client_in_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":401,\"reason\":\"user\"}}\n")
+        .await
+        .unwrap();
+    client_in_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":402,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    client_in_tx.flush().await.unwrap();
+    let ping: Value = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .parse::<Value>()
+        .unwrap();
+    assert_eq!(
+        ping["id"],
+        json!(402),
+        "cancelled request 401 must not emit a response"
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        aborted.load(Ordering::SeqCst),
+        1,
+        "cancelled task must be aborted"
+    );
+
+    // Broken stdout aborts in-flight 30s request immediately instead of hanging.
+    client_in_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":501,\"method\":\"tools/call\",\"params\":{\"name\":\"chrome_capture_video\",\"arguments\":{\"tabId\":2}}}\n")
+        .await
+        .unwrap();
+    client_in_tx.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let drop_start = std::time::Instant::now();
+    drop(lines);
+    // Write a ping so the writer tries to flush into the closed stdout pipe and terminates.
+    let _ = client_in_tx
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":502,\"method\":\"ping\"}\n")
+        .await;
+    let _ = client_in_tx.flush().await;
+    let code = tokio::time::timeout(Duration::from_secs(2), srv_task)
+        .await
+        .expect("MCP server must abort in-flight tasks promptly on broken stdout")
+        .unwrap();
+    assert_eq!(code, 0);
+    assert!(drop_start.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn build_health_report_handles_error_lock_quarantine_and_skips_redundant_host_status() {
+    let err_rep = build_health_report(
+        || async {
+            Ok(ProbeResult {
+                state: HostState::Error,
+                socket_path: "/tmp/e.sock".into(),
+                pid: None,
+                detail: "bad PQC permissions".into(),
+                liveness: None,
+                profiles: None,
+            })
+        },
+        || async { panic!("query_tabs must not run when host state is error") },
+        None::<fn() -> BoxFuture<'static, Result<Value, String>>>,
+    )
+    .await;
+    assert_eq!(err_rep["hostState"], json!("error"));
+    assert_eq!(err_rep["success"], json!(false));
+    let err_rem = err_rep["remediation"].as_str().unwrap();
+    assert!(!err_rem.is_empty());
+    assert!(!err_rem.contains("watchdog --recover"));
+    assert!(!err_rem.contains("SIGKILL"));
+
+    for (locked, quarantined, chrome_conn) in [(true, false, true), (false, true, false)] {
+        let mut liveness = Map::new();
+        liveness.insert("chromeConnected".into(), Value::Bool(chrome_conn));
+        liveness.insert("sensitiveExtractionInProgress".into(), Value::Bool(locked));
+        liveness.insert("browserOutputQuarantined".into(), Value::Bool(quarantined));
+        liveness.insert(
+            "profiles".into(),
+            json!([{ "profileId": "p_live", "role": "leader" }]),
+        );
+
+        let rep = build_health_report(
+            || async move {
+                Ok(ProbeResult {
+                    state: HostState::Alive,
+                    socket_path: "/tmp/a.sock".into(),
+                    pid: Some(10),
+                    detail: "ok".into(),
+                    liveness: Some(liveness),
+                    profiles: None,
+                })
+            },
+            || async { panic!("query_tabs must not run while locked or quarantined") },
+            Some(|| async { panic!("fetch_host_status must not run when liveness has profiles") }),
+        )
+        .await;
+        assert_eq!(rep["success"], json!(false));
+        assert_eq!(rep["hostState"], json!("alive"));
+        assert_eq!(rep["chromeConnected"], json!(chrome_conn));
+        assert_eq!(rep["extensionConnected"], json!(chrome_conn));
+        assert_eq!(rep["sensitiveExtractionInProgress"], json!(locked));
+        assert_eq!(rep["browserOutputQuarantined"], json!(quarantined));
+        assert_eq!(rep["profiles"][0]["profileId"], json!("p_live"));
+        assert!(!rep["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("service worker is not responding"));
+    }
+
+    // Normal alive path also skips fetch_host_status when liveness already carries profiles.
+    let mut live_with_profiles = Map::new();
+    live_with_profiles.insert("profiles".into(), json!([{ "profileId": "p2" }]));
+    let ok_rep = build_health_report(
+        || async move {
+            Ok(ProbeResult {
+                state: HostState::Alive,
+                socket_path: "/tmp/a.sock".into(),
+                pid: Some(10),
+                detail: "ok".into(),
+                liveness: Some(live_with_profiles),
+                profiles: None,
+            })
+        },
+        || async { Ok(json!([{ "id": 1 }])) },
+        Some(|| async { panic!("redundant hostStatus IPC call must be skipped") }),
+    )
+    .await;
+    assert_eq!(ok_rep["success"], json!(true));
+    assert_eq!(ok_rep["profiles"][0]["profileId"], json!("p2"));
+
+    // Peer-only lock or quarantine (leader local flags false, any* flags true) must also fail closed without query_tabs.
+    for (any_locked, any_quarantined) in [(true, false), (false, true)] {
+        let mut liveness = Map::new();
+        liveness.insert("chromeConnected".into(), Value::Bool(true));
+        liveness.insert("sensitiveExtractionInProgress".into(), Value::Bool(false));
+        liveness.insert("browserOutputQuarantined".into(), Value::Bool(false));
+        liveness.insert(
+            "anySensitiveExtractionInProgress".into(),
+            Value::Bool(any_locked),
+        );
+        liveness.insert(
+            "anyBrowserOutputQuarantined".into(),
+            Value::Bool(any_quarantined),
+        );
+        liveness.insert(
+            "profiles".into(),
+            json!([
+                { "profileId": "leader", "role": "leader" },
+                { "profileId": "peer", "role": "peer", "sensitiveExtractionInProgress": any_locked, "browserOutputQuarantined": any_quarantined }
+            ]),
+        );
+
+        let rep = build_health_report(
+            || async move {
+                Ok(ProbeResult {
+                    state: HostState::Alive,
+                    socket_path: "/tmp/a.sock".into(),
+                    pid: Some(10),
+                    detail: "ok".into(),
+                    liveness: Some(liveness),
+                    profiles: None,
+                })
+            },
+            || async { panic!("query_tabs must not run when a peer is locked or quarantined") },
+            None::<fn() -> BoxFuture<'static, Result<Value, String>>>,
+        )
+        .await;
+        assert_eq!(rep["success"], json!(false));
+        assert_eq!(rep["sensitiveExtractionInProgress"], json!(any_locked));
+        assert_eq!(rep["browserOutputQuarantined"], json!(any_quarantined));
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn chrome_controller_health_supports_relay_mode_when_explicit_or_down_only() {
+    let _g = ENV_LOCK.lock().await;
+    let tmp = TempDir::new().unwrap();
+    let missing_sock = tmp.path().join("missing.sock");
+    let empty_pqc = tmp.path().join("no-pqc");
+
+    let relay_hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&relay_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let h = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                h.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"success":true,"extensionConnected":true,"pendingRequests":0}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let runner: CommandRunner = Arc::new(|_a, _p| {
+        Box::pin(async move { panic!("runner must not be used in relay health") })
+    });
+    let api_key = "k".repeat(48);
+
+    // 1. CHROME_CONTROLLER_URL bypasses native IPC and queries relay /health
+    {
+        let url = format!("http://127.0.0.1:{relay_port}");
+        let _env = EnvReset::clear_and_set(&[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CHROME_CONTROLLER_SOCKET", missing_sock.to_str().unwrap()),
+            ("CHROME_CONTROLLER_URL", &url),
+            ("CHROME_CONTROLLER_API_KEY", &api_key),
+            ("CHROME_CONTROLLER_IPC_POLICY", "compatibility-local-unix"),
+            ("CHROME_CONTROLLER_PQC_DIR", empty_pqc.to_str().unwrap()),
+        ]);
+        let res = handle_mcp_tool_call(
+            "chrome_controller_health",
+            &Map::new(),
+            &runner,
+            Some(missing_sock.clone()),
+        )
+        .await
+        .unwrap();
+        let val: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val["extensionConnected"], json!(true));
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+    }
+
+    // 2. HTTP_PORT also hits relay /health
+    {
+        let port_str = relay_port.to_string();
+        let _env = EnvReset::clear_and_set(&[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CHROME_CONTROLLER_SOCKET", missing_sock.to_str().unwrap()),
+            ("HTTP_PORT", &port_str),
+            ("API_KEY", &api_key),
+            ("CHROME_CONTROLLER_IPC_POLICY", "compatibility-local-unix"),
+            ("CHROME_CONTROLLER_PQC_DIR", empty_pqc.to_str().unwrap()),
+        ]);
+        let res = handle_mcp_tool_call(
+            "chrome_controller_health",
+            &Map::new(),
+            &runner,
+            Some(missing_sock.clone()),
+        )
+        .await
+        .unwrap();
+        let val: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val["extensionConnected"], json!(true));
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 2);
+    }
+
+    // 3. ALLOW_RELAY=1 falls back to relay /health when socket is down
+    {
+        let _env = EnvReset::clear_and_set(&[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CHROME_CONTROLLER_SOCKET", missing_sock.to_str().unwrap()),
+            ("CHROME_CONTROLLER_ALLOW_RELAY", "1"),
+            ("CHROME_CONTROLLER_INSTANCE", "mcp-health-test"),
+            ("CHROME_CONTROLLER_IPC_POLICY", "compatibility-local-unix"),
+            ("CHROME_CONTROLLER_PQC_DIR", empty_pqc.to_str().unwrap()),
+        ]);
+        write_discovery(
+            "mcp-health-test",
+            DiscoveryInfo {
+                http_port: relay_port,
+                ws_port: 1,
+                api_key: api_key.clone(),
+                pid: std::process::id(),
+                started_at: current_iso8601_utc(),
+            },
+        )
+        .unwrap();
+        let res = handle_mcp_tool_call(
+            "chrome_controller_health",
+            &Map::new(),
+            &runner,
+            Some(missing_sock.clone()),
+        )
+        .await
+        .unwrap();
+        let val: Value = serde_json::from_str(res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(val["extensionConnected"], json!(true));
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 3);
+    }
+
+    srv.abort();
+}
+
+#[test]
+fn tool_helpers_fix_loops_mouse_validation_and_native_only_recursion() {
+    use chrome_controller::tool_helpers::{
+        build_extract_content_expression, build_extract_regions_expression, build_mouse_batch,
+        is_native_only_request,
+    };
+
+    let content_js = build_extract_content_expression(&Map::new());
+    assert!(content_js.contains("if (rows.length >= 20) break;"));
+    assert!(!content_js.contains("if (rows.length >= 20) return;"));
+
+    let regions_js =
+        build_extract_regions_expression(json!({ "maxResults": 0 }).as_object().unwrap());
+    assert!(regions_js.contains("<= 0) return regions;"));
+    assert!(regions_js.contains("if (regions.length >= 0) break;"));
+
+    assert!(build_mouse_batch(
+        json!({ "tabId": 1, "action": "bogus", "x": 1, "y": 2 })
+            .as_object()
+            .unwrap()
+    )
+    .is_err());
+    assert!(build_mouse_batch(
+        json!({ "tabId": 1, "type": "mousePressed", "x": 1, "y": 2 })
+            .as_object()
+            .unwrap()
+    )
+    .is_err());
+    assert!(build_mouse_batch(
+        json!({ "tabId": 1, "action": "click", "x": 1, "y": 2, "clickCount": 0 })
+            .as_object()
+            .unwrap()
+    )
+    .is_err());
+    assert!(build_mouse_batch(
+        json!({ "tabId": 1, "action": "click", "x": 1, "y": 2, "button": "back" })
+            .as_object()
+            .unwrap()
+    )
+    .is_err());
+    let ok_mouse = build_mouse_batch(
+        json!({ "tabId": 1, "action": "press", "x": 10, "y": 20, "clickCount": 2 })
+            .as_object()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ok_mouse["actions"][1]["commandParams"]["clickCount"],
+        json!(2)
+    );
+
+    // is_native_only_request: params.action, guardValue, both actions & commands, depth cap
+    assert!(is_native_only_request(
+        "",
+        json!({ "action": "extractSecretGuarded" })
+            .as_object()
+            .unwrap()
+    ));
+    assert!(is_native_only_request(
+        "queryTabs",
+        json!({ "guardValue": "secret" }).as_object().unwrap()
+    ));
+    assert!(is_native_only_request(
+        "batch",
+        json!({
+            "actions": [{ "action": "queryTabs" }],
+            "commands": [{ "action": "injectSecretGuarded" }]
+        })
+        .as_object()
+        .unwrap()
+    ));
+    assert!(is_native_only_request(
+        "batch",
+        json!({
+            "commands": [{ "commands": [{ "guardValue": "deep" }] }]
+        })
+        .as_object()
+        .unwrap()
+    ));
+    // Exceeding recursion depth cap fails closed.
+    let mut nested = json!({ "action": "queryTabs" });
+    for _ in 0..20 {
+        nested = json!({ "actions": [nested] });
+    }
+    assert!(is_native_only_request("batch", nested.as_object().unwrap()));
 }

@@ -4,7 +4,7 @@
   "version": "1.4.0",
   "description": "Local browser control for AI agents (Pi, p and MCP clients) via Native Messaging, in a visible AI Tool tab group.",
   "author": "dst.works@gmail.com",
-  "homepage_url": "https://github.com/dst0/chrome-controller",
+  "homepage_url": "https://github.com/destinationworks/chrome-controller",
   "action": {
     "default_title": "p agent extension",
     "default_popup": "popup.html"
@@ -30,7 +30,7 @@
       "matches": ["<all_urls>"],
       "css": ["content.css"],
       "js": ["content.js"],
-      "all_frames": true
+      "all_frames": false
     }
   ]
 }

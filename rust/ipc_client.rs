@@ -4,6 +4,7 @@
 //! `timeout`, or `protocol`), because only `unavailable` proves the request never
 //! reached the host and may safely be replayed over the HTTP relay.
 
+use crate::constants::MAX_IPC_HANDSHAKE_LINE_BYTES;
 use crate::error::{ControllerError, IpcError, PqcError};
 use crate::pqc::policy::IpcTransportPolicy;
 use crate::pqc::session::{PqcClientConfig, PqcIpcClientSession};
@@ -68,7 +69,7 @@ pub fn assert_valid_ipc_timeout(timeout_ms: u64) -> Result<u64, ControllerError>
 
 #[cfg(unix)]
 pub(crate) fn check_unix_socket_security(socket_path: &Path) -> Result<(), ControllerError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let uid = crate::pqc::store::current_uid();
     if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(parent) {
@@ -104,9 +105,21 @@ pub(crate) fn check_unix_socket_security(socket_path: &Path) -> Result<(), Contr
                     socket_path.display()
                 ))));
             }
+            if !meta.file_type().is_socket() {
+                return Err(ControllerError::Ipc(IpcError::protocol(format!(
+                    "refused non-socket IPC path at {}",
+                    socket_path.display()
+                ))));
+            }
             if meta.uid() != uid {
                 return Err(ControllerError::Ipc(IpcError::protocol(format!(
                     "refused IPC socket owned by another user at {}",
+                    socket_path.display()
+                ))));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                return Err(ControllerError::Ipc(IpcError::protocol(format!(
+                    "refused IPC socket with insecure permissions at {}",
                     socket_path.display()
                 ))));
             }
@@ -300,7 +313,11 @@ where
             Some(sess)
         };
 
-    let mut line_reader = IncrementalLineReader::new(MAX_IPC_RESPONSE_LINE_BYTES);
+    let mut line_reader = IncrementalLineReader::new(if session.is_some() {
+        MAX_IPC_HANDSHAKE_LINE_BYTES
+    } else {
+        MAX_IPC_RESPONSE_LINE_BYTES
+    });
     loop {
         let Some(line_bytes) = line_reader.read_next_line(&mut stream).await? else {
             return Err(ControllerError::Ipc(IpcError::protocol(
@@ -358,6 +375,12 @@ where
             })?
             .map_err(map_pqc_handshake_error)?;
             session = Some(returned_sess);
+            if session
+                .as_ref()
+                .is_some_and(PqcIpcClientSession::is_authenticated)
+            {
+                line_reader.set_max_bytes(MAX_IPC_RESPONSE_LINE_BYTES);
+            }
             stream
                 .write_all(&frame_line)
                 .await
@@ -436,6 +459,12 @@ impl IncrementalLineReader {
         loop {
             if let Some(rel) = self.pending[scan_from..].iter().position(|&b| b == b'\n') {
                 let nl = scan_from + rel;
+                if nl > self.max_bytes {
+                    return Err(ControllerError::Ipc(IpcError::protocol(format!(
+                        "IPC message line exceeds {} byte limit",
+                        self.max_bytes
+                    ))));
+                }
                 let line = self.pending[..nl].to_vec();
                 self.pending.drain(..=nl);
                 return Ok(Some(line));
@@ -490,10 +519,112 @@ A healthy host answers a slow Chrome with its own timeout before this, so the ho
 Run `npm run watchdog` to confirm: it probes with hostPing, which the host answers locally without Chrome. {not_retried}",
             error.message
         )),
-        crate::error::IpcFailureKind::Protocol => IpcError::protocol(format!(
-            "NATIVE_IPC_PROTOCOL_ERROR: Native host at {path_str} {}. \
+        crate::error::IpcFailureKind::Protocol => {
+            if error.message.starts_with("refused ") {
+                IpcError::protocol(format!(
+                    "NATIVE_IPC_PROTOCOL_ERROR: Refused insecure IPC socket at {path_str}: {}. \
+Check ownership and permissions on the socket path and its parent directory. The request was not sent.",
+                    error.message
+                ))
+            } else {
+                IpcError::protocol(format!(
+                    "NATIVE_IPC_PROTOCOL_ERROR: Native host at {path_str} {}. \
 Run `npm run watchdog` to check whether the host is still alive. {not_retried}",
-            error.message
-        )),
+                    error.message
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::MAX_IPC_HANDSHAKE_LINE_BYTES;
+    use crate::pqc::policy::cnsa2_strict_floor;
+    use crate::pqc::primitives::HybridSigningKeypair;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn regression_incremental_line_reader_rejects_coalesced_overlimit_line() {
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let mut line_reader = IncrementalLineReader::new(64);
+        writer
+            .write_all(b"short\n01234567890123456789\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let first = line_reader
+            .read_next_line(&mut reader)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, b"short");
+        // Lower cap to 8 bytes while the second 20-byte line is already coalesced in pending buffer.
+        line_reader.set_max_bytes(8);
+        let err = line_reader.read_next_line(&mut reader).await.unwrap_err();
+        assert!(matches!(
+            err,
+            ControllerError::Ipc(ref e) if e.kind == crate::error::IpcFailureKind::Protocol
+        ));
+    }
+
+    #[tokio::test]
+    async fn regression_send_ipc_on_stream_caps_handshake_line_at_1mib() {
+        let server_kp = HybridSigningKeypair::generate().unwrap();
+        let client_kp = HybridSigningKeypair::generate().unwrap();
+        let cfg = PqcClientConfig {
+            policy: IpcTransportPolicy::Cnsa2Strict,
+            floor: cnsa2_strict_floor(1),
+            min_policy_seq: 1,
+            pinned_peer_auth_vk: Some(server_kp.verifying_key()),
+            pinned_root_vk: None,
+            client_auth_kp: Some(client_kp),
+            floor_file_path: None,
+        };
+        let (mut server_stream, client_stream) = tokio::io::duplex(2 * 1024 * 1024);
+        tokio::spawn(async move {
+            // Drain ClientHello line first, then send >1 MiB ServerHello line.
+            let mut srv_reader = IncrementalLineReader::new(MAX_IPC_HANDSHAKE_LINE_BYTES);
+            let _ = srv_reader.read_next_line(&mut server_stream).await;
+            let mut huge = Vec::with_capacity(MAX_IPC_HANDSHAKE_LINE_BYTES + 16);
+            huge.extend_from_slice(b"{\"pad\":\"");
+            huge.resize(MAX_IPC_HANDSHAKE_LINE_BYTES + 1, b'x');
+            huge.extend_from_slice(b"\"}\n");
+            let _ = server_stream.write_all(&huge).await;
+            let _ = server_stream.flush().await;
+        });
+        let payload = json!({ "id": 1, "action": "hostPing" });
+        let serialized = serde_json::to_vec(&payload).unwrap();
+        let err = send_ipc_on_stream(client_stream, &payload, serialized, cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ControllerError::Ipc(ref e)
+                    if e.kind == crate::error::IpcFailureKind::Protocol
+                        && e.message.contains("1048576")
+            ),
+            "expected 1 MiB handshake cap rejection, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regression_check_unix_socket_security_rejects_non_socket_and_loose_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("not-a-socket");
+        std::fs::write(&file, b"").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_unix_socket_security(&file).is_err());
+
+        let sock = tmp.path().join("loose.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(check_unix_socket_security(&sock).is_err());
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(check_unix_socket_security(&sock).is_ok());
     }
 }

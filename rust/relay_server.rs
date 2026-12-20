@@ -1,7 +1,11 @@
 //! Hardened loopback HTTP + WebSocket relay server (fallback when Native Messaging IPC is unavailable).
 
-use crate::chrome_wait::MAX_CHROME_WAIT_MS;
-use crate::constants::{is_allowed_batch_action, is_allowed_batch_cdp_method};
+use crate::chrome_wait::{
+    chrome_wait_ms, chrome_work_ms, DEFAULT_CHROME_WAIT_MS, MAX_CHROME_WAIT_MS,
+};
+use crate::constants::{
+    is_allowed_batch_action, is_allowed_batch_cdp_method, is_disallowed_top_level_cdp_method,
+};
 use crate::discovery::{
     current_iso8601_utc, generate_relay_api_key, normalize_instance_name, remove_discovery,
     validate_relay_api_key, write_discovery, DiscoveryInfo,
@@ -10,13 +14,13 @@ use crate::paths::default_discovery_dir;
 use crate::pqc::primitives::constant_time_equal;
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -24,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -32,11 +36,12 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
-pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = DEFAULT_CHROME_WAIT_MS;
 pub const DEFAULT_MAX_BATCH_ACTIONS: usize = 50;
 const MAX_CONFIGURED_BODY_BYTES: usize = 100 * 1024 * 1024;
 const MAX_REQUEST_TIMEOUT_MS: u64 = MAX_CHROME_WAIT_MS;
 const MAX_CONFIGURED_BATCH_ACTIONS: usize = 1000;
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Relay server configuration mirroring env vars & programmatic options.
 #[derive(Debug, Clone)]
@@ -66,6 +71,11 @@ impl Default for RelayServerConfig {
     }
 }
 
+struct PendingRequest {
+    conn_id: u64,
+    tx: oneshot::Sender<Result<Value, String>>,
+}
+
 struct RelayState {
     http_port: u16,
     ws_port: u16,
@@ -77,10 +87,11 @@ struct RelayState {
     max_batch_actions: usize,
     active_ws: Mutex<Option<ActiveExtensionConn>>,
     ws_conn_seq: AtomicU64,
-    pending_requests: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending_requests: Mutex<HashMap<u64, PendingRequest>>,
     request_id_counter: AtomicU64,
     published_discovery: Mutex<Option<DiscoveryInfo>>,
     closed: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -113,6 +124,7 @@ impl RelayServerHandle {
         if self.state.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        let _ = self.state.shutdown_tx.send(true);
         let disc = {
             self.state
                 .published_discovery
@@ -142,8 +154,8 @@ impl RelayServerHandle {
                 .pending_requests
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err("Server closed".to_string()));
+            for (_, req) in pending.drain() {
+                let _ = req.tx.send(Err("Server closed".to_string()));
             }
         }
         if let Some(h) = self
@@ -365,6 +377,7 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
         None
     };
 
+    let (shutdown_tx, _) = watch::channel(false);
     let state = Arc::new(RelayState {
         http_port: actual_http_port,
         ws_port: actual_ws_port,
@@ -380,6 +393,7 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
         request_id_counter: AtomicU64::new(1),
         published_discovery: Mutex::new(published),
         closed: AtomicBool::new(false),
+        shutdown_tx,
     });
 
     println!("[{instance}] HTTP API  -> http://127.0.0.1:{actual_http_port}");
@@ -394,42 +408,86 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
 
     let ws_state = Arc::clone(&state);
     let ws_task = tokio::spawn(async move {
+        let mut shutdown_rx = ws_state.shutdown_tx.subscribe();
         loop {
-            let Ok((stream, peer_addr)) = ws_listener.accept().await else {
-                break;
-            };
-            if ws_state.closed.load(Ordering::Acquire) {
-                break;
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = ws_listener.accept() => {
+                    let Ok((stream, peer_addr)) = accept_res else {
+                        break;
+                    };
+                    if ws_state.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let st = Arc::clone(&ws_state);
+                    let mut conn_shutdown = ws_state.shutdown_tx.subscribe();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _ = async {
+                                while !*conn_shutdown.borrow() {
+                                    if conn_shutdown.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } => {}
+                            _ = handle_ws_connection(st, stream, peer_addr) => {}
+                        }
+                    });
+                }
             }
-            let st = Arc::clone(&ws_state);
-            tokio::spawn(async move {
-                handle_ws_connection(st, stream, peer_addr).await;
-            });
         }
     });
 
     let http_state = Arc::clone(&state);
     let http_task = tokio::spawn(async move {
+        let mut shutdown_rx = http_state.shutdown_tx.subscribe();
         loop {
-            let Ok((stream, peer_addr)) = http_listener.accept().await else {
-                break;
-            };
-            if http_state.closed.load(Ordering::Acquire) {
-                break;
-            }
-            let st = Arc::clone(&http_state);
-            tokio::spawn(async move {
-                let io = TokioIo::new(stream);
-                let svc = service_fn(move |req| {
-                    let s = Arc::clone(&st);
-                    async move {
-                        Ok::<_, std::convert::Infallible>(
-                            handle_http_request(s, req, peer_addr).await,
-                        )
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
                     }
-                });
-                let _ = http1::Builder::new().serve_connection(io, svc).await;
-            });
+                }
+                accept_res = http_listener.accept() => {
+                    let Ok((stream, peer_addr)) = accept_res else {
+                        break;
+                    };
+                    if http_state.closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let st = Arc::clone(&http_state);
+                    let mut conn_shutdown = http_state.shutdown_tx.subscribe();
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req| {
+                            let s = Arc::clone(&st);
+                            async move {
+                                Ok::<_, std::convert::Infallible>(
+                                    handle_http_request(s, req, peer_addr).await,
+                                )
+                            }
+                        });
+                        let conn = http1::Builder::new()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                            .serve_connection(io, svc);
+                        tokio::select! {
+                            _ = async {
+                                while !*conn_shutdown.borrow() {
+                                    if conn_shutdown.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } => {}
+                            _ = conn => {}
+                        }
+                    });
+                }
+            }
         }
     });
 
@@ -444,7 +502,32 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
     })
 }
 
+fn fail_pending_for_conn(state: &RelayState, conn_id: u64, message: &str) {
+    let mut to_fail = Vec::new();
+    {
+        let mut pending = state
+            .pending_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let stale_ids: Vec<u64> = pending
+            .iter()
+            .filter_map(|(&id, req)| (req.conn_id == conn_id).then_some(id))
+            .collect();
+        for id in stale_ids {
+            if let Some(req) = pending.remove(&id) {
+                to_fail.push(req.tx);
+            }
+        }
+    }
+    for tx in to_fail {
+        let _ = tx.send(Err(message.to_string()));
+    }
+}
+
 async fn handle_ws_connection(state: Arc<RelayState>, stream: TcpStream, peer_addr: SocketAddr) {
+    if state.closed.load(Ordering::Acquire) {
+        return;
+    }
     if !is_loopback_ip(peer_addr.ip()) {
         eprintln!("Rejected non-loopback WebSocket connection from {peer_addr}");
         return;
@@ -509,6 +592,9 @@ async fn handle_ws_connection(state: Arc<RelayState>, stream: TcpStream, peer_ad
         return;
     }
 
+    if state.closed.load(Ordering::Acquire) {
+        return;
+    }
     println!("Chrome extension connected!");
     let (mut sink, mut ws_stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
@@ -516,12 +602,20 @@ async fn handle_ws_connection(state: Arc<RelayState>, stream: TcpStream, peer_ad
 
     let prev = {
         let mut active = state.active_ws.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed.load(Ordering::Acquire) {
+            return;
+        }
         active.replace(ActiveExtensionConn {
             conn_id,
             tx: tx.clone(),
         })
     };
     if let Some(old) = prev {
+        fail_pending_for_conn(
+            &state,
+            old.conn_id,
+            "Extension disconnected: replaced by a newer connection",
+        );
         let _ = old.tx.send(WsMessage::Close(Some(CloseFrame {
             code: CloseCode::Normal,
             reason: "Replaced by a newer extension connection".into(),
@@ -546,7 +640,13 @@ async fn handle_ws_connection(state: Arc<RelayState>, stream: TcpStream, peer_ad
         };
         let text = match msg {
             WsMessage::Text(t) => t.to_string(),
-            WsMessage::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+            WsMessage::Binary(b) => match String::from_utf8(b.to_vec()) {
+                Ok(s) => s,
+                Err(_) => {
+                    eprintln!("Rejected invalid UTF-8 binary WebSocket frame from extension");
+                    continue;
+                }
+            },
             WsMessage::Ping(p) => {
                 let _ = tx.send(WsMessage::Pong(p));
                 continue;
@@ -563,21 +663,16 @@ async fn handle_ws_connection(state: Arc<RelayState>, stream: TcpStream, peer_ad
             continue;
         };
         if let Some(id) = obj.get("id").and_then(Value::as_u64) {
-            let is_active = state
-                .active_ws
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .is_some_and(|c| c.conn_id == conn_id);
-            if !is_active {
-                continue;
-            }
             let tx_waiter = {
-                state
+                let mut pending = state
                     .pending_requests
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id)
+                    .unwrap_or_else(|e| e.into_inner());
+                if pending.get(&id).is_some_and(|req| req.conn_id == conn_id) {
+                    pending.remove(&id).map(|req| req.tx)
+                } else {
+                    None
+                }
             };
             if let Some(waiter) = tx_waiter {
                 if let Some(err) = obj.get("error").filter(|v| {
@@ -600,24 +695,13 @@ async fn handle_ws_connection(state: Arc<RelayState>, stream: TcpStream, peer_ad
         }
     }
 
-    let is_still_active = {
+    {
         let mut active = state.active_ws.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|c| c.conn_id == conn_id) {
             *active = None;
-            true
-        } else {
-            false
-        }
-    };
-    if is_still_active {
-        let mut pending = state
-            .pending_requests
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for (_, waiter) in pending.drain() {
-            let _ = waiter.send(Err("Extension disconnected".to_string()));
         }
     }
+    fail_pending_for_conn(&state, conn_id, "Extension disconnected");
     write_task.abort();
 }
 
@@ -626,6 +710,12 @@ async fn handle_http_request(
     req: Request<Incoming>,
     peer_addr: SocketAddr,
 ) -> Response<http_body_util::Full<Bytes>> {
+    if state.closed.load(Ordering::Acquire) {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "success": false, "error": "Server closed" }),
+        );
+    }
     if !is_loopback_ip(peer_addr.ip()) {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -693,10 +783,16 @@ async fn handle_http_request(
     let limited = Limited::new(req.into_body(), state.max_body_bytes);
     let body_bytes = match limited.collect().await {
         Ok(c) => c.to_bytes(),
-        Err(_) => {
+        Err(err) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "success": false, "error": format!("Request body exceeds {} bytes", state.max_body_bytes) }),
+                );
+            }
             return json_response(
                 StatusCode::BAD_REQUEST,
-                &json!({ "success": false, "error": format!("Request body exceeds {} bytes", state.max_body_bytes) }),
+                &json!({ "success": false, "error": "Failed reading request body" }),
             );
         }
     };
@@ -763,7 +859,11 @@ async fn handle_http_request(
         Ok(None) => {}
     }
 
-    let Some(action) = command.get("action").and_then(Value::as_str) else {
+    let Some(action) = command
+        .get("action")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
         return json_response(
             StatusCode::BAD_REQUEST,
             &json!({ "success": false, "error": "Missing action in payload" }),
@@ -778,6 +878,25 @@ async fn handle_http_request(
     let mut params = command.clone();
     params.remove("action");
     let cleaned = crate::guarded::strip_internal_sensitive_params(&params);
+    if action == "sendCommand" {
+        let Some(method) = cleaned
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "success": false, "error": "sendCommand requires a non-empty string method" }),
+            );
+        };
+        if is_disallowed_top_level_cdp_method(method) {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                &json!({ "success": false, "error": format!("CDP method \"{method}\" is blocked over the HTTP relay") }),
+            );
+        }
+    }
     match send_to_extension(&state, action, &cleaned).await {
         Ok(result) => json_response(
             StatusCode::OK,
@@ -799,30 +918,23 @@ async fn send_to_extension(
     action: &str,
     params: &Map<String, Value>,
 ) -> Result<Value, String> {
-    let tx_ws = {
+    let (conn_id, tx_ws) = {
         state
             .active_ws
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|c| c.tx.clone())
+            .map(|c| (c.conn_id, c.tx.clone()))
     }
     .ok_or_else(|| "No Chrome extension is currently connected.".to_string())?;
 
-    let timeout_ms = if let Some(explicit) = params.get("requestTimeoutMs") {
-        let valid = crate::chrome_wait::json_safe_u64(explicit)
-            .filter(|&n| (1..=MAX_REQUEST_TIMEOUT_MS).contains(&n));
-        valid.ok_or_else(|| {
-            format!("Request timeout must be an integer from 1 to {MAX_REQUEST_TIMEOUT_MS}")
-        })?
-    } else if action == "getConsoleLogs" {
-        crate::chrome_wait::chrome_wait_ms(action, params)?
-    } else if let Some(v) = params.get("timeoutMs") {
-        let valid = crate::chrome_wait::json_safe_u64(v)
-            .filter(|&n| (1..=MAX_REQUEST_TIMEOUT_MS).contains(&n));
-        valid.ok_or_else(|| {
-            format!("Request timeout must be an integer from 1 to {MAX_REQUEST_TIMEOUT_MS}")
-        })?
+    let has_explicit_wait = params.get("requestTimeoutMs").is_some_and(|v| !v.is_null())
+        || (action != "getConsoleLogs" && params.contains_key("timeoutMs"));
+    let timeout_ms = if has_explicit_wait
+        || action == "getConsoleLogs"
+        || chrome_work_ms(action, params) > 0.0
+    {
+        chrome_wait_ms(action, params)?
     } else {
         state.default_timeout_ms
     };
@@ -839,7 +951,13 @@ async fn send_to_extension(
             .pending_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, wait_tx);
+            .insert(
+                id,
+                PendingRequest {
+                    conn_id,
+                    tx: wait_tx,
+                },
+            );
     }
 
     if tx_ws.send(WsMessage::Text(encoded.into())).is_err() {

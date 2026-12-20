@@ -2,7 +2,7 @@
 
 **Effective Date:** July 28, 2026
 
-Chrome Controller is a open-source browser extension designed to facilitate local communication between Google Chrome and local AI coding tools via Chrome Native Messaging.
+Chrome Controller is an open-source browser extension designed to facilitate local communication between Google Chrome and local AI coding tools via Chrome Native Messaging.
 
 ## Data Collection and Privacy Guarantees
 
@@ -12,4 +12,4 @@ Chrome Controller is a open-source browser extension designed to facilitate loca
 
 ## Contact
 
-For questions regarding this privacy policy, please contact the publisher at `dst.works@gmail.com` or open an issue on [GitHub](https://github.com/dst0/chrome-controller).
+For questions regarding this privacy policy, please contact the publisher at `dst.works@gmail.com` or open an issue on [GitHub](https://github.com/destinationworks/chrome-controller).

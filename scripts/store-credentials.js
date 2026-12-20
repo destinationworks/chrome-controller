@@ -20,6 +20,13 @@ function failure(action, account, result) {
 }
 
 // `file` names a keychain other than the login keychain's search list; tests pass a temporary one.
+/**
+ * @param {{
+ *   run?: (command: string, args: ReadonlyArray<string>, options: { input?: string; encoding: 'utf8' }) => { status: number | null; stdout: string; error?: NodeJS.ErrnoException };
+ *   service?: string;
+ *   file?: string;
+ * }} [options]
+ */
 export function keychain({ run = spawnSync, service = KEYCHAIN_SERVICE, file } = {}) {
   if (file !== undefined && !/^\/[\w./-]+$/.test(file)) throw new Error(`Keychain file "${file}" must be an absolute path without spaces`);
   const where = file === undefined ? [] : [file];

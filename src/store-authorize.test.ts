@@ -15,13 +15,13 @@ import { authorize, AUTH_URL, SCOPE } from '../scripts/store-oauth.js';
 const CLIENT = { clientId: '123-abc.apps.googleusercontent.com', clientSecret: 'GOCSPX-synthetic_secret' };
 const REFRESH = '1//0synthetic-refresh_token';
 
-type Run = { command: string; args: string[]; input?: string };
+type Run = { command: string; args: readonly string[]; input?: string };
 
 // A fake `security` that keeps items in memory and records every invocation.
 function fakeSecurity({ status = {} as Record<string, number>, keepsWrites = true, missing = false } = {}) {
   const items = new Map<string, string>();
   const runs: Run[] = [];
-  const run = (command: string, args: string[], options: { input?: string }) => {
+  const run = (command: string, args: readonly string[], options: { input?: string }) => {
     runs.push({ command, args, input: options.input });
     if (missing) return { status: null, error: Object.assign(new Error('spawn security ENOENT'), { code: 'ENOENT' }), stdout: '' };
     if (args[0] === '-i') {

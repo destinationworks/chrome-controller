@@ -77,19 +77,24 @@ fn routed_budget_and_ipc_client_timeout_include_routing_probe_wait() {
 }
 
 #[test]
-fn host_ping_uses_fixed_host_local_budget() {
-    assert_eq!(
-        peer_forward_timeout_ms("hostPing", &Map::new()),
-        HOST_LOCAL_WAIT_MS
-    );
-    assert_eq!(
-        routed_request_budget_ms("hostPing", &Map::new()),
-        HOST_LOCAL_WAIT_MS
-    );
-    assert_eq!(
-        ipc_client_timeout_ms("hostPing", &Map::new()),
-        HOST_LOCAL_WAIT_MS
-    );
+fn host_ping_and_host_status_use_fixed_host_local_budget() {
+    for action in ["hostPing", "hostStatus"] {
+        assert_eq!(
+            peer_forward_timeout_ms(action, &Map::new()),
+            HOST_LOCAL_WAIT_MS,
+            "peer_forward_timeout_ms for {action}"
+        );
+        assert_eq!(
+            routed_request_budget_ms(action, &Map::new()),
+            HOST_LOCAL_WAIT_MS,
+            "routed_request_budget_ms for {action}"
+        );
+        assert_eq!(
+            ipc_client_timeout_ms(action, &Map::new()),
+            HOST_LOCAL_WAIT_MS,
+            "ipc_client_timeout_ms for {action}"
+        );
+    }
     assert_eq!(HOST_LOCAL_WAIT_MS, 3_000);
 }
 
@@ -127,12 +132,20 @@ fn explicit_waits_and_float_safe_integers_match_js_semantics() {
 
 #[test]
 fn excessive_work_actions_fail_closed_when_minimum_exceeds_max() {
+    // Batch of 3 valid 50s/1fps captures: least = 3 * 49_000 = 147_000 >= 120_000.
     let err = chrome_wait_ms(
-        "captureVideo",
-        &map_from(json!({ "duration": 150, "fps": 1 })),
+        "batch",
+        &map_from(json!({
+            "mode": "sequential",
+            "actions": [
+                { "action": "captureVideo", "duration": 50, "fps": 1 },
+                { "action": "captureVideo", "duration": 50, "fps": 1 },
+                { "action": "captureVideo", "duration": 50, "fps": 1 }
+            ]
+        })),
     )
     .unwrap_err();
-    assert!(err.contains("beyond the 120000ms limit"));
+    assert!(err.contains("beyond the 120000ms limit"), "{err}");
 
     let typing_err = chrome_wait_ms(
         "sendCommand",
@@ -292,8 +305,8 @@ fn typing_delay_jitter_clamping_and_unicode_scalar_counting() {
 
 #[test]
 fn max_chrome_wait_clamping_preserves_budget_ordering() {
-    // least = (110 - 1) * 1000 = 109_000 (< 120_000), worst = 220_000 -> clamped to 120_000.
-    let params = map_from(json!({ "duration": 110, "fps": 1 }));
+    // 60s at 5fps = 300 frames (at cap): least = 299 * 200 = 59_800 (< 120_000), worst = 360_000 -> clamped to 120_000.
+    let params = map_from(json!({ "duration": 60, "fps": 5 }));
     let cw = chrome_wait_ms("captureVideo", &params).unwrap();
     assert_eq!(cw, MAX_CHROME_WAIT_MS);
     let pf = peer_forward_timeout_ms("captureVideo", &params);
@@ -395,4 +408,133 @@ fn fits_remaining_budget_admits_only_requests_whose_longest_wait_fits() {
         longest_wait_ms("clickSelector", &click, true),
         Some(forwarded)
     );
+}
+
+#[test]
+fn explicit_wait_still_rejects_excessive_or_insufficient_least_ms() {
+    // Batch of 3 valid 50s/1fps captures exceeds 120s even with an explicit short requestTimeoutMs.
+    let over_max = chrome_wait_ms(
+        "batch",
+        &map_from(json!({
+            "mode": "sequential",
+            "requestTimeoutMs": 5_000,
+            "actions": [
+                { "action": "captureVideo", "duration": 50, "fps": 1 },
+                { "action": "captureVideo", "duration": 50, "fps": 1 },
+                { "action": "captureVideo", "duration": 50, "fps": 1 }
+            ]
+        })),
+    )
+    .unwrap_err();
+    assert!(over_max.contains("beyond the 120000ms limit"), "{over_max}");
+
+    // duration=10, fps=5 -> 50 frames, interval=200ms -> least_ms = 49 * 200 = 9800ms.
+    let too_short = chrome_wait_ms(
+        "captureVideo",
+        &map_from(json!({ "duration": 10, "fps": 5, "requestTimeoutMs": 500 })),
+    )
+    .unwrap_err();
+    assert!(too_short.contains("9800ms"), "{too_short}");
+
+    assert_eq!(
+        chrome_wait_ms(
+            "captureVideo",
+            &map_from(json!({ "duration": 10, "fps": 5, "requestTimeoutMs": 12_000 })),
+        )
+        .unwrap(),
+        12_000
+    );
+
+    let batch_over = chrome_wait_ms(
+        "batch",
+        &map_from(json!({
+            "mode": "sequential",
+            "requestTimeoutMs": 5_000,
+            "actions": [
+                { "action": "captureVideo", "duration": 150, "fps": 1 }
+            ]
+        })),
+    )
+    .unwrap_err();
+    assert!(batch_over.contains("Invalid duration"), "{batch_over}");
+}
+
+#[test]
+fn capture_video_caps_match_extension_worker() {
+    assert_eq!(MAX_VIDEO_FPS, 30.0);
+    assert_eq!(MAX_VIDEO_DURATION_S, 60.0);
+    assert_eq!(MAX_VIDEO_FRAMES, 300.0);
+
+    for (params, expected_substr) in [
+        (json!({ "fps": 0, "duration": 1 }), "Invalid fps"),
+        (json!({ "fps": -1, "duration": 1 }), "Invalid fps"),
+        (json!({ "fps": 31, "duration": 1 }), "Invalid fps"),
+        (json!({ "fps": 10_000, "duration": 1 }), "Invalid fps"),
+        (json!({ "fps": 5, "duration": 0 }), "Invalid duration"),
+        (json!({ "fps": 5, "duration": -2 }), "Invalid duration"),
+        (json!({ "fps": 1, "duration": 61 }), "Invalid duration"),
+        (json!({ "fps": 1, "duration": 110 }), "Invalid duration"),
+        (json!({ "fps": 1, "duration": 150 }), "Invalid duration"),
+        (json!({ "fps": 20, "duration": 20 }), "frame count"),
+        (json!({ "fps": 30, "duration": 11 }), "frame count"),
+    ] {
+        let err = chrome_wait_ms("captureVideo", &map_from(params.clone())).unwrap_err();
+        assert!(
+            err.contains(expected_substr),
+            "expected {expected_substr:?} for {params}, got: {err}"
+        );
+        assert!(
+            with_chrome_wait("captureVideo", &map_from(params.clone())).is_err(),
+            "with_chrome_wait must reject {params}"
+        );
+    }
+
+    // Exact boundary values succeed.
+    assert!(chrome_wait_ms(
+        "captureVideo",
+        &map_from(json!({ "fps": 30, "duration": 10 }))
+    )
+    .is_ok());
+    assert!(chrome_wait_ms(
+        "captureVideo",
+        &map_from(json!({ "fps": 5, "duration": 60 }))
+    )
+    .is_ok());
+    assert!(chrome_wait_ms(
+        "captureVideo",
+        &map_from(json!({ "fps": null, "duration": null }))
+    )
+    .is_ok());
+}
+
+#[test]
+fn js_to_number_parses_hex_bin_oct_and_rejects_non_js_literals() {
+    // 0x10 = 16 fps, 0b10 = 2s -> 32 frames, interval = round(62.5) = 63ms.
+    assert_eq!(
+        chrome_work_ms(
+            "captureVideo",
+            &map_from(json!({ "fps": "0x10", "duration": "0b10" })),
+        ),
+        32.0 * (63.0 + FRAME_CAPTURE_ALLOWANCE_MS)
+    );
+    // 0o10 = 8 fps, 0X1 = 1s -> 8 frames, interval = 125ms.
+    assert_eq!(
+        chrome_work_ms(
+            "captureVideo",
+            &map_from(json!({ "fps": "0o10", "duration": "0X1" })),
+        ),
+        8.0 * (125.0 + FRAME_CAPTURE_ALLOWANCE_MS)
+    );
+    // Signed/empty radix prefixes and Rust-only float strings coerce to NaN and fail closed (matching background.js Number()).
+    for bad in [
+        json!({ "fps": "-0x10", "duration": "0x" }),
+        json!({ "fps": "inf", "duration": "infinity" }),
+        json!({ "fps": "Infinity", "duration": 1 }),
+        json!({ "fps": "", "duration": 1 }),
+    ] {
+        assert!(
+            chrome_wait_ms("captureVideo", &map_from(bad.clone())).is_err(),
+            "expected captureVideo to reject {bad}"
+        );
+    }
 }

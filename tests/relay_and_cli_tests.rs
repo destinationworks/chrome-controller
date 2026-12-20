@@ -798,6 +798,21 @@ async fn relay_replaces_stale_ws_client_with_close_1000_and_handles_port_conflic
     .await
     .unwrap();
     assert_eq!(st_batch_sensitive, StatusCode::FORBIDDEN);
+    let (st_batch_guard, _) = send_relay_http_request(
+        &cfg,
+        &json!({
+            "action": "batch",
+            "mode": "sequential",
+            "actions": [{
+                "action": "queryTabs",
+                "guardValue": "leak"
+            }]
+        }),
+        2000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_batch_guard, StatusCode::FORBIDDEN);
     let (st_ok_batch, _) = send_relay_http_request(
         &cfg,
         &json!({
@@ -806,7 +821,6 @@ async fn relay_replaces_stale_ws_client_with_close_1000_and_handles_port_conflic
             "actions": [{
                 "action": "queryTabs",
                 "sensitive": false,
-                "guardValue": "leak",
                 "guardTtlSeconds": 10
             }]
         }),
@@ -823,4 +837,508 @@ async fn relay_replaces_stale_ws_client_with_close_1000_and_handles_port_conflic
     ext3.abort();
 
     server.close();
+}
+
+#[test]
+fn compiled_binary_mcp_and_relay_help() {
+    let bin = env!("CARGO_BIN_EXE_chrome-controller");
+    for sub in ["mcp", "relay", "server"] {
+        let out = Command::new(bin).args([sub, "--help"]).output().unwrap();
+        assert!(out.status.success(), "{sub} --help exited {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Usage:"),
+            "{sub} --help missing Usage: {stdout}"
+        );
+        let short = Command::new(bin).args([sub, "-h"]).output().unwrap();
+        assert!(short.status.success(), "{sub} -h exited {:?}", short.status);
+    }
+}
+
+#[tokio::test]
+async fn relay_server_replaces_ws_fails_only_old_pending_and_ignores_stale_reply() {
+    let server = start_relay_server(RelayServerConfig {
+        ws_port: 0,
+        http_port: 0,
+        api_key: Some(TEST_API_KEY.to_string()),
+        write_discovery_file: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let make_req = || {
+        let mut r = format!("ws://127.0.0.1:{}/?key={TEST_API_KEY}", server.ws_port)
+            .into_client_request()
+            .unwrap();
+        r.headers_mut().insert(
+            "Origin",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+                .parse()
+                .unwrap(),
+        );
+        r
+    };
+
+    let s1 = TcpStream::connect(("127.0.0.1", server.ws_port))
+        .await
+        .unwrap();
+    let (mut ws1, _) = tokio_tungstenite::client_async(make_req(), s1)
+        .await
+        .unwrap();
+    wait_for_extension_ready(&server).await;
+
+    let cfg = RelayClientConfig {
+        base_url: format!("http://127.0.0.1:{}", server.http_port),
+        http_port: server.http_port,
+        api_key: TEST_API_KEY.to_string(),
+    };
+
+    let cfg_a = cfg.clone();
+    let req_a = tokio::spawn(async move {
+        send_relay_http_request(
+            &cfg_a,
+            &json!({ "action": "queryTabs", "requestTimeoutMs": 10_000 }),
+            12_000,
+        )
+        .await
+        .unwrap()
+    });
+
+    let msg_a_txt = match tokio::time::timeout(Duration::from_secs(2), ws1.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => t,
+        other => panic!("expected text frame on ws1, got {other:?}"),
+    };
+    let msg_a: Value = serde_json::from_str(&msg_a_txt).unwrap();
+    let id_a = msg_a["id"].as_u64().unwrap();
+
+    // Connect ws2 while ws1 stays open -> req_a MUST fail immediately without waiting 10s!
+    let s2 = TcpStream::connect(("127.0.0.1", server.ws_port))
+        .await
+        .unwrap();
+    let (mut ws2, _) = tokio_tungstenite::client_async(make_req(), s2)
+        .await
+        .unwrap();
+
+    let replace_start = std::time::Instant::now();
+    let (st_a, body_a) = tokio::time::timeout(Duration::from_secs(2), req_a)
+        .await
+        .expect("old WS request must fail immediately when replaced")
+        .unwrap();
+    assert_eq!(st_a, StatusCode::BAD_REQUEST);
+    assert!(
+        body_a["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase()
+            .contains("disconnected"),
+        "unexpected error for replaced WS request: {body_a:?}"
+    );
+    assert!(replace_start.elapsed() < Duration::from_secs(2));
+
+    // Send req_b on ws2; spoofed reply from ws1 with id_b must be ignored, ws2 reply wins.
+    let cfg_b = cfg.clone();
+    let req_b = tokio::spawn(async move {
+        send_relay_http_request(&cfg_b, &json!({ "action": "queryTabs" }), 4_000)
+            .await
+            .unwrap()
+    });
+    let msg_b_txt = match tokio::time::timeout(Duration::from_secs(2), ws2.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
+        WsMessage::Text(t) => t,
+        other => panic!("expected text frame on ws2, got {other:?}"),
+    };
+    let msg_b: Value = serde_json::from_str(&msg_b_txt).unwrap();
+    let id_b = msg_b["id"].as_u64().unwrap();
+    assert_ne!(id_a, id_b);
+
+    let _ = ws1
+        .send(WsMessage::Text(
+            json!({ "id": id_b, "result": { "from": "stale-ws1" } })
+                .to_string()
+                .into(),
+        ))
+        .await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    ws2.send(WsMessage::Text(
+        json!({ "id": id_b, "result": { "from": "active-ws2" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let (st_b, body_b) = req_b.await.unwrap();
+    assert_eq!(st_b, StatusCode::OK);
+    assert_eq!(body_b["result"]["from"], json!("active-ws2"));
+
+    server.close();
+}
+
+#[tokio::test]
+async fn relay_server_rejects_empty_action_disallowed_cdp_over_cap_typing_and_invalid_utf8_binary()
+{
+    use chrome_controller::chrome_wait::DEFAULT_CHROME_WAIT_MS;
+    use chrome_controller::relay_server::DEFAULT_TIMEOUT_MS;
+
+    assert_eq!(DEFAULT_TIMEOUT_MS, DEFAULT_CHROME_WAIT_MS);
+
+    let server = start_relay_server(RelayServerConfig {
+        ws_port: 0,
+        http_port: 0,
+        api_key: Some(TEST_API_KEY.to_string()),
+        write_discovery_file: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let mut ws_req = format!("ws://127.0.0.1:{}/?key={TEST_API_KEY}", server.ws_port)
+        .into_client_request()
+        .unwrap();
+    ws_req.headers_mut().insert(
+        "Origin",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+            .parse()
+            .unwrap(),
+    );
+    let stream = TcpStream::connect(("127.0.0.1", server.ws_port))
+        .await
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::client_async(ws_req, stream)
+        .await
+        .unwrap();
+    wait_for_extension_ready(&server).await;
+
+    let ext_task = tokio::spawn(async move {
+        while let Some(Ok(WsMessage::Text(txt))) = ws.next().await {
+            let msg: Value = serde_json::from_str(&txt).unwrap();
+            if msg["action"] == "sendCommand" && msg["method"] == "Input.insertText" {
+                // Inject an invalid UTF-8 binary frame before replying validly!
+                ws.send(WsMessage::Binary(vec![0xff, 0xfe, 0xfd].into()))
+                    .await
+                    .unwrap();
+            }
+            ws.send(WsMessage::Text(
+                json!({ "id": msg["id"], "result": { "ok": true } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        }
+    });
+
+    let cfg = RelayClientConfig {
+        base_url: format!("http://127.0.0.1:{}", server.http_port),
+        http_port: server.http_port,
+        api_key: TEST_API_KEY.to_string(),
+    };
+
+    let (st_empty, _) = send_relay_http_request(&cfg, &json!({ "action": "" }), 2000)
+        .await
+        .unwrap();
+    assert_eq!(st_empty, StatusCode::BAD_REQUEST);
+
+    for blocked in [
+        "Network.getCookies",
+        " Network.getCookies ",
+        "Browser.close",
+        "DOM.setFileInputFiles",
+    ] {
+        let (st_cdp, _) = send_relay_http_request(
+            &cfg,
+            &json!({ "action": "sendCommand", "tabId": 1, "method": blocked }),
+            2000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_cdp, StatusCode::FORBIDDEN, "must block CDP {blocked:?}");
+    }
+
+    let (st_ws_method, _) = send_relay_http_request(
+        &cfg,
+        &json!({ "action": "sendCommand", "tabId": 1, "method": "   " }),
+        2000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_ws_method, StatusCode::BAD_REQUEST);
+
+    // Over-cap animated typing is rejected cleanly before hitting Chrome via chrome_wait_ms
+    let (st_typing, body_typing) = send_relay_http_request(
+        &cfg,
+        &json!({
+            "action": "sendCommand",
+            "tabId": 1,
+            "method": "Input.insertText",
+            "commandParams": { "text": "x".repeat(5000), "animateTyping": true }
+        }),
+        2000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_typing, StatusCode::BAD_REQUEST);
+    assert!(
+        body_typing["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("120000"),
+        "expected chrome_wait_ms over-cap error, got {body_typing:?}"
+    );
+
+    // Valid short animated typing survives preceding invalid UTF-8 binary frame
+    let (st_ok, _) = send_relay_http_request(
+        &cfg,
+        &json!({
+            "action": "sendCommand",
+            "tabId": 1,
+            "method": "Input.insertText",
+            "commandParams": { "text": "hi", "animateTyping": true }
+        }),
+        2000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_ok, StatusCode::OK);
+
+    ext_task.abort();
+    server.close();
+}
+
+#[tokio::test]
+async fn relay_client_url_validation_discovery_matching_and_limited_response() {
+    use chrome_controller::discovery::{current_iso8601_utc, write_discovery, DiscoveryInfo};
+    use chrome_controller::relay_client::{
+        resolve_mcp_relay_config, resolve_pi_relay_config, MAX_RELAY_RESPONSE_BYTES,
+    };
+
+    for bad_url in [
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:8898/extra",
+        "http://127.0.0.1:8898/?q=1",
+        "http://127.0.0.1:8898/#frag",
+        "http://127.0.0.1:8898/?",
+        "http://127.0.0.1:8898/#",
+    ] {
+        assert!(
+            validate_loopback_relay_url(bad_url).is_err(),
+            "must reject {bad_url}"
+        );
+    }
+
+    const {
+        assert!(MAX_RELAY_RESPONSE_BYTES >= 16 * 1024 * 1024);
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let _cli_lock = CLI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = CliEnvReset::set(&[
+        ("HOME", Some(tmp.path().to_str().unwrap())),
+        ("CHROME_CONTROLLER_INSTANCE", Some("harmony-test")),
+        ("CHROME_CONTROLLER_URL", None),
+        ("CHROME_CONTROLLER_API_KEY", None),
+        ("HTTP_PORT", None),
+        ("API_KEY", None),
+    ]);
+    let disc_key = "d".repeat(48);
+    write_discovery(
+        "harmony-test",
+        DiscoveryInfo {
+            http_port: 19123,
+            ws_port: 19124,
+            api_key: disc_key.clone(),
+            pid: std::process::id(),
+            started_at: current_iso8601_utc(),
+        },
+    )
+    .unwrap();
+
+    // localhost and [::1] match discovery by loopback port
+    for url in ["http://localhost:19123", "http://[::1]:19123"] {
+        let _u = CliEnvReset::set(&[("CHROME_CONTROLLER_URL", Some(url))]);
+        let mcp_cfg = resolve_mcp_relay_config().unwrap();
+        let pi_cfg = resolve_pi_relay_config().unwrap();
+        assert_eq!(mcp_cfg, pi_cfg);
+        assert_eq!(mcp_cfg.http_port, 19123);
+        assert_eq!(mcp_cfg.api_key, disc_key);
+    }
+
+    // API key alone falls back to discovery.http_port (not hardcoded 8898)
+    let explicit_key = "e".repeat(48);
+    {
+        let _k = CliEnvReset::set(&[("CHROME_CONTROLLER_API_KEY", Some(&explicit_key))]);
+        let mcp_cfg = resolve_mcp_relay_config().unwrap();
+        let pi_cfg = resolve_pi_relay_config().unwrap();
+        assert_eq!(mcp_cfg, pi_cfg);
+        assert_eq!(mcp_cfg.http_port, 19123);
+        assert_eq!(mcp_cfg.api_key, explicit_key);
+    }
+
+    // Invalid HTTP_PORT is rejected cleanly via parse_relay_port
+    {
+        let _p = CliEnvReset::set(&[("HTTP_PORT", Some("0"))]);
+        assert!(resolve_mcp_relay_config().is_err());
+        assert!(resolve_pi_relay_config().is_err());
+    }
+    {
+        let _p = CliEnvReset::set(&[("HTTP_PORT", Some("99999"))]);
+        assert!(resolve_mcp_relay_config().is_err());
+        assert!(resolve_pi_relay_config().is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn discovery_rejects_symlinks_and_protects_target_permissions() {
+    use chrome_controller::discovery::{
+        current_iso8601_utc, read_discovery_in, write_discovery_in, DiscoveryInfo,
+    };
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = TempDir::new().unwrap();
+    let real_dir = tmp.path().join("real");
+    std::fs::create_dir(&real_dir).unwrap();
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let link_dir = tmp.path().join("link");
+    symlink(&real_dir, &link_dir).unwrap();
+
+    let info = DiscoveryInfo {
+        http_port: 8898,
+        ws_port: 8899,
+        api_key: "a".repeat(48),
+        pid: std::process::id(),
+        started_at: current_iso8601_utc(),
+    };
+    assert!(write_discovery_in(&link_dir, "test", info.clone()).is_err());
+    assert_eq!(
+        std::fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "symlink target directory permissions must remain untouched"
+    );
+
+    // Real dir with loose perms is tightened via fchmod
+    write_discovery_in(&real_dir, "test", info.clone()).unwrap();
+    assert_eq!(
+        std::fs::metadata(&real_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(read_discovery_in(&real_dir, "test"), Some(info));
+
+    // Symlinked discovery file is rejected
+    let secret_file = tmp.path().join("secret.json");
+    std::fs::write(&secret_file, "{}").unwrap();
+    std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let sym_disc = real_dir.join("sym.json");
+    symlink(&secret_file, &sym_disc).unwrap();
+    assert!(read_discovery_in(&real_dir, "sym").is_none());
+}
+
+#[tokio::test]
+async fn relay_server_header_read_timeout_and_body_io_error_distinction() {
+    let server = start_relay_server(RelayServerConfig {
+        ws_port: 0,
+        http_port: 0,
+        api_key: Some(TEST_API_KEY.to_string()),
+        write_discovery_file: false,
+        max_body_bytes: Some(1024),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Truncated body (Content-Length 100, only 5 bytes sent then FIN) must NOT claim "exceeds 1024 bytes".
+    let mut trunc = TcpStream::connect(("127.0.0.1", server.http_port))
+        .await
+        .unwrap();
+    trunc
+        .write_all(
+            format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: {TEST_API_KEY}\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{{abc"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    trunc.shutdown().await.unwrap();
+    let mut buf = Vec::new();
+    trunc.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        text.contains("400"),
+        "expected 400 on truncated body, got: {text}"
+    );
+    assert!(
+        !text.contains("exceeds 1024 bytes"),
+        "body I/O error must not be misreported as LengthLimitError: {text}"
+    );
+
+    // Keep an idle HTTP connection and a slow-header connection open, then verify close() returns promptly.
+    let mut slow = TcpStream::connect(("127.0.0.1", server.http_port))
+        .await
+        .unwrap();
+    slow.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .await
+        .unwrap();
+    server.close();
+    let mut slow_buf = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut slow_buf)).await;
+    assert!(
+        res.is_ok(),
+        "close() must terminate open slow HTTP connections"
+    );
+}
+
+#[tokio::test]
+async fn relay_client_rejects_oversized_response_body() {
+    use chrome_controller::relay_client::MAX_RELAY_RESPONSE_BYTES;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = s.read(&mut req_buf).await;
+            let total = MAX_RELAY_RESPONSE_BYTES + 128;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            if s.write_all(hdr.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent < total {
+                let n = (total - sent).min(chunk.len());
+                if s.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                sent += n;
+            }
+        }
+    });
+
+    let cfg = RelayClientConfig {
+        base_url: format!("http://127.0.0.1:{port}"),
+        http_port: port,
+        api_key: TEST_API_KEY.to_string(),
+    };
+    let err = send_relay_http_request(&cfg, &json!({ "action": "queryTabs" }), 10_000)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("size")
+            || err.to_string().to_lowercase().contains("limit"),
+        "expected response size limit error, got: {err}"
+    );
+    srv.abort();
 }

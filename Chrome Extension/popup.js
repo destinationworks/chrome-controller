@@ -1,6 +1,6 @@
 document.addEventListener('DOMContentLoaded', () => {
   const extId = chrome.runtime.id || 'gocbenlgkgeaiifofilndbnaeigpplca';
-  const installCmd = `npm run install-host ${extId}`;
+  const installCmd = `npm run reinstall -- --extension-id ${extId}`;
 
   const statusBadge = document.getElementById('status-badge');
   const statusText = document.getElementById('status-text');
@@ -39,7 +39,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnGithub) {
     btnGithub.addEventListener('click', (e) => {
       e.preventDefault();
-      chrome.tabs.create({ url: 'https://github.com/dst0/chrome-controller' });
+      chrome.tabs.create({ url: 'https://github.com/destinationworks/chrome-controller' });
     });
   }
 
@@ -62,12 +62,19 @@ document.addEventListener('DOMContentLoaded', () => {
           return;
         }
 
-        if (res.nativeConnected) {
+        const nativeState = res.nativeState || (res.nativeConnected ? 'connected' : 'disconnected');
+        if (nativeState === 'connected') {
           if (statusBadge) {
             statusBadge.className = 'badge badge-connected';
             statusBadge.textContent = 'Connected (Native)';
           }
           if (statusText) statusText.textContent = 'Native Messaging Host Active';
+        } else if (nativeState === 'connecting') {
+          if (statusBadge) {
+            statusBadge.className = 'badge badge-checking';
+            statusBadge.textContent = 'Connecting...';
+          }
+          if (statusText) statusText.textContent = 'Waiting for Native Messaging Host handshake...';
         } else if (res.wsConnected) {
           if (statusBadge) {
             statusBadge.className = 'badge badge-connected';
@@ -82,7 +89,7 @@ document.addEventListener('DOMContentLoaded', () => {
           if (statusText) statusText.textContent = 'Run host install command below';
         }
       });
-    } catch (e) {
+    } catch {
       if (statusBadge) {
         statusBadge.className = 'badge badge-disconnected';
         statusBadge.textContent = 'Disconnected';

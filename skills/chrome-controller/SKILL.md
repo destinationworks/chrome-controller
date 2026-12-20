@@ -18,14 +18,13 @@ Use this skill when the user asks you to control Chrome, inspect browser tabs, c
 
 ## Required Components
 
-1. **Chrome Extension** — load `Chrome Extension/` as an unpacked MV3 extension in Chrome.
-0. **Hanging tools?** Run `npm run watchdog`. A wedged host keeps its socket bound and answers
-   nothing, so commands hang instead of failing; `npm run watchdog -- --recover` clears it, then
-   re-enable the extension at `chrome://extensions`. A failed tool call is not proof the host died:
-   confirm with `npm run watchdog` before saying so.
-2. **Native Messaging Host (Primary — Zero Ports)** — register host via `npm run install-host <EXTENSION_ID>`. Chrome and MCP connect automatically over stdio / Unix IPC (`~/.chrome-controller/run/chrome-controller.sock`, or `$XDG_RUNTIME_DIR/chrome-controller/run.sock` when set) with zero open network ports.
+1. **Chrome Extension** — load `Chrome Extension/` as an unpacked MV3 extension in Chrome (or install the Chrome Web Store package).
+2. **Native Messaging Host (Primary — Zero Ports)** — install and register the stable binary via `npm run reinstall -- --extension-id <EXTENSION_ID>` (or `npm run install-host <EXTENSION_ID>` for an in-repo build). Chrome and MCP connect automatically over stdio / Unix IPC (`~/.chrome-controller/run/chrome-controller.sock`, or `$XDG_RUNTIME_DIR/chrome-controller/run.sock` when set) with zero open network ports.
 3. **Pi/Antigravity Extension / MCP** — registered via `settings.json` or `mcpServers`.
 4. **Standalone Relay Server (Fallback Only)** — `npm start` (opens HTTP/WS ports). **STRICTLY RESTRICTED**: Ports may ONLY be used when Native Messaging fails, and requires explicit user notification.
+
+> [!TIP]
+> **Hanging tools?** Run `npm run watchdog`. A wedged host keeps its socket bound and answers nothing, so commands hang instead of failing; `npm run watchdog -- --recover` clears it, then re-enable the extension at `chrome://extensions`. A failed tool call is not proof the host died: confirm with `npm run watchdog` before saying so.
 
 ## Install
 
@@ -96,6 +95,14 @@ Relay credentials are generated per server instance, saved in a `0600` discovery
 | `createTab`          | `url`, `active`                       | Creates and selects tab           |
 | `queryTabs`          | `queryInfo`                           | Query tabs                        |
 | `selectTab`          | `tabId`, `activate`                   | Mark tab as controlled            |
+| `removeTab`          | `tabId`                               | Close a tab                       |
+| `updateTab`          | `tabId`, `url`, `active`              | Navigate or update a tab          |
+| `executeScript`      | `tabId`, `funcBody`                   | Run JS function body via CDP      |
+| `clickSelector`      | `tabId`, `selector`, `elementId`      | Click element via content script  |
+| `fillSelector`       | `tabId`, `selector`, `elementId`, `text` | Fill non-secret text via content script |
+| `selectOption`       | `tabId`, `selector`, `elementId`, `value` | Select dropdown option via content script |
+| `snapshotElements`   | `tabId`, `showOverlay`                | Index interactive DOM elements    |
+| `getPageErrors`      | `tabId`                               | Retrieve captured page errors     |
 | `releaseTab`         | `tabId`, `reason`                     | Release control, keep tab open    |
 | `captureScreenshot`  | `tabId`, `screenshotOptions`          | PNG/JPEG/WebP via CDP             |
 | `captureVideo`       | `tabId`, `fps`, `duration`, `format`  | CDP screenshot sequence           |
@@ -103,6 +110,8 @@ Relay credentials are generated per server instance, saved in a `0600` discovery
 | `getConsoleLogs`     | `tabId`, `timeoutMs`                  | `timeoutMs` = collection window   |
 | `sendCommand`        | `tabId`, `method`, `commandParams`    | In batches: `Input.insertText`, `Input.dispatchMouseEvent` only |
 | `ensureDebugger`     | `tabId`                               | Attach debugger (idempotent)      |
+| `attachDebugger`     | `tabId`, `requiredVersion`            | Attach Chrome debugger            |
+| `detachDebugger`     | `tabId`                               | Detach Chrome debugger            |
 | `visualizeAction`    | `tabId`, `type`, `x`, `y`, `detail`   | HUD overlay effect                |
 | `cleanupManagedTabs` | `closeTabs`                           | Release or close AI-managed tabs  |
 | `setOverlayHidden`   | `hidden`                              | Hide or show the HUD overlay      |

@@ -7,19 +7,23 @@ use crate::chrome_wait::{
     ROUTING_COLLISION_GRACE_MS, ROUTING_PROBE_WAIT_MS,
 };
 use crate::constants::{
-    is_allowed_batch_action, is_allowed_batch_cdp_method, is_tab_targeted_action,
-    MAX_IPC_LINE_BYTES, MAX_NATIVE_MESSAGE_BYTES,
+    is_allowed_batch_action, is_allowed_batch_cdp_method, is_disallowed_top_level_cdp_method,
+    is_tab_targeted_action, MAX_BATCH_ACTIONS, MAX_HOST_TO_EXTENSION_BYTES,
+    MAX_IPC_HANDSHAKE_LINE_BYTES, MAX_IPC_LINE_BYTES, MAX_NATIVE_MESSAGE_BYTES,
 };
 use crate::discovery::{normalize_instance_name, read_discovery};
 use crate::guarded::{
-    build_guarded_extraction_expression, build_guarded_injection_expression,
+    build_guarded_extraction_expression_with_nonce, build_guarded_injection_expression,
     strip_internal_sensitive_params, validate_guard_ttl, SensitiveGuardRegistry,
     MAX_SENSITIVE_VALUE_BYTES,
 };
 use crate::ipc_client::{IncrementalLineReader, MAX_IPC_RESPONSE_LINE_BYTES};
 use crate::paths::{get_socket_path, pid_file_path_for_socket};
 use crate::pqc::policy::IpcTransportPolicy;
-use crate::pqc::primitives::random_bytes;
+use crate::pqc::primitives::{
+    constant_time_equal, encode_hex, random_bytes, HybridSignature, HybridVerifyingKey,
+    SHA384_DIGEST_LEN,
+};
 use crate::pqc::session::{
     PqcClientConfig, PqcFrameReader, PqcFrameWriter, PqcIpcClientSession, PqcIpcServerSession,
     PqcServerConfig,
@@ -35,26 +39,58 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 const PEER_RECONNECT_BASE_MS: u64 = 20;
 const PEER_RECONNECT_MAX_MS: u64 = 2000;
+const MAX_PEERS: usize = 32;
+const MAX_IPC_CONNECTIONS: usize = 128;
+const IPC_WRITER_QUEUE_CAPACITY: usize = 256;
+const PEER_REGISTER_DOMAIN: &[u8] = b"chrome-controller-peer-register-v1";
 
 /// Leader-to-peer request, never sent to Chrome or accepted from IPC clients:
 /// the peer answers "is this tab yours?" for a guarded action, falling back to
 /// metadata-only admission when its own output lock refuses `hasTab`.
 const GUARDED_OWNERSHIP_PROBE: &str = "__probeGuardedTarget";
 const OUTPUT_LOCK_PREFIX: &str = "Browser output is locked";
+const OUTPUT_QUARANTINED_PREFIX: &str = "Browser output is quarantined";
 
 fn is_metadata_only_action(action: &str) -> bool {
     matches!(
         action,
-        "hasTab" | "getProfileSummary" | "preflightSecretTarget"
+        "hasTab" | "hasWindow" | "getProfileSummary" | "preflightSecretTarget"
     )
+}
+
+fn is_broadcast_action(action: &str) -> bool {
+    matches!(
+        action,
+        "queryTabs" | "cleanupManagedTabs" | "setOverlayHidden" | "getOverlayState"
+    )
+}
+
+fn is_output_lock_or_quarantine_error(msg: &str) -> bool {
+    msg.starts_with(OUTPUT_LOCK_PREFIX) || msg.starts_with(OUTPUT_QUARANTINED_PREFIX)
+}
+
+fn is_permanent_peer_rejection(msg: &str) -> bool {
+    msg.contains("conflicts with leader")
+        || msg.contains("Invalid peer profileId")
+        || msg.contains("Unauthorized peer registration")
+        || msg.contains("peerAuthSignature")
+}
+
+enum PeerAuthMode<'a> {
+    Compat,
+    Strict {
+        server_vk: &'a HybridVerifyingKey,
+        transcript_hash: &'a [u8; SHA384_DIGEST_LEN],
+    },
 }
 
 fn create_target_score(summary: &Map<String, Value>) -> u8 {
@@ -157,13 +193,63 @@ struct SocketIdentity {
 }
 
 #[derive(Clone)]
+struct WriterBackpressure {
+    backpressured: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
+}
+
+impl WriterBackpressure {
+    async fn wait(&self) {
+        loop {
+            let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.backpressured.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Clone)]
 struct ConnectionWriter {
-    tx: mpsc::UnboundedSender<Value>,
+    tx: mpsc::Sender<Value>,
+    signal: WriterBackpressure,
 }
 
 impl ConnectionWriter {
-    fn send(&self, payload: Value) {
-        let _ = self.tx.send(payload);
+    fn channel(capacity: usize) -> (Self, mpsc::Receiver<Value>, WriterBackpressure) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let signal = WriterBackpressure {
+            backpressured: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(Notify::new()),
+        };
+        let writer = Self {
+            tx,
+            signal: signal.clone(),
+        };
+        (writer, rx, signal)
+    }
+
+    fn send(&self, payload: Value) -> bool {
+        match self.tx.try_send(payload) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.signal.backpressured.store(true, Ordering::Release);
+                self.signal.close_notify.notify_waiters();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    fn is_backpressured(&self) -> bool {
+        self.signal.backpressured.load(Ordering::Acquire)
+    }
+
+    async fn wait_backpressured(&self) {
+        self.signal.wait().await;
     }
 }
 
@@ -173,6 +259,8 @@ struct PeerConnection {
     pid: u64,
     extension_id: Option<String>,
     started_at: u64,
+    sensitive_extraction_in_progress: bool,
+    browser_output_quarantined: bool,
     writer: ConnectionWriter,
     abort_tx: Option<oneshot::Sender<()>>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
@@ -225,6 +313,7 @@ struct MeshState {
     leader_abort_tx: Option<oneshot::Sender<()>>,
     reconnect_attempt: u32,
     reconnect_scheduled: bool,
+    peer_rejection_halted: bool,
     socket_identity: Option<SocketIdentity>,
     pid_file_written: bool,
     accept_task: Option<JoinHandle<()>>,
@@ -240,13 +329,14 @@ struct HostInner {
     pqc_dir: Option<PathBuf>,
     auto_provision_pqc: bool,
     started_at_ms: u64,
-    chrome_out_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    chrome_out_tx: Mutex<Option<mpsc::UnboundedSender<Zeroizing<Vec<u8>>>>>,
     pending_requests: Mutex<HashMap<u64, PendingRequestEntry>>,
     request_id_counter: AtomicU64,
     peer_request_id_counter: AtomicU64,
     guard_state: Mutex<GuardState>,
     mesh: Mutex<MeshState>,
     pqc_server_cfg: Mutex<Option<PqcServerConfig>>,
+    ipc_conn_semaphore: Arc<Semaphore>,
     close_lock: Mutex<()>,
     closed: AtomicBool,
     cleanup_finished: AtomicBool,
@@ -376,11 +466,13 @@ where
             leader_abort_tx: None,
             reconnect_attempt: 0,
             reconnect_scheduled: false,
+            peer_rejection_halted: false,
             socket_identity: None,
             pid_file_written: false,
             accept_task: None,
         }),
         pqc_server_cfg: Mutex::new(None),
+        ipc_conn_semaphore: Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS)),
         close_lock: Mutex::new(()),
         closed: AtomicBool::new(false),
         cleanup_finished: AtomicBool::new(false),
@@ -408,7 +500,7 @@ where
 
 fn spawn_chrome_writer<W>(
     mut chrome_out: W,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut rx: mpsc::UnboundedReceiver<Zeroizing<Vec<u8>>>,
     inner: Arc<HostInner>,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
@@ -480,10 +572,12 @@ where
 struct ExtractionLockGuard {
     inner: Arc<HostInner>,
     armed: bool,
+    quarantine_on_drop: bool,
 }
 
 impl ExtractionLockGuard {
     fn disarm(&mut self) {
+        self.quarantine_on_drop = false;
         self.armed = false;
     }
 }
@@ -491,13 +585,19 @@ impl ExtractionLockGuard {
 impl Drop for ExtractionLockGuard {
     fn drop(&mut self) {
         if self.armed {
-            let mut g = self
-                .inner
-                .guard_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            g.sensitive_extraction_in_progress = false;
-            g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+            {
+                let mut g = self
+                    .inner
+                    .guard_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                g.sensitive_extraction_in_progress = false;
+                if self.quarantine_on_drop {
+                    g.browser_output_quarantined = true;
+                }
+                g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+            }
+            self.inner.notify_leader_guard_state();
         }
     }
 }
@@ -531,12 +631,39 @@ impl Drop for OrdinaryOpGuard {
 }
 
 impl HostInner {
-    fn send_to_chrome(&self, payload: &Value) -> Result<(), String> {
-        let body = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-        if body.len() > MAX_NATIVE_MESSAGE_BYTES {
-            return Err("Native Messaging payload exceeds 64MB limit".to_string());
+    fn notify_leader_guard_state(&self) {
+        let (locked, quarantined) = {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.sensitive_extraction_in_progress,
+                g.browser_output_quarantined,
+            )
+        };
+        let leader_writer = {
+            let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+            if mesh.role == HostRole::Peer {
+                mesh.leader_writer.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(writer) = leader_writer {
+            writer.send(json!({
+                "type": "peerUpdate",
+                "sensitiveExtractionInProgress": locked,
+                "browserOutputQuarantined": quarantined,
+            }));
         }
-        let mut frame = Vec::with_capacity(4 + body.len());
+    }
+
+    fn send_to_chrome(&self, payload: &Value) -> Result<(), String> {
+        let body = Zeroizing::new(serde_json::to_vec(payload).map_err(|e| e.to_string())?);
+        if body.len() > MAX_HOST_TO_EXTENSION_BYTES {
+            return Err(format!(
+                "Native Messaging payload exceeds {MAX_HOST_TO_EXTENSION_BYTES}-byte host-to-extension limit"
+            ));
+        }
+        let mut frame = Zeroizing::new(Vec::with_capacity(4 + body.len()));
         frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
         frame.extend_from_slice(&body);
         let tx = {
@@ -550,7 +677,7 @@ impl HostInner {
             .map_err(|_| "Chrome stdout channel is closed".to_string())
     }
 
-    fn handle_message_from_chrome(&self, mut msg: Map<String, Value>) {
+    fn handle_message_from_chrome(self: &Arc<Self>, mut msg: Map<String, Value>) {
         let now = now_ms();
         {
             let mut mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,11 +728,19 @@ impl HostInner {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
+            let (locked, quarantined) = {
+                let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    g.sensitive_extraction_in_progress,
+                    g.browser_output_quarantined,
+                )
+            };
             // Update the identity and find peers it now collides with in one
             // critical section, so a peer registering meanwhile is either seen
             // here or refused by `accept_peer_registration`.
-            let (new_pid, new_ext, conflicts, leader_writer) = {
+            let (new_pid, new_ext, conflicts, leader_writer, resume_reelection) = {
                 let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                let prev_pid = mesh.identity.profile_id.clone();
                 if let Some(ref pid) = requested_profile {
                     mesh.identity.profile_id = pid.clone();
                 }
@@ -613,6 +748,7 @@ impl HostInner {
                     mesh.identity.extension_id = Some(ext.clone());
                 }
                 let new_pid = mesh.identity.profile_id.clone();
+                let profile_changed = new_pid != prev_pid;
                 let conflict_ids: Vec<u64> =
                     if requested_profile.is_some() && mesh.role != HostRole::Peer {
                         mesh.peers
@@ -629,11 +765,19 @@ impl HostInner {
                 } else {
                     None
                 };
+                let resume_reelection = mesh.role == HostRole::Starting
+                    && mesh.peer_rejection_halted
+                    && profile_changed;
+                if resume_reelection {
+                    mesh.peer_rejection_halted = false;
+                    mesh.reconnect_attempt = 0;
+                }
                 (
                     new_pid,
                     mesh.identity.extension_id.clone(),
                     conflicts,
                     leader_writer,
+                    resume_reelection,
                 )
             };
             for peer in conflicts {
@@ -648,7 +792,11 @@ impl HostInner {
                     "type": "peerUpdate",
                     "profileId": new_pid,
                     "extensionId": new_ext,
+                    "sensitiveExtractionInProgress": locked,
+                    "browserOutputQuarantined": quarantined,
                 }));
+            } else if resume_reelection {
+                self.schedule_leader_reelection();
             }
             return;
         }
@@ -774,26 +922,33 @@ impl HostInner {
         self: &Arc<Self>,
         lock_msg: &str,
     ) -> Result<ExtractionLockGuard, String> {
-        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.browser_output_quarantined {
-            return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+        {
+            let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.browser_output_quarantined {
+                return Err("Browser output is quarantined after an indeterminate guarded extraction; close the source tab manually before restarting the native host".to_string());
+            }
+            let has_pending_page = {
+                let p = self
+                    .pending_requests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                p.values()
+                    .any(|entry| !is_metadata_only_action(&entry.action))
+            };
+            if g.sensitive_extraction_in_progress
+                || g.in_flight_ordinary_ops > 0
+                || has_pending_page
+            {
+                return Err(lock_msg.to_string());
+            }
+            g.sensitive_extraction_in_progress = true;
+            g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
         }
-        let has_pending_page = {
-            let p = self
-                .pending_requests
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            p.values()
-                .any(|entry| !is_metadata_only_action(&entry.action))
-        };
-        if g.sensitive_extraction_in_progress || g.in_flight_ordinary_ops > 0 || has_pending_page {
-            return Err(lock_msg.to_string());
-        }
-        g.sensitive_extraction_in_progress = true;
-        g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
+        self.notify_leader_guard_state();
         Ok(ExtractionLockGuard {
             inner: Arc::clone(self),
             armed: true,
+            quarantine_on_drop: false,
         })
     }
 
@@ -831,7 +986,9 @@ impl HostInner {
             let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
             g.guards.assert_capacity()?;
         }
-        let expression = build_guarded_extraction_expression(params)?;
+        let guard_nonce =
+            encode_hex(&*random_bytes::<16>().map_err(|e| format!("CSPRNG failure: {e}"))?);
+        let expression = build_guarded_extraction_expression_with_nonce(params, &guard_nonce)?;
         let mut lock = self.try_begin_guarded_op(
             "A guarded extraction or browser request is already in progress",
         )?;
@@ -840,6 +997,7 @@ impl HostInner {
             drop(lock);
             return Err(err);
         }
+        lock.quarantine_on_drop = true;
 
         let mut eval_params = Map::new();
         eval_params.insert("tabId".to_string(), Value::from(tab_id));
@@ -885,6 +1043,10 @@ impl HostInner {
             }
 
             let guard_obj = payload.get("guard").and_then(Value::as_object);
+            let nonce_ok = guard_obj
+                .and_then(|o| o.get("guardNonce"))
+                .and_then(Value::as_str)
+                .is_some_and(|got| constant_time_equal(got.as_bytes(), guard_nonce.as_bytes()));
             let guarded = guard_obj
                 .and_then(|o| o.get("guarded"))
                 .and_then(Value::as_bool)
@@ -893,7 +1055,7 @@ impl HostInner {
                 .and_then(|o| o.get("residual"))
                 .and_then(Value::as_u64)
                 .unwrap_or(1);
-            if !guarded || residual != 0 {
+            if !nonce_ok || !guarded || residual != 0 {
                 return Err(
                     "Post-extraction page guard could not verify reachable DOM/AX masking; no handle was created"
                         .to_string(),
@@ -940,6 +1102,7 @@ impl HostInner {
             g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
         }
         lock.disarm();
+        self.notify_leader_guard_state();
         out
     }
 
@@ -986,6 +1149,7 @@ impl HostInner {
             drop(lock);
             return Err(err);
         }
+        lock.quarantine_on_drop = true;
 
         let attempt: Result<Value, String> = async {
             {
@@ -1052,22 +1216,43 @@ impl HostInner {
             g.output_lock_epoch = g.output_lock_epoch.wrapping_add(1);
         }
         lock.disarm();
+        self.notify_leader_guard_state();
         out
     }
 
     fn liveness_snapshot(&self) -> Value {
         let now = now_ms();
-        let (chrome_connected, last_chrome_message_at) = {
+        let (chrome_connected, last_chrome_message_at, peer_locked, peer_quarantined) = {
             let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
             let id = &mesh_guard.identity;
-            (id.chrome_connected, id.last_chrome_message_at)
+            let p_locked = mesh_guard
+                .peers
+                .values()
+                .any(|p| p.sensitive_extraction_in_progress);
+            let p_quarantined = mesh_guard
+                .peers
+                .values()
+                .any(|p| p.browser_output_quarantined);
+            (
+                id.chrome_connected,
+                id.last_chrome_message_at,
+                p_locked,
+                p_quarantined,
+            )
         };
         let pending_count = self
             .pending_requests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
-        let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (local_locked, local_quarantined) = {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.sensitive_extraction_in_progress,
+                g.browser_output_quarantined,
+            )
+        };
+        // Keep hostPing strictly scalar-only (per-profile details live in hostStatus).
         json!({
             "pong": true,
             "pid": std::process::id(),
@@ -1076,30 +1261,47 @@ impl HostInner {
             "chromeConnected": chrome_connected,
             "lastChromeMessageAt": last_chrome_message_at,
             "pendingRequests": pending_count,
-            "sensitiveExtractionInProgress": g.sensitive_extraction_in_progress,
-            "browserOutputQuarantined": g.browser_output_quarantined,
+            "sensitiveExtractionInProgress": local_locked,
+            "browserOutputQuarantined": local_quarantined,
+            "anySensitiveExtractionInProgress": local_locked || peer_locked,
+            "anyBrowserOutputQuarantined": local_quarantined || peer_quarantined,
         })
     }
 
     fn host_topology_snapshot(&self) -> Value {
+        let (local_locked, local_quarantined) = {
+            let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                g.sensitive_extraction_in_progress,
+                g.browser_output_quarantined,
+            )
+        };
         // One mesh lock for identity, role and peers: a consistent snapshot.
         let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
         let profile_id = mesh.identity.profile_id.clone();
         let extension_id = mesh.identity.extension_id.clone();
+        let mut any_locked = local_locked;
+        let mut any_quarantined = local_quarantined;
         let mut profiles = vec![json!({
             "profileId": profile_id,
             "role": if mesh.role == HostRole::Peer { "peer" } else { "leader" },
             "pid": std::process::id(),
             "extensionId": extension_id,
             "startedAt": self.started_at_ms,
+            "sensitiveExtractionInProgress": local_locked,
+            "browserOutputQuarantined": local_quarantined,
         })];
         for peer in mesh.peers.values() {
+            any_locked |= peer.sensitive_extraction_in_progress;
+            any_quarantined |= peer.browser_output_quarantined;
             profiles.push(json!({
                 "profileId": peer.profile_id,
                 "role": "peer",
                 "pid": peer.pid,
                 "extensionId": peer.extension_id,
                 "startedAt": peer.started_at,
+                "sensitiveExtractionInProgress": peer.sensitive_extraction_in_progress,
+                "browserOutputQuarantined": peer.browser_output_quarantined,
             }));
         }
         json!({
@@ -1107,6 +1309,10 @@ impl HostInner {
             "profileId": profile_id,
             "extensionId": extension_id,
             "peerCount": mesh.peers.len(),
+            "sensitiveExtractionInProgress": local_locked,
+            "browserOutputQuarantined": local_quarantined,
+            "anySensitiveExtractionInProgress": any_locked,
+            "anyBrowserOutputQuarantined": any_quarantined,
             "profiles": profiles,
         })
     }
@@ -1157,6 +1363,15 @@ impl HostInner {
         }
         if action == "injectSecretGuarded" {
             return self.inject_secret_guarded(params).await;
+        }
+        if action == "sendCommand" {
+            if let Some(method) = params.get("method").and_then(Value::as_str).map(str::trim) {
+                if is_disallowed_top_level_cdp_method(method) {
+                    return Err(format!(
+                        "CDP method \"{method}\" is disallowed on top-level sendCommand"
+                    ));
+                }
+            }
         }
         let track_page_op = !is_metadata_only_action(action);
         let (entry_epoch, mut ordinary_guard) = {
@@ -1246,17 +1461,15 @@ impl HostInner {
             armed: true,
         };
 
-        if writer
-            .tx
-            .send(json!({
-                "type": "peerRequest",
-                "requestId": request_id,
-                "action": action,
-                "params": Value::Object(params.clone()),
-            }))
-            .is_err()
-        {
-            return Err(format!("Peer profile {profile_id} is not connected"));
+        if !writer.send(json!({
+            "type": "peerRequest",
+            "requestId": request_id,
+            "action": action,
+            "params": Value::Object(params.clone()),
+        })) {
+            return Err(format!(
+                "Peer profile {profile_id} is not connected or its output queue is full"
+            ));
         }
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
@@ -1289,15 +1502,37 @@ impl HostInner {
                 profile_id,
                 writer,
             } => {
-                self.forward_to_peer(
-                    *conn_id,
-                    profile_id,
-                    writer,
-                    action,
-                    &clean,
-                    timeout_override_ms,
-                )
-                .await
+                if action == "injectSecretGuarded" {
+                    if let Some(val) = clean
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && s.len() <= MAX_SENSITIVE_VALUE_BYTES)
+                    {
+                        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.guards.register(val, clean.get("ttlSeconds"))?;
+                    }
+                }
+                let res = self
+                    .forward_to_peer(
+                        *conn_id,
+                        profile_id,
+                        writer,
+                        action,
+                        &clean,
+                        timeout_override_ms,
+                    )
+                    .await?;
+                if action == "extractSecretGuarded" {
+                    if let Some(val) = res
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let mut g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                        g.guards.register(val, clean.get("ttlSeconds"))?;
+                    }
+                }
+                Ok(res)
             }
         }
     }
@@ -1756,8 +1991,6 @@ impl HostInner {
                 .handle_local_ipc_action(action, &strip_profile_routing_param(params))
                 .await;
         }
-        let started = std::time::Instant::now();
-        let overall = routed_request_budget_ms(action, params);
         let is_guarded = action == "extractSecretGuarded" || action == "injectSecretGuarded";
         let target = self
             .resolve_unique_tab_target(
@@ -1767,11 +2000,8 @@ impl HostInner {
                 is_guarded,
             )
             .await?;
-        let remaining = overall
-            .saturating_sub(started.elapsed().as_millis() as u64)
-            .max(1);
-        self.invoke_on_target(&target, action, params, Some(remaining))
-            .await
+        // Do not shorten forward_to_peer below peer_forward_timeout_ms due to routing timer jitter.
+        self.invoke_on_target(&target, action, params, None).await
     }
 
     /// Which profile should open a new tab or window. The profile that has the
@@ -1822,37 +2052,104 @@ impl HostInner {
                     .map(|t| {
                         let this = Arc::clone(self);
                         async move {
-                            let (chrome_ms, answer_ms) = this.probe_waits(&t, window_budget_ms);
+                            let started = std::time::Instant::now();
+                            let (first_chrome_ms, first_answer_ms) =
+                                this.probe_waits(&t, window_budget_ms);
+                            let mut wp = Map::new();
+                            wp.insert("windowId".to_string(), Value::from(wid));
+                            wp.insert("timeoutMs".to_string(), Value::from(first_chrome_ms));
+                            match this
+                                .invoke_on_target(&t, "hasWindow", &wp, Some(first_answer_ms))
+                                .await
+                            {
+                                Ok(Value::Object(obj)) => {
+                                    if let Some(exists) = obj.get("exists").and_then(Value::as_bool)
+                                    {
+                                        return TabProbeOutcome {
+                                            exists,
+                                            indeterminate: false,
+                                            reason: None,
+                                        };
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(msg) if !is_unknown_action_error(&msg) => {
+                                    return TabProbeOutcome {
+                                        exists: false,
+                                        indeterminate: true,
+                                        reason: Some(msg),
+                                    };
+                                }
+                                Err(_) => {}
+                            }
+                            let (rest_chrome_ms, rest_answer_ms) = this.probe_waits(
+                                &t,
+                                window_budget_ms
+                                    .saturating_sub(started.elapsed().as_millis() as u64),
+                            );
                             let mut qp = Map::new();
                             qp.insert("queryInfo".to_string(), json!({ "windowId": wid }));
-                            qp.insert("timeoutMs".to_string(), Value::from(chrome_ms));
-                            matches!(
-                                this.invoke_on_target(&t, "queryTabs", &qp, Some(answer_ms))
-                                    .await,
-                                Ok(Value::Array(arr)) if !arr.is_empty()
-                            )
+                            qp.insert("timeoutMs".to_string(), Value::from(rest_chrome_ms));
+                            match this
+                                .invoke_on_target(&t, "queryTabs", &qp, Some(rest_answer_ms))
+                                .await
+                            {
+                                Ok(Value::Array(arr)) => TabProbeOutcome {
+                                    exists: !arr.is_empty(),
+                                    indeterminate: false,
+                                    reason: None,
+                                },
+                                Ok(_) => TabProbeOutcome {
+                                    exists: false,
+                                    indeterminate: true,
+                                    reason: Some("invalid queryTabs response".to_string()),
+                                },
+                                Err(msg) => TabProbeOutcome {
+                                    exists: false,
+                                    indeterminate: true,
+                                    reason: Some(msg),
+                                },
+                            }
                         }
                     })
                     .collect();
-                let flags = settle_routing_probes(
+                let outcomes = settle_routing_probes(
                     wid_futs,
-                    Some(|found: &bool| *found),
+                    Some(|o: &TabProbeOutcome| o.exists),
                     ROUTING_COLLISION_GRACE_MS,
                 )
                 .await;
-                let window_matches: Vec<&TargetRef> = targets
-                    .iter()
-                    .zip(flags)
-                    .filter_map(|(t, has)| (has == Some(true)).then_some(t))
-                    .collect();
+                let mut window_matches: Vec<&TargetRef> = Vec::new();
+                let mut indeterminate: Vec<(&TargetRef, String)> = Vec::new();
+                for (t, maybe_outcome) in targets.iter().zip(outcomes) {
+                    match maybe_outcome {
+                        Some(o) if o.exists => window_matches.push(t),
+                        Some(o) if o.indeterminate => indeterminate
+                            .push((t, o.reason.unwrap_or_else(|| "unavailable".to_string()))),
+                        _ => {}
+                    }
+                }
                 if window_matches.len() == 1 {
+                    summaries_handle.abort();
                     return Ok(window_matches[0].clone());
                 }
                 if window_matches.len() > 1 {
+                    summaries_handle.abort();
                     let ids: Vec<&str> = window_matches.iter().map(|t| t.profile_id()).collect();
                     return Err(format!(
                         "Window {wid} exists in multiple Chrome profiles ({}); pass profileId explicitly",
                         ids.join(", ")
+                    ));
+                }
+                if !indeterminate.is_empty() {
+                    summaries_handle.abort();
+                    let desc: Vec<String> = indeterminate
+                        .iter()
+                        .map(|(t, r)| format!("{} ({r})", t.profile_id()))
+                        .collect();
+                    return Err(format!(
+                        "Cannot verify windowId {wid} while profile(s) {} are unavailable, locked, or quarantined; pass profileId explicitly",
+                        desc.join(", ")
                     ));
                 }
             }
@@ -1885,17 +2182,11 @@ impl HostInner {
         params: &Map<String, Value>,
     ) -> Result<Value, String> {
         let started = std::time::Instant::now();
-        let overall = routed_request_budget_ms(action, params);
         let routing_deadline = started + Duration::from_millis(ROUTING_PROBE_WAIT_MS);
         let chosen = self
             .choose_create_target(self.get_all_targets(), action, params, routing_deadline)
             .await?;
-        let rem = overall
-            .saturating_sub(started.elapsed().as_millis() as u64)
-            .max(1);
-        let res = self
-            .invoke_on_target(&chosen, action, params, Some(rem))
-            .await?;
+        let res = self.invoke_on_target(&chosen, action, params, None).await?;
         Ok(annotate_tab_result(action, res, chosen.profile_id()))
     }
 
@@ -1904,8 +2195,17 @@ impl HostInner {
         params: &Map<String, Value>,
     ) -> Result<Value, String> {
         let started = std::time::Instant::now();
-        let overall = routed_request_budget_ms("batch", params);
         let items = batch_items_of("batch", params)?;
+        if items.is_empty() {
+            return Err("Batch actions array must not be empty".to_string());
+        }
+        if items.len() > MAX_BATCH_ACTIONS {
+            return Err(format!(
+                "Batch exceeds maximum of {MAX_BATCH_ACTIONS} actions"
+            ));
+        }
+        chrome_wait_ms("batch", params)?;
+        let overall = routed_request_budget_ms("batch", params);
         let mode = if params.get("mode").and_then(Value::as_str) == Some("sequential") {
             "sequential"
         } else {
@@ -1960,9 +2260,9 @@ impl HostInner {
             }
             let mut item_params = obj.clone();
             item_params.remove("action");
-            if let Some(def) = default_target.as_ref() {
-                if item_params.contains_key("profileId") {
-                    let item_target = self.resolve_explicit_target(item_params.get("profileId"))?;
+            if item_params.contains_key("profileId") {
+                let item_target = self.resolve_explicit_target(item_params.get("profileId"))?;
+                if let Some(def) = default_target.as_ref() {
                     if item_target.profile_id() != def.profile_id() {
                         return Err(format!(
                             "Batch item {idx} targets profile {}, conflicting with top-level profileId {}",
@@ -1997,24 +2297,26 @@ impl HostInner {
 
         if let Some(def) = default_target.as_ref() {
             let clean_batch = build_clean_batch(&normalized);
-            return self
-                .invoke_on_target(def, "batch", &clean_batch, Some(overall))
-                .await;
+            let res = self
+                .invoke_on_target(def, "batch", &clean_batch, None)
+                .await?;
+            return Ok(annotate_batch_result(res, def.profile_id()));
         }
 
-        let peer_count = {
+        let (peer_count, local_profile_id) = {
             let mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-            mesh.peers.len()
+            (mesh.peers.len(), mesh.identity.profile_id.clone())
         };
         if peer_count == 0 {
             let clean_batch = build_clean_batch(&normalized);
-            return self.handle_local_ipc_action("batch", &clean_batch).await;
+            let res = self.handle_local_ipc_action("batch", &clean_batch).await?;
+            return Ok(annotate_batch_result(res, &local_profile_id));
         }
 
         let targets = self.get_all_targets();
         let mut unique_tabs = HashSet::new();
         for item in &normalized {
-            if item.params.contains_key("profileId") {
+            if item.params.contains_key("profileId") || is_broadcast_action(&item.action) {
                 continue;
             }
             if let Some(tid) = extract_tab_id(&item.params) {
@@ -2092,14 +2394,16 @@ impl HostInner {
                 }
                 continue;
             }
-            if let Some(tid) = extract_tab_id(&item.params).filter(|&id| id > 0) {
-                if let Some(Ok(t)) = tab_cache.get(&(tid as u64)) {
-                    resolved_profiles.insert(t.profile_id().to_string());
-                    if first_target_sample.is_none() {
-                        first_target_sample = Some(t.clone());
+            if !is_broadcast_action(&item.action) {
+                if let Some(tid) = extract_tab_id(&item.params).filter(|&id| id > 0) {
+                    if let Some(Ok(t)) = tab_cache.get(&(tid as u64)) {
+                        resolved_profiles.insert(t.profile_id().to_string());
+                        if first_target_sample.is_none() {
+                            first_target_sample = Some(t.clone());
+                        }
+                        item_targets.push(Some(t.clone()));
+                        continue;
                     }
-                    item_targets.push(Some(t.clone()));
-                    continue;
                 }
             }
             has_cross_or_broadcast = true;
@@ -2109,12 +2413,13 @@ impl HostInner {
         if !has_cross_or_broadcast && resolved_profiles.len() == 1 {
             if let Some(single) = first_target_sample {
                 let clean_batch = build_clean_batch(&normalized);
-                let rem = overall
-                    .saturating_sub(started.elapsed().as_millis() as u64)
-                    .max(1);
-                return self
-                    .invoke_on_target(&single, "batch", &clean_batch, Some(rem))
-                    .await;
+                let rem = overall.saturating_sub(started.elapsed().as_millis() as u64);
+                let forwarded = matches!(single, TargetRef::Peer { .. });
+                admit_batch_item("batch", &clean_batch, rem, forwarded)?;
+                let res = self
+                    .invoke_on_target(&single, "batch", &clean_batch, None)
+                    .await?;
+                return Ok(annotate_batch_result(res, single.profile_id()));
             }
         }
 
@@ -2138,7 +2443,9 @@ impl HostInner {
                             .get(&idx)
                             .and_then(|res| res.as_ref().err())
                             .or_else(|| {
-                                extract_tab_id(&item.params)
+                                (!is_broadcast_action(&item.action))
+                                    .then(|| extract_tab_id(&item.params))
+                                    .flatten()
                                     .filter(|&id| id > 0)
                                     .and_then(|tid| tab_cache.get(&(tid as u64)))
                                     .and_then(|res| res.as_ref().err())
@@ -2188,7 +2495,9 @@ impl HostInner {
                         .get(&idx)
                         .and_then(|res| res.as_ref().err())
                         .cloned();
-                    let tab_err = extract_tab_id(&item.params)
+                    let tab_err = (!is_broadcast_action(&item.action))
+                        .then(|| extract_tab_id(&item.params))
+                        .flatten()
                         .filter(|&id| id > 0)
                         .and_then(|tid| tab_cache.get(&(tid as u64)))
                         .and_then(|res| res.as_ref().err())
@@ -2283,6 +2592,15 @@ impl HostInner {
             if action == "batch" {
                 return self.route_batch_action(params).await;
             }
+            if action == "sendCommand" {
+                if let Some(method) = params.get("method").and_then(Value::as_str).map(str::trim) {
+                    if is_disallowed_top_level_cdp_method(method) {
+                        return Err(format!(
+                            "CDP method \"{method}\" is disallowed on top-level sendCommand"
+                        ));
+                    }
+                }
+            }
             if params.contains_key("profileId") {
                 let target = self.resolve_explicit_target(params.get("profileId"))?;
                 let res = self.invoke_on_target(&target, action, params, None).await?;
@@ -2326,6 +2644,7 @@ impl HostInner {
                 let mut merged = Vec::new();
                 let mut fulfilled = 0usize;
                 let mut first_err: Option<String> = None;
+                let mut lock_or_quarantine_err: Option<String> = None;
                 for (pid, outcome) in results {
                     match outcome {
                         Ok(val) => {
@@ -2334,9 +2653,21 @@ impl HostInner {
                                 merged.extend(arr);
                             }
                         }
-                        Err(err) if first_err.is_none() => first_err = Some(err),
-                        Err(_) => {}
+                        Err(err) => {
+                            if is_output_lock_or_quarantine_error(&err) {
+                                let is_quar = err.starts_with(OUTPUT_QUARANTINED_PREFIX);
+                                if lock_or_quarantine_err.is_none() || is_quar {
+                                    lock_or_quarantine_err = Some(err.clone());
+                                }
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
                     }
+                }
+                if let Some(err) = lock_or_quarantine_err {
+                    return Err(err);
                 }
                 if fulfilled == 0 {
                     if let Some(err) = first_err {
@@ -2372,6 +2703,7 @@ impl HostInner {
                 let mut fulfilled = 0usize;
                 let mut failed = 0usize;
                 let mut first_err = None;
+                let mut lock_or_quarantine_err: Option<String> = None;
                 for (pid, res) in settled {
                     match res {
                         Ok(val) => {
@@ -2393,6 +2725,12 @@ impl HostInner {
                         }
                         Err(err) => {
                             failed += 1;
+                            if is_output_lock_or_quarantine_error(&err) {
+                                let is_quar = err.starts_with(OUTPUT_QUARANTINED_PREFIX);
+                                if lock_or_quarantine_err.is_none() || is_quar {
+                                    lock_or_quarantine_err = Some(err.clone());
+                                }
+                            }
                             if first_err.is_none() {
                                 first_err = Some(err.clone());
                             }
@@ -2400,6 +2738,9 @@ impl HostInner {
                             by_profile.insert(pid, json!({ "success": false, "error": err }));
                         }
                     }
+                }
+                if let Some(err) = lock_or_quarantine_err {
+                    return Err(err);
                 }
                 if fulfilled == 0 {
                     if let Some(err) = first_err {
@@ -2439,6 +2780,7 @@ impl HostInner {
                 let mut errors = Map::new();
                 let mut fulfilled = 0usize;
                 let mut first_err = None;
+                let mut lock_or_quarantine_err: Option<String> = None;
                 for (pid, res) in settled {
                     match res {
                         Ok(val) => {
@@ -2450,12 +2792,21 @@ impl HostInner {
                             }
                         }
                         Err(err) => {
+                            if is_output_lock_or_quarantine_error(&err) {
+                                let is_quar = err.starts_with(OUTPUT_QUARANTINED_PREFIX);
+                                if lock_or_quarantine_err.is_none() || is_quar {
+                                    lock_or_quarantine_err = Some(err.clone());
+                                }
+                            }
                             if first_err.is_none() {
                                 first_err = Some(err.clone());
                             }
                             errors.insert(pid, Value::String(err));
                         }
                     }
+                }
+                if let Some(err) = lock_or_quarantine_err {
+                    return Err(err);
                 }
                 if fulfilled == 0 {
                     return Err(
@@ -2489,6 +2840,7 @@ impl HostInner {
                 let mut first_ok: Option<Map<String, Value>> = None;
                 let mut merged_tab_ids = Vec::new();
                 let mut profiles = Vec::new();
+                let mut lock_or_quarantine_err: Option<String> = None;
                 for (pid, res) in settled {
                     match res {
                         Ok(val) => {
@@ -2511,10 +2863,19 @@ impl HostInner {
                         }
                         Err(err) => {
                             failed += 1;
+                            if is_output_lock_or_quarantine_error(&err) {
+                                let is_quar = err.starts_with(OUTPUT_QUARANTINED_PREFIX);
+                                if lock_or_quarantine_err.is_none() || is_quar {
+                                    lock_or_quarantine_err = Some(err.clone());
+                                }
+                            }
                             profiles
                                 .push(json!({ "profileId": pid, "success": false, "error": err }));
                         }
                     }
+                }
+                if let Some(err) = lock_or_quarantine_err {
+                    return Err(err);
                 }
                 if fulfilled == 0 {
                     let msg = profiles
@@ -2560,7 +2921,31 @@ impl HostInner {
         writer: &ConnectionWriter,
         req: &Map<String, Value>,
         abort_tx: Option<oneshot::Sender<()>>,
+        auth_mode: PeerAuthMode<'_>,
     ) -> Option<u64> {
+        if let PeerAuthMode::Strict {
+            server_vk,
+            transcript_hash,
+        } = auth_mode
+        {
+            let sig_ok = req
+                .get("peerAuthSignature")
+                .and_then(|v| HybridSignature::from_value(v).ok())
+                .is_some_and(|sig| {
+                    server_vk
+                        .verify(PEER_REGISTER_DOMAIN, transcript_hash, &sig)
+                        .is_ok()
+                });
+            if !sig_ok {
+                writer.send(json!({
+                    "type": "peerRejected",
+                    "success": false,
+                    "error": "Unauthorized peer registration: missing or invalid peerAuthSignature",
+                }));
+                return None;
+            }
+        }
+
         let Some(requested_pid) = req
             .get("profileId")
             .and_then(Value::as_str)
@@ -2585,50 +2970,71 @@ impl HostInner {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         let started_at = finite_number_or_default(req.get("startedAt"), now_ms() as f64) as u64;
+        let initial_locked = req
+            .get("sensitiveExtractionInProgress")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let initial_quarantined = req
+            .get("browserOutputQuarantined")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
-        // Compare with the leader's identity, find the peers this one replaces and
-        // insert it in one critical section, so a concurrent `hello` that changes
-        // the leader's profile cannot slip between the check and the insert.
-        let registered = {
+        // Compare with the leader's identity, enforce role/closed/MAX_PEERS, find
+        // replaced peers and insert in one critical section so a concurrent `hello`
+        // or close cannot slip between the check and the insert.
+        let registered: Result<(u64, String, Vec<PeerConnection>), &'static str> = {
             let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-            let leader_pid = mesh.identity.profile_id.clone();
-            if requested_pid == leader_pid {
-                None
+            if mesh.role != HostRole::Leader || self.closed.load(Ordering::Acquire) {
+                Err("Leader is not accepting peer registrations")
             } else {
-                let replaced_ids: Vec<u64> = mesh
-                    .peers
-                    .values()
-                    .filter(|p| p.profile_id == requested_pid)
-                    .map(|p| p.conn_id)
-                    .collect();
-                // Removed before the new one is inserted: never two connections
-                // for one profile in the mesh, even for an instant.
-                let replaced = remove_peers(&mut mesh, replaced_ids);
-                let cid = mesh.peer_conn_seq;
-                mesh.peer_conn_seq += 1;
-                mesh.peers.insert(
-                    cid,
-                    PeerConnection {
-                        conn_id: cid,
-                        profile_id: requested_pid.to_string(),
-                        pid,
-                        extension_id,
-                        started_at,
-                        writer: writer.clone(),
-                        abort_tx,
-                        pending: HashMap::new(),
-                    },
-                );
-                Some((cid, leader_pid, replaced))
+                let leader_pid = mesh.identity.profile_id.clone();
+                if requested_pid == leader_pid {
+                    Err("Peer profileId conflicts with leader profileId")
+                } else {
+                    let replaced_ids: Vec<u64> = mesh
+                        .peers
+                        .values()
+                        .filter(|p| p.profile_id == requested_pid)
+                        .map(|p| p.conn_id)
+                        .collect();
+                    if mesh.peers.len().saturating_sub(replaced_ids.len()) >= MAX_PEERS {
+                        Err("Maximum peer limit (32) reached")
+                    } else {
+                        // Removed before the new one is inserted: never two connections
+                        // for one profile in the mesh, even for an instant.
+                        let replaced = remove_peers(&mut mesh, replaced_ids);
+                        let cid = mesh.peer_conn_seq;
+                        mesh.peer_conn_seq += 1;
+                        mesh.peers.insert(
+                            cid,
+                            PeerConnection {
+                                conn_id: cid,
+                                profile_id: requested_pid.to_string(),
+                                pid,
+                                extension_id,
+                                started_at,
+                                sensitive_extraction_in_progress: initial_locked,
+                                browser_output_quarantined: initial_quarantined,
+                                writer: writer.clone(),
+                                abort_tx,
+                                pending: HashMap::new(),
+                            },
+                        );
+                        Ok((cid, leader_pid, replaced))
+                    }
+                }
             }
         };
-        let Some((conn_id, leader_pid, replaced)) = registered else {
-            writer.send(json!({
-                "type": "peerRejected",
-                "success": false,
-                "error": "Peer profileId conflicts with leader profileId",
-            }));
-            return None;
+        let (conn_id, leader_pid, replaced) = match registered {
+            Ok(v) => v,
+            Err(err_msg) => {
+                writer.send(json!({
+                    "type": "peerRejected",
+                    "success": false,
+                    "error": err_msg,
+                }));
+                return None;
+            }
         };
         for peer in replaced {
             finish_closed_peer(
@@ -2645,7 +3051,9 @@ impl HostInner {
         Some(conn_id)
     }
 
-    fn handle_peer_control_frame(&self, conn_id: u64, frame: &Map<String, Value>) {
+    /// Handles control frames on a registered peer connection. Returns `true` if
+    /// the connection should close immediately (self-rejected or already evicted).
+    fn handle_peer_control_frame(&self, conn_id: u64, frame: &Map<String, Value>) -> bool {
         let ftype = frame.get("type").and_then(Value::as_str).unwrap_or("");
         if ftype == "peerUpdate" {
             let new_pid = frame
@@ -2658,43 +3066,72 @@ impl HostInner {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            // Check against the leader, drop duplicates and rename in one critical
-            // section, so no registration or `hello` can interleave and leave two
-            // connections with one profile id.
-            let (rejected, replaced) = {
+            let new_locked = frame
+                .get("sensitiveExtractionInProgress")
+                .and_then(Value::as_bool);
+            let new_quarantined = frame
+                .get("browserOutputQuarantined")
+                .and_then(Value::as_bool);
+            // Verify membership first, then check against the leader, drop duplicates,
+            // and update in one critical section so a stale/evicted connection can never
+            // kick a replacement peer.
+            let (evicted, rejected, replaced) = {
                 let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-                match new_pid.as_deref() {
-                    Some(pid) if pid == mesh.identity.profile_id => {
-                        let writer = mesh.peers.get(&conn_id).map(|p| p.writer.clone());
-                        let this_peer = mesh.peers.remove(&conn_id);
-                        (Some((writer, this_peer)), Vec::new())
-                    }
-                    Some(pid) => {
-                        let dup_ids: Vec<u64> = mesh
-                            .peers
-                            .values()
-                            .filter(|p| p.conn_id != conn_id && p.profile_id == pid)
-                            .map(|p| p.conn_id)
-                            .collect();
-                        let replaced = remove_peers(&mut mesh, dup_ids);
-                        if let Some(peer) = mesh.peers.get_mut(&conn_id) {
-                            peer.profile_id = pid.to_string();
-                            if let Some(ref ext) = new_ext {
-                                peer.extension_id = Some(ext.clone());
+                if !mesh.peers.contains_key(&conn_id) {
+                    (true, None, Vec::new())
+                } else {
+                    match new_pid.as_deref() {
+                        Some(pid) if pid == mesh.identity.profile_id => {
+                            let writer = mesh.peers.get(&conn_id).map(|p| p.writer.clone());
+                            let this_peer = mesh.peers.remove(&conn_id);
+                            (false, Some((writer, this_peer)), Vec::new())
+                        }
+                        Some(pid) => {
+                            let dup_ids: Vec<u64> = mesh
+                                .peers
+                                .values()
+                                .filter(|p| p.conn_id != conn_id && p.profile_id == pid)
+                                .map(|p| p.conn_id)
+                                .collect();
+                            let replaced = remove_peers(&mut mesh, dup_ids);
+                            if let Some(peer) = mesh.peers.get_mut(&conn_id) {
+                                peer.profile_id = pid.to_string();
+                                if let Some(ref ext) = new_ext {
+                                    peer.extension_id = Some(ext.clone());
+                                }
+                                if let Some(v) = new_locked {
+                                    peer.sensitive_extraction_in_progress = v;
+                                }
+                                if let Some(v) = new_quarantined {
+                                    peer.browser_output_quarantined = v;
+                                }
                             }
+                            (false, None, replaced)
                         }
-                        (None, replaced)
-                    }
-                    None => {
-                        if let (Some(ext), Some(peer)) = (&new_ext, mesh.peers.get_mut(&conn_id)) {
-                            peer.extension_id = Some(ext.clone());
+                        None => {
+                            if let Some(peer) = mesh.peers.get_mut(&conn_id) {
+                                if let Some(ref ext) = new_ext {
+                                    peer.extension_id = Some(ext.clone());
+                                }
+                                if let Some(v) = new_locked {
+                                    peer.sensitive_extraction_in_progress = v;
+                                }
+                                if let Some(v) = new_quarantined {
+                                    peer.browser_output_quarantined = v;
+                                }
+                            }
+                            (false, None, Vec::new())
                         }
-                        (None, Vec::new())
                     }
                 }
             };
+            if evicted {
+                return true;
+            }
             let pid = new_pid.unwrap_or_default();
+            let mut should_close = false;
             if let Some((writer, this_peer)) = rejected {
+                should_close = true;
                 if let Some(w) = writer {
                     w.send(json!({
                         "type": "peerRejected",
@@ -2712,12 +3149,12 @@ impl HostInner {
             for peer in replaced {
                 finish_closed_peer(peer, &format!("Peer {pid} replaced by updated connection"));
             }
-            return;
+            return should_close;
         }
 
         if ftype == "peerResponse" {
             let Some(request_id) = frame.get("requestId").and_then(Value::as_u64) else {
-                return;
+                return false;
             };
             let tx = {
                 let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -2739,6 +3176,7 @@ impl HostInner {
                 }
             }
         }
+        false
     }
 
     async fn handle_external_ipc_request(
@@ -2768,10 +3206,15 @@ impl HostInner {
 
         match self.route_ipc_action(&action, &params).await {
             Ok(result) => {
+                let outgoing = if action == "extractSecretGuarded" {
+                    result
+                } else {
+                    self.sanitize_sensitive_output(result)
+                };
                 writer.send(json!({
                     "id": id,
                     "success": true,
-                    "result": result,
+                    "result": outgoing,
                 }));
             }
             Err(err) => {
@@ -2861,7 +3304,7 @@ impl HostInner {
         }
         let delay_ms = {
             let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-            if mesh.reconnect_scheduled {
+            if mesh.reconnect_scheduled || mesh.peer_rejection_halted {
                 return;
             }
             mesh.role = HostRole::Starting;
@@ -2879,11 +3322,12 @@ impl HostInner {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            {
+            let halted = {
                 let mut mesh = this.mesh.lock().unwrap_or_else(|e| e.into_inner());
                 mesh.reconnect_scheduled = false;
-            }
-            if this.closed.load(Ordering::Acquire) {
+                mesh.peer_rejection_halted
+            };
+            if halted || this.closed.load(Ordering::Acquire) {
                 return;
             }
             if this.setup_ipc_or_join_leader(true).await.is_err()
@@ -2989,24 +3433,35 @@ impl HostInner {
                 .map_err(|e| e.to_string())?;
 
         let socket_path = self.socket_path.clone();
+        #[cfg(unix)]
+        crate::ipc_client::check_unix_socket_security(&socket_path).map_err(|e| e.to_string())?;
         let handshake_res = tokio::time::timeout(Duration::from_millis(HOST_LOCAL_WAIT_MS), async {
             let stream = connect_ipc_stream(&socket_path)
                 .await
                 .map_err(|e| format!("Native Host socket is already active ({e}): {}", socket_path.display()))?;
             let (mut reader_half, mut writer_half) = tokio::io::split(stream);
-            let mut line_reader = IncrementalLineReader::new(MAX_IPC_LINE_BYTES);
+            let mut line_reader = IncrementalLineReader::new(MAX_IPC_HANDSHAKE_LINE_BYTES);
 
+            let (init_locked, init_quarantined) = {
+                let g = self.guard_state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    g.sensitive_extraction_in_progress,
+                    g.browser_output_quarantined,
+                )
+            };
             let (sent_pid, sent_ext) = {
                 let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
-            let id = &mesh_guard.identity;
+                let id = &mesh_guard.identity;
                 (id.profile_id.clone(), id.extension_id.clone())
             };
-            let reg_payload = json!({
+            let mut reg_payload = json!({
                 "action": "__registerPeer",
                 "profileId": sent_pid,
                 "pid": std::process::id(),
                 "extensionId": sent_ext,
                 "startedAt": self.started_at_ms,
+                "sensitiveExtractionInProgress": init_locked,
+                "browserOutputQuarantined": init_quarantined,
             });
 
             let split_crypto = if client_cfg.policy == IpcTransportPolicy::CompatibilityLocalUnix {
@@ -3019,6 +3474,17 @@ impl HostInner {
                 writer_half.flush().await.ok();
                 None
             } else {
+                let peer_auth_kp = {
+                    let guard = self
+                        .pqc_server_cfg
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.as_ref().and_then(|c| c.server_auth_kp.clone())
+                }
+                .ok_or_else(|| {
+                    "Cnsa2Strict peer registration requires server-auth-key.json".to_string()
+                })?;
+
                 let mut sess = PqcIpcClientSession::new(client_cfg, None).map_err(|e| {
                     format!(
                         "Native Host socket is already active ({e}): {}",
@@ -3071,6 +3537,15 @@ impl HostInner {
                     )
                 })?;
 
+                let transcript_hash = sess
+                    .transcript_hash()
+                    .ok_or_else(|| "Missing PQC session transcript hash".to_string())?;
+                let peer_sig = peer_auth_kp
+                    .sign(PEER_REGISTER_DOMAIN, transcript_hash)
+                    .map_err(|e| format!("Failed signing peer registration: {e}"))?;
+                reg_payload["peerAuthSignature"] =
+                    serde_json::to_value(&peer_sig).map_err(|e| e.to_string())?;
+
                 let mut finish_bytes = serde_json::to_vec(&finish).map_err(|e| e.to_string())?;
                 finish_bytes.push(b'\n');
                 let reg_line = sess.encrypt_outgoing_frame_line(&reg_payload).map_err(|e| e.to_string())?;
@@ -3111,11 +3586,19 @@ impl HostInner {
                 })?),
                 None => raw_reg,
             };
-            if reg_msg.get("type").and_then(Value::as_str) != Some("peerRegistered") {
+            let reg_type = reg_msg.get("type").and_then(Value::as_str);
+            if reg_type != Some("peerRegistered") {
                 let err_msg = reg_msg
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("unexpected registration response");
+                if reg_type == Some("peerRejected") && is_permanent_peer_rejection(err_msg) {
+                    eprintln!(
+                        "Peer registration permanently rejected by leader ({err_msg}); halting automatic re-election until profileId changes"
+                    );
+                    let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
+                    mesh.peer_rejection_halted = true;
+                }
                 return Err(format!(
                     "Native Host socket is already active ({err_msg}): {}",
                     socket_path.display()
@@ -3142,6 +3625,8 @@ impl HostInner {
         ) = handshake_res;
         if rx_crypto.is_some() {
             line_reader.set_max_bytes(MAX_IPC_RESPONSE_LINE_BYTES);
+        } else {
+            line_reader.set_max_bytes(MAX_IPC_LINE_BYTES);
         }
 
         if self.closed.load(Ordering::Acquire) {
@@ -3151,8 +3636,8 @@ impl HostInner {
         }
 
         let (abort_tx, mut abort_rx) = oneshot::channel();
-        let (writer, writer_rx) = mpsc::unbounded_channel::<Value>();
-        let conn_writer = ConnectionWriter { tx: writer };
+        let (conn_writer, writer_rx, writer_signal) =
+            ConnectionWriter::channel(IPC_WRITER_QUEUE_CAPACITY);
 
         {
             let mut mesh = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -3165,8 +3650,9 @@ impl HostInner {
             mesh.leader_writer = Some(conn_writer.clone());
             mesh.leader_abort_tx = Some(abort_tx);
             mesh.reconnect_attempt = 0;
+            mesh.peer_rejection_halted = false;
         }
-        spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto);
+        spawn_ipc_writer_task(writer_half, writer_rx, tx_crypto, writer_signal);
 
         let (cur_pid, cur_ext) = {
             let mesh_guard = self.mesh.lock().unwrap_or_else(|e| e.into_inner());
@@ -3183,9 +3669,12 @@ impl HostInner {
 
         let this = Arc::clone(self);
         tokio::spawn(async move {
+            let mut halt_reelection = false;
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut abort_rx => break,
+                    _ = conn_writer.wait_backpressured() => break,
                     read_res = line_reader.read_next_line(&mut reader_half) => {
                         match read_res {
                             Ok(Some(line)) => {
@@ -3205,19 +3694,35 @@ impl HostInner {
                                         _ => continue,
                                     },
                                 };
-                                if msg_map.get("type").and_then(Value::as_str) == Some("peerRequest") {
-                                    let req_id = msg_map.get("requestId").cloned().unwrap_or(Value::Null);
-                                    let action = msg_map.get("action").and_then(Value::as_str).map(str::to_string);
-                                    let params = msg_map
-                                        .get("params")
-                                        .and_then(Value::as_object)
-                                        .cloned()
-                                        .unwrap_or_default();
-                                    let peer_this = Arc::clone(&this);
-                                    let w = conn_writer.clone();
-                                    tokio::spawn(async move {
-                                        peer_this.execute_peer_request(&w, req_id, action.as_deref(), &params).await;
-                                    });
+                                match msg_map.get("type").and_then(Value::as_str) {
+                                    Some("peerRejected") => {
+                                        let err_msg = msg_map
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("peer rejected by leader");
+                                        if is_permanent_peer_rejection(err_msg) {
+                                            eprintln!(
+                                                "Peer permanently rejected by leader ({err_msg}); halting automatic re-election until profileId changes"
+                                            );
+                                            halt_reelection = true;
+                                        }
+                                        break;
+                                    }
+                                    Some("peerRequest") => {
+                                        let req_id = msg_map.get("requestId").cloned().unwrap_or(Value::Null);
+                                        let action = msg_map.get("action").and_then(Value::as_str).map(str::to_string);
+                                        let params = msg_map
+                                            .get("params")
+                                            .and_then(Value::as_object)
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let peer_this = Arc::clone(&this);
+                                        let w = conn_writer.clone();
+                                        tokio::spawn(async move {
+                                            peer_this.execute_peer_request(&w, req_id, action.as_deref(), &params).await;
+                                        });
+                                    }
+                                    _ => {}
                                 }
                             }
                             Ok(None) | Err(_) => break,
@@ -3229,8 +3734,12 @@ impl HostInner {
                 let mut mesh = this.mesh.lock().unwrap_or_else(|e| e.into_inner());
                 mesh.leader_writer = None;
                 mesh.leader_abort_tx = None;
+                if halt_reelection {
+                    mesh.role = HostRole::Starting;
+                    mesh.peer_rejection_halted = true;
+                }
             }
-            if !this.closed.load(Ordering::Acquire) {
+            if !halt_reelection && !this.closed.load(Ordering::Acquire) {
                 this.schedule_leader_reelection();
             }
         });
@@ -3287,9 +3796,15 @@ impl HostInner {
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
+                            let Ok(permit) = this.ipc_conn_semaphore.clone().try_acquire_owned()
+                            else {
+                                drop(stream);
+                                continue;
+                            };
                             let client_this = Arc::clone(&this);
                             let cfg = srv_cfg.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 client_this.serve_ipc_connection(stream, cfg).await;
                             });
                         }
@@ -3383,150 +3898,211 @@ impl HostInner {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (mut reader_half, mut writer_half) = tokio::io::split(stream);
-        let mut line_reader = IncrementalLineReader::new(MAX_IPC_LINE_BYTES);
-
-        let (rx_crypto, tx_crypto): (Option<PqcFrameReader>, Option<PqcFrameWriter>) =
-            if srv_cfg.policy == IpcTransportPolicy::CompatibilityLocalUnix {
-                (None, None)
-            } else {
-                let mut sess = PqcIpcServerSession::new(
-                    srv_cfg
-                        .server_auth_kp
-                        .expect("server_auth_kp required in strict mode"),
-                    srv_cfg.floor,
-                    srv_cfg.pinned_client_vks,
-                    srv_cfg.policy_manifest,
-                );
-                tokio::time::timeout(Duration::from_millis(HOST_LOCAL_WAIT_MS), async {
-                    loop {
-                        let line = match line_reader.read_next_line(&mut reader_half).await {
-                            Ok(Some(l)) => l,
-                            Ok(None) | Err(_) => return None,
-                        };
-                        if line.iter().all(|b| b.is_ascii_whitespace()) {
-                            continue;
-                        }
-                        let Ok(parsed) = serde_json::from_slice::<Value>(&line) else {
-                            let _ = write_plain_json_line(
-                                &mut writer_half,
-                                &json!({ "success": false, "error": "Invalid IPC JSON payload" }),
-                            )
-                            .await;
-                            return None;
-                        };
-                        if !parsed.is_object() {
-                            let _ = write_plain_json_line(
-                                &mut writer_half,
-                                &json!({ "success": false, "error": "Invalid IPC JSON payload" }),
-                            )
-                            .await;
-                            return None;
-                        }
-
-                        let step = tokio::task::spawn_blocking(move || {
-                            let reply = sess.handle_handshake_object(&parsed);
-                            (sess, reply)
-                        })
+        let is_strict = srv_cfg.policy != IpcTransportPolicy::CompatibilityLocalUnix;
+        let mut line_reader = IncrementalLineReader::new(if is_strict {
+            MAX_IPC_HANDSHAKE_LINE_BYTES
+        } else {
+            MAX_IPC_LINE_BYTES
+        });
+        let server_auth_vk = srv_cfg.server_auth_kp.as_ref().map(|kp| kp.verifying_key());
+        let (rx_crypto, tx_crypto): (Option<PqcFrameReader>, Option<PqcFrameWriter>) = if !is_strict
+        {
+            (None, None)
+        } else {
+            let mut sess = PqcIpcServerSession::new(
+                srv_cfg
+                    .server_auth_kp
+                    .expect("server_auth_kp required in strict mode"),
+                srv_cfg.floor,
+                srv_cfg.pinned_client_vks,
+                srv_cfg.policy_manifest,
+            );
+            tokio::time::timeout(Duration::from_millis(HOST_LOCAL_WAIT_MS), async {
+                loop {
+                    let line = match line_reader.read_next_line(&mut reader_half).await {
+                        Ok(Some(l)) => l,
+                        Ok(None) | Err(_) => return None,
+                    };
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    let Ok(parsed) = serde_json::from_slice::<Value>(&line) else {
+                        let _ = write_plain_json_line(
+                            &mut writer_half,
+                            &json!({ "success": false, "error": "Invalid IPC JSON payload" }),
+                        )
                         .await;
-                        let Ok((returned_sess, reply_res)) = step else {
-                            return None;
-                        };
-                        sess = returned_sess;
+                        return None;
+                    };
+                    if !parsed.is_object() {
+                        let _ = write_plain_json_line(
+                            &mut writer_half,
+                            &json!({ "success": false, "error": "Invalid IPC JSON payload" }),
+                        )
+                        .await;
+                        return None;
+                    }
 
-                        match reply_res {
-                            Ok(Some(reply_val)) => {
-                                if write_plain_json_line(&mut writer_half, &reply_val)
-                                    .await
-                                    .is_err()
-                                {
-                                    return None;
-                                }
-                            }
-                            Ok(None) => {
-                                if sess.is_authenticated() {
-                                    return sess
-                                        .into_split_authenticated()
-                                        .ok()
-                                        .map(|(r, w)| (Some(r), Some(w)));
-                                }
-                            }
-                            Err(err) => {
-                                let _ = write_plain_json_line(
-                                    &mut writer_half,
-                                    &json!({ "success": false, "error": err.to_string() }),
-                                )
-                                .await;
+                    let step = tokio::task::spawn_blocking(move || {
+                        let reply = sess.handle_handshake_object(&parsed);
+                        (sess, reply)
+                    })
+                    .await;
+                    let Ok((returned_sess, reply_res)) = step else {
+                        return None;
+                    };
+                    sess = returned_sess;
+
+                    match reply_res {
+                        Ok(Some(reply_val)) => {
+                            if write_plain_json_line(&mut writer_half, &reply_val)
+                                .await
+                                .is_err()
+                            {
                                 return None;
                             }
                         }
+                        Ok(None) => {
+                            if sess.is_authenticated() {
+                                return sess
+                                    .into_split_authenticated()
+                                    .ok()
+                                    .map(|(r, w)| (Some(r), Some(w)));
+                            }
+                        }
+                        Err(err) => {
+                            let _ = write_plain_json_line(
+                                &mut writer_half,
+                                &json!({ "success": false, "error": err.to_string() }),
+                            )
+                            .await;
+                            return None;
+                        }
                     }
-                })
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or((None, None))
-            };
-        if srv_cfg.policy != IpcTransportPolicy::CompatibilityLocalUnix {
-            if rx_crypto.is_none() || tx_crypto.is_none() {
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or((None, None))
+        };
+        if is_strict {
+            if rx_crypto.is_none() || tx_crypto.is_none() || server_auth_vk.is_none() {
                 return;
             }
             line_reader.set_max_bytes(MAX_IPC_RESPONSE_LINE_BYTES);
         }
 
-        let (tx, rx) = mpsc::unbounded_channel::<Value>();
-        let writer = ConnectionWriter { tx };
+        let (writer, rx, writer_signal) = ConnectionWriter::channel(IPC_WRITER_QUEUE_CAPACITY);
         let (abort_tx, mut abort_rx) = oneshot::channel::<()>();
         let mut abort_tx_opt = Some(abort_tx);
-        spawn_ipc_writer_task(writer_half, rx, tx_crypto);
+        spawn_ipc_writer_task(writer_half, rx, tx_crypto, writer_signal);
 
         let mut rx_crypto = rx_crypto;
         let mut peer_conn_id: Option<u64> = None;
+        let mut has_handled_ordinary_request = false;
+        let mut compat_first_line_pending = !is_strict;
 
         loop {
-            tokio::select! {
-                _ = &mut abort_rx => break,
-                read_res = line_reader.read_next_line(&mut reader_half) => {
-                    let line = match read_res {
-                        Ok(Some(l)) => l,
-                        Ok(None) | Err(_) => break,
-                    };
-                    if line.iter().all(|b| b.is_ascii_whitespace()) {
-                        continue;
-                    }
-                    let msg_map = match rx_crypto.as_mut() {
-                        Some(rx) => match rx.decrypt_incoming_frame_bytes(&line) {
-                            Ok(m) => m,
-                            Err(_) => break,
-                        },
-                        None => match serde_json::from_slice::<Value>(&line) {
-                            Ok(Value::Object(m)) => m,
-                            _ => {
-                                writer.send(json!({ "success": false, "error": "Invalid IPC JSON payload" }));
-                                continue;
-                            }
-                        },
-                    };
-
-                    if let Some(cid) = peer_conn_id {
-                        self.handle_peer_control_frame(cid, &msg_map);
-                        continue;
-                    }
-
-                    if msg_map.get("action").and_then(Value::as_str) == Some("__registerPeer") {
-                        peer_conn_id = self.accept_peer_registration(&writer, &msg_map, abort_tx_opt.take());
-                        if peer_conn_id.is_none() {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    let req_this = Arc::clone(&self);
-                    let w = writer.clone();
-                    tokio::spawn(async move {
-                        req_this.handle_external_ipc_request(&w, msg_map).await;
-                    });
-                }
+            if writer.is_backpressured() {
+                break;
             }
+            let line = if compat_first_line_pending {
+                tokio::select! {
+                    biased;
+                    _ = &mut abort_rx => break,
+                    _ = writer.wait_backpressured() => break,
+                    read_res = tokio::time::timeout(
+                        Duration::from_millis(HOST_LOCAL_WAIT_MS),
+                        line_reader.read_next_line(&mut reader_half),
+                    ) => {
+                        match read_res {
+                            Ok(Ok(Some(l))) => l,
+                            _ => break,
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = &mut abort_rx => break,
+                    _ = writer.wait_backpressured() => break,
+                    read_res = line_reader.read_next_line(&mut reader_half) => {
+                        match read_res {
+                            Ok(Some(l)) => l,
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            };
+            if line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            if compat_first_line_pending {
+                compat_first_line_pending = false;
+                line_reader.set_max_bytes(MAX_IPC_LINE_BYTES);
+            }
+            let msg_map = match rx_crypto.as_mut() {
+                Some(rx) => match rx.decrypt_incoming_frame_bytes(&line) {
+                    Ok(m) => m,
+                    Err(_) => break,
+                },
+                None => match serde_json::from_slice::<Value>(&line) {
+                    Ok(Value::Object(m)) => m,
+                    _ => {
+                        has_handled_ordinary_request = true;
+                        writer
+                            .send(json!({ "success": false, "error": "Invalid IPC JSON payload" }));
+                        continue;
+                    }
+                },
+            };
+
+            if let Some(cid) = peer_conn_id {
+                if self.handle_peer_control_frame(cid, &msg_map) {
+                    break;
+                }
+                continue;
+            }
+
+            if msg_map.get("action").and_then(Value::as_str) == Some("__registerPeer") {
+                if has_handled_ordinary_request {
+                    writer.send(json!({
+                        "type": "peerRejected",
+                        "success": false,
+                        "error": "__registerPeer is only allowed as the first request on a connection",
+                    }));
+                    break;
+                }
+                let auth_mode = if is_strict {
+                    let (Some(vk), Some(rx)) = (server_auth_vk.as_ref(), rx_crypto.as_ref()) else {
+                        break;
+                    };
+                    PeerAuthMode::Strict {
+                        server_vk: vk,
+                        transcript_hash: rx.transcript_hash(),
+                    }
+                } else {
+                    PeerAuthMode::Compat
+                };
+                peer_conn_id = self.accept_peer_registration(
+                    &writer,
+                    &msg_map,
+                    abort_tx_opt.take(),
+                    auth_mode,
+                );
+                if peer_conn_id.is_none() {
+                    break;
+                }
+                continue;
+            }
+
+            has_handled_ordinary_request = true;
+            let req_this = Arc::clone(&self);
+            let w = writer.clone();
+            tokio::spawn(async move {
+                req_this.handle_external_ipc_request(&w, msg_map).await;
+            });
         }
 
         if let Some(cid) = peer_conn_id {
@@ -3714,22 +4290,31 @@ fn parse_tab_probe(value: &Value) -> Option<TabProbeOutcome> {
 
 fn spawn_ipc_writer_task<W>(
     mut writer_half: W,
-    mut rx: mpsc::UnboundedReceiver<Value>,
+    mut rx: mpsc::Receiver<Value>,
     mut tx_crypto: Option<PqcFrameWriter>,
+    backpressure: WriterBackpressure,
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        while let Some(payload) = rx.recv().await {
+        loop {
+            let payload = tokio::select! {
+                biased;
+                _ = backpressure.wait() => break,
+                item = rx.recv() => match item {
+                    Some(p) => p,
+                    None => break,
+                },
+            };
             let bytes = match tx_crypto.as_mut() {
                 Some(tx) => match tx.encrypt_outgoing_frame_line(&payload) {
-                    Ok(line) => line,
+                    Ok(line) => Zeroizing::new(line),
                     Err(_) => break,
                 },
                 None => match serde_json::to_vec(&payload) {
                     Ok(mut v) => {
                         v.push(b'\n');
-                        v
+                        Zeroizing::new(v)
                     }
                     Err(_) => break,
                 },
@@ -3966,11 +4551,16 @@ mod windows_pipe {
                 break;
             }
             let connected = current;
-            let host_conn = Arc::clone(&host);
-            let cfg_conn = srv_cfg.clone();
-            tokio::spawn(async move {
-                host_conn.serve_ipc_connection(connected, cfg_conn).await;
-            });
+            if let Ok(permit) = host.ipc_conn_semaphore.clone().try_acquire_owned() {
+                let host_conn = Arc::clone(&host);
+                let cfg_conn = srv_cfg.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    host_conn.serve_ipc_connection(connected, cfg_conn).await;
+                });
+            } else {
+                drop(connected);
+            }
             current = match ServerOptions::new().create(&pipe_path) {
                 Ok(next) => next,
                 Err(_) => break,
@@ -4085,6 +4675,30 @@ fn annotate_tab_result(action: &str, result: Value, profile_id: &str) -> Value {
         }
     }
     result
+}
+
+fn annotate_batch_result(batch_result: Value, profile_id: &str) -> Value {
+    let Value::Object(mut obj) = batch_result else {
+        return batch_result;
+    };
+    if let Some(Value::Array(results)) = obj.get_mut("results") {
+        for entry in results.iter_mut() {
+            if let Some(entry_obj) = entry.as_object_mut() {
+                let act = entry_obj
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(res) = entry_obj.remove("result") {
+                    entry_obj.insert(
+                        "result".to_string(),
+                        annotate_tab_result(&act, res, profile_id),
+                    );
+                }
+            }
+        }
+    }
+    Value::Object(obj)
 }
 
 fn batch_items_of<'a>(action: &str, params: &'a Map<String, Value>) -> Result<&'a [Value], String> {
@@ -4214,4 +4828,139 @@ pub async fn run_native_host_cli(argv: &[String]) -> i32 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_frame(r: &mut tokio::io::DuplexStream) -> Option<Value> {
+        let mut len_buf = [0u8; 4];
+        r.read_exact(&mut len_buf).await.ok()?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body).await.ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    async fn write_frame(w: &mut tokio::io::DuplexStream, msg: &Value) {
+        let body = serde_json::to_vec(msg).unwrap();
+        let len = (body.len() as u32).to_le_bytes();
+        w.write_all(&len).await.unwrap();
+        w.write_all(&body).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn extraction_lock_guard_quarantines_only_when_dropped_after_admission() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sock = tmp.path().join("drop-guard.sock");
+        let empty_pqc = tmp.path().join("no-pqc");
+
+        // Case 1: dropped during admission (before evaluateOnPage) -> lock cleared, NOT quarantined.
+        {
+            let (host_in, _chrome_in_tx) = tokio::io::duplex(64 * 1024);
+            let (mut chrome_out_rx, host_out) = tokio::io::duplex(64 * 1024);
+            let handle = start_native_host_with_stdio(
+                Some(sock.clone()),
+                Some(empty_pqc.clone()),
+                &[],
+                host_in,
+                host_out,
+            );
+            let inner = Arc::clone(&handle.inner);
+            let (seen_tx, seen_rx) = oneshot::channel();
+            let reader = tokio::spawn(async move {
+                if let Some(msg) = read_frame(&mut chrome_out_rx).await {
+                    assert_eq!(msg["action"], "preflightSecretTarget");
+                    let _ = seen_tx.send(());
+                }
+            });
+            let params: Map<String, Value> = serde_json::from_value(json!({
+                "tabId": 10,
+                "selector": "#s"
+            }))
+            .unwrap();
+            let task = tokio::spawn(async move { inner.extract_secret_guarded(&params).await });
+            seen_rx.await.unwrap();
+            task.abort();
+            let _ = task.await;
+            let snap = handle.liveness_snapshot();
+            assert_eq!(snap["sensitiveExtractionInProgress"], json!(false));
+            assert_eq!(snap["browserOutputQuarantined"], json!(false));
+            reader.abort();
+            handle.close();
+        }
+
+        // Case 2: dropped after admission (during evaluateOnPage) -> lock cleared AND quarantined.
+        {
+            let (host_in, mut chrome_in_tx) = tokio::io::duplex(64 * 1024);
+            let (mut chrome_out_rx, host_out) = tokio::io::duplex(64 * 1024);
+            let handle =
+                start_native_host_with_stdio(Some(sock), Some(empty_pqc), &[], host_in, host_out);
+            let inner = Arc::clone(&handle.inner);
+            let (eval_tx, eval_rx) = oneshot::channel();
+            let reader = tokio::spawn(async move {
+                let mut eval_tx = Some(eval_tx);
+                while let Some(msg) = read_frame(&mut chrome_out_rx).await {
+                    match msg["action"].as_str().unwrap_or("") {
+                        "preflightSecretTarget" => {
+                            write_frame(
+                                &mut chrome_in_tx,
+                                &json!({ "id": msg["id"], "result": { "tabId": msg["targetTabId"] } }),
+                            )
+                            .await;
+                        }
+                        "evaluateOnPage" => {
+                            if let Some(tx) = eval_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let params: Map<String, Value> = serde_json::from_value(json!({
+                "tabId": 10,
+                "selector": "#s"
+            }))
+            .unwrap();
+            let task = tokio::spawn(async move { inner.extract_secret_guarded(&params).await });
+            eval_rx.await.unwrap();
+            task.abort();
+            let _ = task.await;
+            let snap = handle.liveness_snapshot();
+            assert_eq!(snap["sensitiveExtractionInProgress"], json!(false));
+            assert_eq!(snap["browserOutputQuarantined"], json!(true));
+            reader.abort();
+            handle.close();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn join_leader_refuses_insecure_unix_socket_before_connecting() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sock = tmp.path().join("loose-leader.sock");
+        let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let empty_pqc = tmp.path().join("no-pqc");
+        let (host_in, _chrome_in_tx) = tokio::io::duplex(4096);
+        let (_chrome_out_rx, host_out) = tokio::io::duplex(4096);
+        let handle = start_native_host_with_stdio(
+            Some(sock.clone()),
+            Some(empty_pqc),
+            &[],
+            host_in,
+            host_out,
+        );
+        let err = handle.inner.join_leader().await.unwrap_err();
+        assert!(
+            err.contains("insecure permissions") || err.contains("refused IPC socket"),
+            "join_leader must refuse loose-mode socket before connecting, got: {err}"
+        );
+        handle.close();
+    }
 }

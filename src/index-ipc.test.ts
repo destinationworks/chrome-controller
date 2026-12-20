@@ -133,6 +133,7 @@ async function startCompatHost(
   });
 
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  if (process.platform !== 'win32') fs.chmodSync(socketPath, 0o600);
   process.env.CHROME_CONTROLLER_SOCKET = socketPath;
   const close = () =>
     new Promise<void>((resolve) => {
@@ -161,7 +162,9 @@ async function staleSocket(): Promise<string> {
   const stalePath = path.join(tmpDir, `stale${socketCounter++}.sock`);
   const server = net.createServer();
   await new Promise<void>((resolve) => server.listen(livePath, resolve));
+  if (process.platform !== 'win32') fs.chmodSync(livePath, 0o600);
   fs.linkSync(livePath, stalePath);
+  if (process.platform !== 'win32') fs.chmodSync(stalePath, 0o600);
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return stalePath;
 }
@@ -319,6 +322,7 @@ test('a connection dropped while writing 8 MB is a protocol error and not replay
     setTimeout(() => socket.destroy(), 30);
   });
   await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  if (process.platform !== 'win32') fs.chmodSync(socketPath, 0o600);
   cleanups.add(() => new Promise<void>((resolve) => server.close(() => resolve())));
   process.env.CHROME_CONTROLLER_SOCKET = socketPath;
   allowRelay();
@@ -403,13 +407,20 @@ test('CHROME_CONTROLLER_URL skips non-sensitive IPC even when a host is listenin
 
 // ── Health ───────────────────────────────────────────────────────────────────
 
-test('health probes queryTabs, consults hostPing on refusal, and never switches to relay', async () => {
-  const host = await startCompatHost((_req, socket) => {
-    socket.write(JSON.stringify({ success: true, result: [] }) + '\n');
+test('health probes hostPing first, short-circuits locks/quarantine, and never switches to relay', async () => {
+  const host = await startCompatHost((req, socket) => {
+    if (req.action === 'hostPing') {
+      socket.write(JSON.stringify({ success: true, result: { pong: true, chromeConnected: true } }) + '\n');
+    } else {
+      socket.write(JSON.stringify({ success: true, result: [] }) + '\n');
+    }
   });
   const ok = parsed(await loadTools()['chrome_controller_health'].execute('c1', {}, undefined));
   assert.deepEqual(ok, { success: true, extensionConnected: true, mode: 'NativeMessagingIPC' });
-  assert.deepEqual(host.requests, [{ action: 'queryTabs', timeoutMs: HEALTH_CHROME_WAIT_MS }]);
+  assert.deepEqual(host.requests, [
+    { action: 'hostPing', id: 1 },
+    { action: 'queryTabs', timeoutMs: HEALTH_CHROME_WAIT_MS },
+  ]);
   assert.deepEqual(relayCalls, []);
 
   const refusing = await startCompatHost((req, socket) => {
@@ -421,7 +432,7 @@ test('health probes queryTabs, consults hostPing on refusal, and never switches 
         }) + '\n',
       );
     } else {
-      socket.write(JSON.stringify({ success: false, error: 'Browser output is locked during guarded extraction' }) + '\n');
+      socket.write(JSON.stringify({ success: false, error: 'queryTabs must not run while locked' }) + '\n');
     }
   });
   allowRelay();
@@ -434,7 +445,7 @@ test('health probes queryTabs, consults hostPing on refusal, and never switches 
     sensitiveExtractionInProgress: true,
     browserOutputQuarantined: false,
   });
-  assert.deepEqual(refusing.requests.map((r) => r.action), ['queryTabs', 'hostPing']);
+  assert.deepEqual(refusing.requests.map((r) => r.action), ['hostPing']);
   assert.deepEqual(relayCalls, []);
 });
 
@@ -443,12 +454,16 @@ test('health handles hostPing failure, wedged host timeout, and allowed missing-
     if (req.action === 'hostPing') socket.destroy();
     else socket.write(JSON.stringify({ success: false }) + '\n');
   });
-  const defaultErr = parsed(await loadTools()['chrome_controller_health'].execute('c1', {}, undefined));
-  assert.deepEqual(defaultErr, {
+  allowRelay();
+  const closedErr = parsed(await loadTools()['chrome_controller_health'].execute('c1', {}, undefined));
+  assert.deepEqual(closedErr, {
     success: false,
+    hostState: 'error',
+    extensionConnected: false,
     mode: 'NativeMessagingIPC',
-    error: 'Native host answered queryTabs with success:false',
+    error: 'Host closed connection without answering hostPing.',
   });
+  assert.deepEqual(relayCalls, []);
 
   await startCompatHost(() => {});
   allowRelay();
@@ -623,4 +638,40 @@ test('live CNSA 2.0 PQC round-trip: Pi -> Rust call -> Rust native-host -> Chrom
   const res = parsed(await tools['chrome_query_tabs'].execute('live_1', { mode: 'full' }, undefined));
   assert.equal(res.success, true);
   assert.deepEqual(res.result, { livePqc: true, echoAction: 'queryTabs' });
+});
+
+test('pi_bridge rejects ipcTimeoutMs 0, strips op/ipcTimeoutMs, and filters null tabId/profileId', async () => {
+  const zeroFlag = await new Promise<number | null>((resolve) => {
+    const p = spawn(RUST_BIN, ['call', '--op', 'health', '--ipc-timeout-ms', '0'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    p.stdin.end('{}');
+    p.once('close', (code) => resolve(code));
+  });
+  assert.equal(zeroFlag, 2);
+
+  const zeroJson = await new Promise<number | null>((resolve) => {
+    const p = spawn(RUST_BIN, ['call', '--op', 'health'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    p.stdin.end(JSON.stringify({ ipcTimeoutMs: 0 }));
+    p.once('close', (code) => resolve(code));
+  });
+  assert.equal(zeroJson, 2);
+
+  const host = await startCompatHost((_req, socket) => {
+    socket.write(JSON.stringify({ success: true, result: { ok: true } }) + '\n');
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const p = spawn(RUST_BIN, ['call'], { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    p.stdin.end(JSON.stringify({ op: 'request', ipcTimeoutMs: 1000, action: 'queryTabs' }));
+    p.once('close', (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+  });
+  assert.equal(host.requests[0].op, undefined);
+  assert.equal(host.requests[0].ipcTimeoutMs, undefined);
+
+  await new Promise<void>((resolve, reject) => {
+    const p = spawn(RUST_BIN, ['call', '--op', 'extract-content'], { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
+    p.stdin.end(JSON.stringify({ args: { tabId: null, profileId: null } }));
+    p.once('close', (code) => (code === 0 ? resolve() : reject(new Error(`exit ${code}`))));
+  });
+  assert.equal('tabId' in host.requests[1], false);
+  assert.equal('profileId' in host.requests[1], false);
 });
