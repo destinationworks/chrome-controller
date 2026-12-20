@@ -8,8 +8,8 @@ use chrome_controller::ipc_client::{
     IncrementalLineReader, MAX_IPC_TIMEOUT_MS,
 };
 use chrome_controller::pqc::{
-    aes256_gcm_open_bytes, aes256_gcm_seal, cnsa2_strict_floor, HybridSigningKeypair,
-    IpcTransportPolicy, PqcClientConfig, PqcIpcServerSession,
+    aes256_gcm_open_bytes, aes256_gcm_seal, cnsa2_strict_floor, encode_hex, random_bytes,
+    HybridSigningKeypair, IpcTransportPolicy, PqcClientConfig, PqcIpcServerSession,
 };
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -990,21 +990,29 @@ fn guarded_extraction_rejects_invalid_ttl_and_expression_breakouts() {
 fn guarded_expressions_remove_global_symbols_bind_once_and_align_patterns() {
     let secret = "Top$ecret!42";
     let quoted_secret = serde_json::to_string(secret).unwrap();
-    let nonce = "0123456789abcdef0123456789abcdef";
+    let nonce_bytes = random_bytes::<16>().unwrap();
+    let nonce = encode_hex(&*nonce_bytes);
 
     let ext_expr = build_guarded_extraction_expression_with_nonce(
         json!({ "selector": "#secret-box" }).as_object().unwrap(),
-        nonce,
+        &nonce,
     )
     .unwrap();
     assert!(!ext_expr.contains("Symbol.for("));
-    assert!(ext_expr.contains(nonce));
+    assert!(ext_expr.contains(&nonce));
     assert!(ext_expr.contains("encodeURIComponent"));
     assert!(ext_expr.contains("JSON.stringify"));
     assert!(ext_expr.contains("64") && ext_expr.contains("76") && ext_expr.contains("80"));
+    let mut non_hex_nonce = nonce.clone();
+    non_hex_nonce.push('!');
     assert!(build_guarded_extraction_expression_with_nonce(
         json!({ "selector": "#secret-box" }).as_object().unwrap(),
-        "not-hex!",
+        &non_hex_nonce,
+    )
+    .is_err());
+    assert!(build_guarded_extraction_expression_with_nonce(
+        json!({ "selector": "#secret-box" }).as_object().unwrap(),
+        &nonce[..15],
     )
     .is_err());
 

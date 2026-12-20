@@ -1478,11 +1478,11 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
       const encoder = new TextEncoder();
       collected = await new Promise((resolve, reject) => {
         let settled = false;
-        let timerId = null;
+        let activeSleep = null;
         const finish = (err) => {
           if (settled) return;
           settled = true;
-          if (timerId !== null) clearTimeout(timerId);
+          activeSleep?.cancel();
           chrome.debugger.onEvent.removeListener(onEvent);
           chrome.debugger?.onDetach?.removeListener(onDetach);
           chrome.tabs?.onRemoved?.removeListener(onRemoved);
@@ -1538,7 +1538,9 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
         chrome.debugger.onEvent.addListener(onEvent);
         chrome.debugger?.onDetach?.addListener(onDetach);
         chrome.tabs?.onRemoved?.addListener(onRemoved);
-        timerId = setTimeout(() => {
+        activeSleep = createCancellableSleep(timeout);
+        void activeSleep.promise.then(() => {
+          if (settled) return;
           if (!context?.sensitive) {
             const lock = browserOutputLock(context?.epoch);
             if (lock) {
@@ -1547,7 +1549,7 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
             }
           }
           finish();
-        }, timeout);
+        });
       });
     } finally {
       if (runtimeEnabled && !detachedOrClosed) {
