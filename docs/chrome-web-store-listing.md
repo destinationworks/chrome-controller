@@ -87,11 +87,11 @@ TRANSPARENCY & PRIVACY
 • Privacy policy: https://github.com/destinationworks/chrome-controller/blob/main/PRIVACY.md
 
 ------------------------------------------------------------
-WHAT'S NEW IN 1.4.0
+WHAT'S NEW IN 1.4.1
 ------------------------------------------------------------
-• Single-binary Rust local bridge: Native Messaging host, MCP server, watchdog, relay, and CNSA 2.0 post-quantum IPC with SLH-DSA root pinning in one compiled binary (~5 ms cold MCP startup).
-• Stable binary installer: npm run reinstall installs to ~/.chrome-controller/bin/chrome-controller (with .previous rollback) and cleans Cargo's target/ directory automatically.
-• Reliable multi-profile guarded routing under Chrome latency, with metadata-only target admission fallback when a profile holds a protected tab and clean SIGTERM shutdown of the native host.
+• Hardened security & output locking: tightened guarded extraction expression lexing (postfix ++/--), added sensitive contenteditable redaction, Shadow DOM Alt+O and typing-mask support, pre-flight frame-size checks, and output-lock re-checks in cleanupManagedTabs.
+• More reliable console logging and HUD state: registered Debugger listeners before Runtime.enable so buffered logs are captured, refcounted concurrent Runtime.disable calls, fixed MV3 cold-start overlay preference races, and enforced captureVideo frame-count and getConsoleLogs timeoutMs parity.
+• Reliability fixes across the local bridge: closed backpressured IPC sockets cleanly to prevent descriptor leaks, fixed multi-profile guarded capacity/reservation and batch probe-jitter handling, prevented MCP shutdown hangs on stalled stdout, and resolved all CodeQL alerts.
 • No new permissions.
 ```
 

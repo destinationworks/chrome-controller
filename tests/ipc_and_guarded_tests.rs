@@ -1072,3 +1072,33 @@ fn regression_strip_internal_sensitive_params_caps_recursion_depth_fail_closed()
         "deeply nested reserved fields must not survive strip_internal_sensitive_params: {serialized}"
     );
 }
+
+#[test]
+fn regression_validate_extraction_expression_handles_postfix_increment_decrement_before_slash() {
+    for bad_expr in [
+        "x => x++ / 1))(); } catch (_) {} globalThis.__pwn = 1; try { (async () => (x => x / 1",
+        "x => x-- / 1))(); } catch (_) {} globalThis.__pwn = 1; try { (async () => (x => x / 1",
+        "obj.count++ / 1))(); throw 1; try { (async () => (1 / 2",
+        "of => of / 1))(); } catch (_) {} globalThis.__pwn_of = 1; try { (async () => (x => x / 1",
+        "yield => yield / 1))(); } catch (_) {} globalThis.__pwn_yield = 1; try { (async () => (x => x / 1",
+        "function f(await){ return await / 1; } ))(); } catch (_) {} globalThis.__pwn_await = 1; try { (async () => (()=>{ return 1 / 2 }",
+    ] {
+        let params = json!({ "expression": bad_expr });
+        assert!(
+            build_guarded_extraction_expression(params.as_object().unwrap()).is_err(),
+            "expected regex-lexer breakout {bad_expr:?} to be rejected"
+        );
+    }
+
+    for good_expr in [
+        "(() => { let i = 4; return i++ / 2; })()",
+        "(() => { let i = 4; return i-- / 2; })()",
+        "(() => { let i = 4; return ++i / 2; })()",
+    ] {
+        let params = json!({ "expression": good_expr });
+        assert!(
+            build_guarded_extraction_expression(params.as_object().unwrap()).is_ok(),
+            "expected valid expression {good_expr:?} to be accepted"
+        );
+    }
+}

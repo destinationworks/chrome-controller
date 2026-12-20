@@ -1304,8 +1304,23 @@ where
     .await
 }
 
-async fn send_out(out_tx: &mpsc::Sender<Value>, msg: Value) -> bool {
-    out_tx.send(msg).await.is_ok()
+async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    let _ = rx.changed().await;
+}
+
+async fn send_out(
+    out_tx: &mpsc::Sender<Value>,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    msg: Value,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => false,
+        res = out_tx.send(msg) => res.is_ok(),
+    }
 }
 
 /// Runs the MCP JSON-RPC 2.0 stdio transport with bounded queues, concurrency
@@ -1320,8 +1335,15 @@ pub async fn run_mcp_server_with_stdio_and_shutdown<R, W, S>(
 where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
-    S: Future<Output = ()> + Send,
+    S: Future<Output = ()> + Send + 'static,
 {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_task_tx = shutdown_tx.clone();
+    let shutdown_task = tokio::spawn(async move {
+        shutdown.await;
+        let _ = shutdown_task_tx.send(true);
+    });
+    let mut writer_shutdown_rx = shutdown_rx.clone();
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(MCP_STDOUT_CHANNEL_CAPACITY);
     let writer_handle = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -1329,10 +1351,20 @@ where
                 continue;
             };
             bytes.push(b'\n');
-            if output.write_all(&bytes).await.is_err() {
+            let write_ok = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut writer_shutdown_rx) => false,
+                res = output.write_all(&bytes) => res.is_ok(),
+            };
+            if !write_ok {
                 break;
             }
-            if output.flush().await.is_err() {
+            let flush_ok = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut writer_shutdown_rx) => false,
+                res = output.flush() => res.is_ok(),
+            };
+            if !flush_ok {
                 break;
             }
         }
@@ -1346,10 +1378,10 @@ where
     let mut next_gen: u64 = 1;
     let mut buf = [0u8; 32 * 1024];
     let mut abort_all_now = false;
-    tokio::pin!(shutdown);
 
     struct McpLineContext<'a> {
         out_tx: &'a mpsc::Sender<Value>,
+        shutdown_rx: &'a mut tokio::sync::watch::Receiver<bool>,
         run_command: &'a CommandRunner,
         socket_path_override: &'a Option<PathBuf>,
         semaphore: &'a Arc<Semaphore>,
@@ -1360,6 +1392,7 @@ where
 
     async fn process_line(raw_line: &[u8], ctx: &mut McpLineContext<'_>) -> bool {
         let out_tx = ctx.out_tx;
+        let shutdown_rx = &mut *ctx.shutdown_rx;
         let run_command = ctx.run_command;
         let socket_path_override = ctx.socket_path_override;
         let semaphore = ctx.semaphore;
@@ -1370,17 +1403,28 @@ where
             return true;
         }
         let Ok(text) = std::str::from_utf8(raw_line) else {
-            return send_out(out_tx, jsonrpc_error(&Value::Null, -32700, "Parse error")).await;
+            return send_out(
+                out_tx,
+                shutdown_rx,
+                jsonrpc_error(&Value::Null, -32700, "Parse error"),
+            )
+            .await;
         };
         let parsed: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             Err(_) => {
-                return send_out(out_tx, jsonrpc_error(&Value::Null, -32700, "Parse error")).await;
+                return send_out(
+                    out_tx,
+                    shutdown_rx,
+                    jsonrpc_error(&Value::Null, -32700, "Parse error"),
+                )
+                .await;
             }
         };
         let Some(req) = parsed.as_object() else {
             return send_out(
                 out_tx,
+                shutdown_rx,
                 jsonrpc_error(&Value::Null, -32600, "Invalid Request"),
             )
             .await;
@@ -1394,6 +1438,7 @@ where
                 None => {
                     return send_out(
                         out_tx,
+                        shutdown_rx,
                         jsonrpc_error(
                             &Value::Null,
                             -32600,
@@ -1410,10 +1455,20 @@ where
             .unwrap_or(Value::Null);
 
         if req.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            return send_out(out_tx, jsonrpc_error(&err_id, -32600, "Invalid Request")).await;
+            return send_out(
+                out_tx,
+                shutdown_rx,
+                jsonrpc_error(&err_id, -32600, "Invalid Request"),
+            )
+            .await;
         }
         let Some(method) = req.get("method").and_then(Value::as_str) else {
-            return send_out(out_tx, jsonrpc_error(&err_id, -32600, "Invalid Request")).await;
+            return send_out(
+                out_tx,
+                shutdown_rx,
+                jsonrpc_error(&err_id, -32600, "Invalid Request"),
+            )
+            .await;
         };
 
         let params = match req.get("params") {
@@ -1423,6 +1478,7 @@ where
                 if let Some((_, ref id_val)) = parsed_id {
                     return send_out(
                         out_tx,
+                        shutdown_rx,
                         jsonrpc_error(id_val, -32602, "Invalid params: params must be an object"),
                     )
                     .await;
@@ -1452,6 +1508,7 @@ where
                 let version = negotiate_protocol_version(params);
                 send_out(
                     out_tx,
+                    shutdown_rx,
                     jsonrpc_result(
                         &id_val,
                         json!({
@@ -1466,23 +1523,29 @@ where
                 )
                 .await
             }
-            "ping" => send_out(out_tx, jsonrpc_result(&id_val, json!({}))).await,
+            "ping" => send_out(out_tx, shutdown_rx, jsonrpc_result(&id_val, json!({}))).await,
             "tools/list" => {
                 send_out(
                     out_tx,
+                    shutdown_rx,
                     jsonrpc_result(&id_val, json!({ "tools": mcp_tools_list() })),
                 )
                 .await
             }
             "tools/call" => {
                 let Some(p) = params else {
-                    return send_out(out_tx, jsonrpc_error(&id_val, -32602, "Invalid params"))
-                        .await;
+                    return send_out(
+                        out_tx,
+                        shutdown_rx,
+                        jsonrpc_error(&id_val, -32602, "Invalid params"),
+                    )
+                    .await;
                 };
                 let Some(tool_name) = p.get("name").and_then(Value::as_str).map(str::to_string)
                 else {
                     return send_out(
                         out_tx,
+                        shutdown_rx,
                         jsonrpc_error(&id_val, -32602, "Invalid params: missing tool name"),
                     )
                     .await;
@@ -1493,6 +1556,7 @@ where
                     Some(_) => {
                         return send_out(
                             out_tx,
+                            shutdown_rx,
                             jsonrpc_error(
                                 &id_val,
                                 -32602,
@@ -1503,6 +1567,7 @@ where
                     }
                 };
                 let tx = out_tx.clone();
+                let mut task_shutdown_rx = shutdown_rx.clone();
                 let runner = Arc::clone(run_command);
                 let sock = socket_path_override.clone();
                 let sem = Arc::clone(semaphore);
@@ -1534,7 +1599,7 @@ where
                             ),
                         };
                     if !cancelled_task.load(Ordering::Acquire) {
-                        let _ = tx.send(resp).await;
+                        let _ = send_out(&tx, &mut task_shutdown_rx, resp).await;
                     }
                     Some((task_id_key, task_gen))
                 });
@@ -1554,6 +1619,7 @@ where
             _ => {
                 send_out(
                     out_tx,
+                    shutdown_rx,
                     jsonrpc_error(&id_val, -32601, format!("Method not found: {method}")),
                 )
                 .await
@@ -1563,7 +1629,7 @@ where
 
     loop {
         tokio::select! {
-            _ = &mut shutdown => {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
                 abort_all_now = true;
                 break;
             }
@@ -1584,6 +1650,7 @@ where
                         if discarding_oversized {
                             if !send_out(
                                 &out_tx,
+                                &mut shutdown_rx,
                                 jsonrpc_error(
                                     &Value::Null,
                                     -32600,
@@ -1597,6 +1664,7 @@ where
                             let line = line.strip_suffix(b"\r").unwrap_or(&line);
                             let mut ctx = McpLineContext {
                                 out_tx: &out_tx,
+                                shutdown_rx: &mut shutdown_rx,
                                 run_command: &run_command,
                                 socket_path_override: &socket_path_override,
                                 semaphore: &semaphore,
@@ -1623,6 +1691,7 @@ where
                                     pending.shrink_to(0);
                                     send_out(
                                         &out_tx,
+                                        &mut shutdown_rx,
                                         jsonrpc_error(
                                             &Value::Null,
                                             -32600,
@@ -1634,6 +1703,7 @@ where
                                     pending.shrink_to(0);
                                     send_out(
                                         &out_tx,
+                                        &mut shutdown_rx,
                                         jsonrpc_error(
                                             &Value::Null,
                                             -32600,
@@ -1644,6 +1714,7 @@ where
                                     let line = seg.strip_suffix(b"\r").unwrap_or(seg);
                                     let mut ctx = McpLineContext {
                                         out_tx: &out_tx,
+                                        shutdown_rx: &mut shutdown_rx,
                                         run_command: &run_command,
                                         socket_path_override: &socket_path_override,
                                         semaphore: &semaphore,
@@ -1658,6 +1729,7 @@ where
                                     let line = line.strip_suffix(b"\r").unwrap_or(&line);
                                     let mut ctx = McpLineContext {
                                         out_tx: &out_tx,
+                                        shutdown_rx: &mut shutdown_rx,
                                         run_command: &run_command,
                                         socket_path_override: &socket_path_override,
                                         semaphore: &semaphore,
@@ -1702,15 +1774,19 @@ where
     }
 
     if abort_all_now {
+        let _ = shutdown_tx.send(true);
         in_flight.abort_all();
     } else {
         while !in_flight.is_empty() {
             tokio::select! {
-                _ = &mut shutdown => {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    abort_all_now = true;
                     in_flight.abort_all();
                     break;
                 }
                 _ = out_tx.closed() => {
+                    abort_all_now = true;
+                    let _ = shutdown_tx.send(true);
                     in_flight.abort_all();
                     break;
                 }
@@ -1721,6 +1797,10 @@ where
     in_flight_map.clear();
     while in_flight.join_next().await.is_some() {}
     drop(out_tx);
+    if abort_all_now {
+        writer_handle.abort();
+    }
     let _ = writer_handle.await;
+    shutdown_task.abort();
     0
 }

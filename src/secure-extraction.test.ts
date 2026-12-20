@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import test from 'node:test';
+import vm from 'node:vm';
 import { chromium, type Browser } from 'playwright-core';
 import { resolveChromeControllerBinary } from '../scripts/binary-path.js';
 
@@ -238,5 +239,28 @@ test('guarded injection uses the native setter and returns no plaintext result',
     assert.equal(await page.locator('#target').inputValue(), synthetic);
   } finally {
     await browser.close();
+  }
+});
+
+test('guarded-expr validates V8 syntax and rejects postfix ++/-- regex breakouts', () => {
+  for (const goodExpr of [
+    '(() => { let i = 4; return i++ / 2; })()',
+    '(() => { let i = 4; return i-- / 2; })()',
+    '(() => { let i = 4; return ++i / 2; })()',
+  ]) {
+    const compiled = buildGuardedExtractionExpression({ expression: goodExpr });
+    assert.doesNotThrow(() => new vm.Script(compiled), `expected valid V8 script for ${goodExpr}`);
+  }
+  for (const badExpr of [
+    'x => x++ / 1))(); } catch (_) {} globalThis.__pwn = 1; try { (async () => (x => x / 1',
+    'x => x-- / 1))(); } catch (_) {} globalThis.__pwn = 1; try { (async () => (x => x / 1',
+    'of => of / 1))(); } catch (_) {} globalThis.__pwn_of = 1; try { (async () => (x => x / 1',
+    'yield => yield / 1))(); } catch (_) {} globalThis.__pwn_yield = 1; try { (async () => (x => x / 1',
+    'function f(await){ return await / 1; } ))(); } catch (_) {} globalThis.__pwn_await = 1; try { (async () => (()=>{ return 1 / 2 }',
+  ]) {
+    assert.throws(
+      () => buildGuardedExtractionExpression({ expression: badExpr }),
+      /Unterminated|Unbalanced|disallowed/i,
+    );
   }
 });

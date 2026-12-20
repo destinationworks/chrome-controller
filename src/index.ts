@@ -488,9 +488,9 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
   pi.registerTool({
     name: 'chrome_get_page_errors',
     label: 'Chrome Get Page Errors',
-    description: 'Retrieve continuous window, console.error, and network errors captured on the page.',
-    promptSnippet: 'Get accumulated JS console and network errors from a Chrome tab page.',
-    promptGuidelines: ['Use chrome_get_page_errors to inspect uncaught exceptions and console.error messages.'],
+    description: 'Retrieve uncaught window error and unhandledrejection events captured on the page.',
+    promptSnippet: 'Get uncaught window errors and unhandled promise rejections from a Chrome tab page.',
+    promptGuidelines: ['Use chrome_get_page_errors for uncaught window error/unhandledrejection events, and chrome_console_logs for page console.error messages.'],
     parameters: Type.Object({
       tabId: Type.Number({ description: 'Chrome tab id.' }),
       profileId: PROFILE_ID_PARAM,
@@ -695,6 +695,9 @@ export default function chromeControllerPiExtension(pi: ExtensionAPI, options: C
     }),
     async execute(_toolCallId, params, signal) {
       const format = params.format ?? 'png';
+      if (format !== 'png' && format !== 'jpeg' && format !== 'webp') {
+        throw new Error(`Invalid screenshot format: ${String(format)}. Expected "png", "jpeg", or "webp".`);
+      }
       const screenshotOptions: Record<string, unknown> = { format };
       if (params.quality !== undefined) screenshotOptions['quality'] = params.quality;
 

@@ -1,14 +1,14 @@
 {
   "source": "live-extension",
   "manifestName": "p agent extension",
-  "capturedManifestVersion": "1.4.0",
+  "capturedManifestVersion": "1.4.1",
   "demoHtmlSha256": "6628ba8944be15d878b3a412a227250e38af9a655ea60258771ac219f3084e77",
-  "contentScriptSha256": "0b9ee41ffd8f5815d089fdb37496be0979b16000a8ff38b01350d453f5da887e",
+  "contentScriptSha256": "1142b2bb284e88fd01c448983829b2034deb2b436efd2be4ee936c043554d130",
   "contentCssSha256": "da0ae6252e8541b72ab21af0731e64244b7e819d803345d924d2cc19d3548da7",
   "width": 1280,
   "height": 800,
   "snapshotElementCount": 1,
   "overlayBadgeCount": 1,
   "hudExpanded": true,
-  "sha256": "0eb135724b7491984011e79915cf878775b98cab2feab2aa038b33a05c958be8"
+  "sha256": "26a4effb9c23fd4d8e27ad2477842e3bdcbf13e784c430f3bbd63e08973495ee"
 }

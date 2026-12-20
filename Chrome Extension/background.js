@@ -61,12 +61,15 @@ const tabControlGeneration = new Map();
 const controlledGroupIdsByWindow = new Map();
 const groupQueueByWindow = new Map();
 const debuggerQueueByTab = new Map();
+const runtimeEnableRefsByTab = new Map();
 let overlayHidden = false;
 let hudPosition = null;
+let overlayHiddenDirty = false;
+let hudPositionDirty = false;
 const protectedTabGuardsReady = restoreProtectedTabGuards();
 const relayConfigReady = restoreRelayConfig();
 const profileIdReady = initProfileId();
-void restoreOverlayPrefs();
+const overlayPrefsReady = restoreOverlayPrefs();
 
 function validHudPosition(pos) {
   if (!pos || typeof pos !== 'object' || Array.isArray(pos)) return null;
@@ -77,13 +80,15 @@ function validHudPosition(pos) {
 
 async function restoreOverlayPrefs() {
   try {
-    const stored = await chrome.storage.session.get(OVERLAY_HIDDEN_STORAGE_KEY);
-    if (typeof stored?.[OVERLAY_HIDDEN_STORAGE_KEY] === 'boolean') {
+    const stored = await chrome.storage.session.get([
+      OVERLAY_HIDDEN_STORAGE_KEY,
+      HUD_POSITION_STORAGE_KEY,
+    ]);
+    if (!overlayHiddenDirty && typeof stored?.[OVERLAY_HIDDEN_STORAGE_KEY] === 'boolean') {
       overlayHidden = stored[OVERLAY_HIDDEN_STORAGE_KEY];
     }
-    const storedPos = await chrome.storage.session.get(HUD_POSITION_STORAGE_KEY);
-    const valid = validHudPosition(storedPos?.[HUD_POSITION_STORAGE_KEY]);
-    if (valid) hudPosition = valid;
+    const valid = validHudPosition(stored?.[HUD_POSITION_STORAGE_KEY]);
+    if (!hudPositionDirty && valid) hudPosition = valid;
   } catch {
     // Overlay preferences are non-security UX state; keep defaults on error.
   }
@@ -300,27 +305,41 @@ async function unprotectTab(tabIdValue) {
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.action === 'setOverlayHidden') {
+    overlayHiddenDirty = true;
     overlayHidden = Boolean(request.hidden);
-    persistOverlayPrefs();
-    sendResponse({ success: true, hidden: overlayHidden });
+    void (async () => {
+      await overlayPrefsReady;
+      persistOverlayPrefs();
+      sendResponse({ success: true, hidden: overlayHidden });
+    })();
+    return true;
   } else if (request.action === 'setHudPosition') {
     const valid = validHudPosition({ left: request.left, top: request.top });
     if (!valid) {
       sendResponse({ success: false, error: 'Invalid HUD position' });
       return;
     }
+    hudPositionDirty = true;
     hudPosition = valid;
-    persistOverlayPrefs();
-    sendResponse({ success: true, hudPosition });
+    void (async () => {
+      await overlayPrefsReady;
+      persistOverlayPrefs();
+      sendResponse({ success: true, hudPosition });
+    })();
+    return true;
   } else if (request.action === 'getOverlayState') {
-    sendResponse({
-      success: true,
-      overlayHidden,
-      hudPosition,
-      controlledTabId,
-      controlledTabIds: Array.from(controlledTabIds),
-      profileId,
-    });
+    void (async () => {
+      await overlayPrefsReady;
+      sendResponse({
+        success: true,
+        overlayHidden,
+        hudPosition,
+        controlledTabId,
+        controlledTabIds: Array.from(controlledTabIds),
+        profileId,
+      });
+    })();
+    return true;
   } else if (request.action === 'getConnectionState') {
     const nativeState = getNativeState();
     sendResponse({
@@ -773,20 +792,23 @@ async function releaseControlledTab(tabId, reason = 'released') {
   return { success: true, tabId };
 }
 
-async function cleanupManagedTabs(options = {}) {
+async function cleanupManagedTabs(options = {}, context = null) {
   if (options.windowId !== undefined && (!Number.isSafeInteger(options.windowId) || options.windowId < 0)) {
     throw new Error(`Invalid windowId: ${options.windowId}`);
   }
   const windowFilter = options.windowId !== undefined ? { windowId: options.windowId } : {};
   const groups = await chrome.tabGroups.query({ title: CONTROLLED_GROUP_TITLE, ...windowFilter });
+  assertOutputAllowed(context);
   const groupIds = groups.map((group) => group.id);
   const tabs = groupIds.length > 0
     ? await chrome.tabs.query(windowFilter)
     : [];
+  assertOutputAllowed(context);
   const managedTabs = tabs.filter((tab) => groupIds.includes(tab.groupId));
   const tabIds = managedTabs.map((tab) => tab.id).filter((tabId) => typeof tabId === 'number');
 
   if (options.closeTabs === true && tabIds.length > 0) {
+    assertOutputAllowed(context);
     await chrome.tabs.remove(tabIds);
     for (const id of tabIds) {
       bumpTabControlGeneration(id);
@@ -966,8 +988,10 @@ async function sendAnimatedInsertText(tabId, commandParams = {}, context = null)
       { text: char }
     );
     assertOutputAllowed(context);
-    await visualizeAction(tabId, 'insertText', '•', { sound: commandParams.sound !== false });
-    assertOutputAllowed(context);
+    if (!context?.sensitive) {
+      await visualizeAction(tabId, 'insertText', '•', { sound: commandParams.sound !== false });
+      assertOutputAllowed(context);
+    }
     await sleep(delayMs + Math.round(Math.random() * jitterMs));
     assertOutputAllowed(context);
     if (char === ' ' || char === '\n' || /[.,!?;:]/.test(char)) {
@@ -1313,7 +1337,7 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
     assertOutputAllowed(context);
     await setControlledTab(params.tabId, 'sendCommand', context);
     assertOutputAllowed(context);
-    if (!(params.method === 'Input.insertText' && commandParams.animateTyping === true)) {
+    if (!context?.sensitive && !(params.method === 'Input.insertText' && commandParams.animateTyping === true)) {
       await visualizeCdpCommand(params.tabId, params.method, commandParams);
     }
   } else if (action === 'visualizeAction') {
@@ -1371,8 +1395,8 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
       throw new Error('Invalid quality: must be a finite number in [0, 100]');
     }
     const totalFrames = Math.round(duration * fps);
-    if (!Number.isFinite(totalFrames) || totalFrames > MAX_VIDEO_FRAMES) {
-      throw new Error(`Invalid captureVideo frame count ${totalFrames}: maximum is ${MAX_VIDEO_FRAMES}`);
+    if (!Number.isFinite(totalFrames) || totalFrames < 1 || totalFrames > MAX_VIDEO_FRAMES) {
+      throw new Error(`Invalid captureVideo frame count ${totalFrames}: must be between 1 and ${MAX_VIDEO_FRAMES}`);
     }
     const intervalMs = Math.round(1000 / fps);
 
@@ -1456,6 +1480,9 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
     );
   } else if (action === 'getConsoleLogs') {
     const rawTimeout = params.timeoutMs ?? 2000;
+    if (typeof rawTimeout === 'string' && rawTimeout.trim() === '') {
+      throw new Error(`Invalid timeoutMs: must be a finite number in [0, ${MAX_TIMER_MS}]`);
+    }
     const timeout = Number(rawTimeout);
     if (!Number.isFinite(timeout) || timeout < 0 || timeout > MAX_TIMER_MS) {
       throw new Error(`Invalid timeoutMs: must be a finite number in [0, ${MAX_TIMER_MS}]`);
@@ -1468,94 +1495,128 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
     let runtimeEnabled = false;
     let detachedOrClosed = false;
     let truncated = false;
-    let collected;
-    try {
-      await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.enable');
-      runtimeEnabled = true;
-      assertOutputAllowed(context);
-      const logs = [];
-      let totalBytes = 0;
-      const encoder = new TextEncoder();
-      collected = await new Promise((resolve, reject) => {
-        let settled = false;
-        let activeSleep = null;
-        const finish = (err) => {
-          if (settled) return;
-          settled = true;
-          activeSleep?.cancel();
-          chrome.debugger.onEvent.removeListener(onEvent);
-          chrome.debugger?.onDetach?.removeListener(onDetach);
-          chrome.tabs?.onRemoved?.removeListener(onRemoved);
-          if (err) reject(err);
-          else resolve(logs);
+    const logs = [];
+    let totalBytes = 0;
+    const encoder = new TextEncoder();
+    let settled = false;
+    let earlyError = null;
+    let activeSleep = null;
+    let resolveDone = null;
+    let rejectDone = null;
+    const onEvent = (source, method, eventParams) => {
+      if (!context?.sensitive) {
+        const lock = browserOutputLock(context?.epoch);
+        if (lock) {
+          finish(new Error(lock));
+          return;
+        }
+      }
+      if (source?.tabId === params.tabId && method === 'Runtime.consoleAPICalled') {
+        if (logs.length >= MAX_CONSOLE_LOGS) {
+          truncated = true;
+          return;
+        }
+        const entry = {
+          type: eventParams?.type || 'log',
+          arguments: (eventParams?.args || []).map((arg) =>
+            arg && arg.value !== undefined ? arg.value : (arg?.description ?? '')
+          ),
+          timestamp: Date.now(),
         };
-        const onEvent = (source, method, eventParams) => {
-          if (!context?.sensitive) {
-            const lock = browserOutputLock(context?.epoch);
-            if (lock) {
-              finish(new Error(lock));
-              return;
-            }
-          }
-          if (source?.tabId === params.tabId && method === 'Runtime.consoleAPICalled') {
-            if (logs.length >= MAX_CONSOLE_LOGS) {
-              truncated = true;
-              return;
-            }
-            const entry = {
-              type: eventParams?.type || 'log',
-              arguments: (eventParams?.args || []).map((arg) =>
-                arg && arg.value !== undefined ? arg.value : (arg?.description ?? '')
-              ),
-              timestamp: Date.now(),
-            };
-            let entryBytes = 0;
-            try {
-              entryBytes = encoder.encode(JSON.stringify(entry)).length;
-            } catch {
-              entryBytes = MAX_CONSOLE_LOG_BYTES + 1;
-            }
-            if (totalBytes + entryBytes > MAX_CONSOLE_LOG_BYTES) {
-              truncated = true;
-              return;
-            }
-            totalBytes += entryBytes;
-            logs.push(entry);
-          }
-        };
-        const onDetach = (source) => {
-          if (source?.tabId === params.tabId) {
-            detachedOrClosed = true;
-            finish();
-          }
-        };
-        const onRemoved = (tabId) => {
-          if (tabId === params.tabId) {
-            detachedOrClosed = true;
-            finish();
-          }
-        };
-        chrome.debugger.onEvent.addListener(onEvent);
-        chrome.debugger?.onDetach?.addListener(onDetach);
-        chrome.tabs?.onRemoved?.addListener(onRemoved);
-        activeSleep = createCancellableSleep(timeout);
-        void activeSleep.promise.then(() => {
-          if (settled) return;
-          if (!context?.sensitive) {
-            const lock = browserOutputLock(context?.epoch);
-            if (lock) {
-              finish(new Error(lock));
-              return;
-            }
-          }
-          finish();
-        });
-      });
-    } finally {
-      if (runtimeEnabled && !detachedOrClosed) {
+        let entryBytes = 0;
         try {
-          await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.disable');
-        } catch (_) {}
+          entryBytes = encoder.encode(JSON.stringify(entry)).length;
+        } catch {
+          entryBytes = MAX_CONSOLE_LOG_BYTES + 1;
+        }
+        if (totalBytes + entryBytes > MAX_CONSOLE_LOG_BYTES) {
+          truncated = true;
+          return;
+        }
+        totalBytes += entryBytes;
+        logs.push(entry);
+      }
+    };
+    const onDetach = (source) => {
+      if (source?.tabId === params.tabId) {
+        detachedOrClosed = true;
+        runtimeEnableRefsByTab.delete(params.tabId);
+        finish();
+      }
+    };
+    const onRemoved = (tabId) => {
+      if (tabId === params.tabId) {
+        detachedOrClosed = true;
+        runtimeEnableRefsByTab.delete(params.tabId);
+        finish();
+      }
+    };
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      activeSleep?.cancel();
+      chrome.debugger.onEvent.removeListener(onEvent);
+      chrome.debugger?.onDetach?.removeListener(onDetach);
+      chrome.tabs?.onRemoved?.removeListener(onRemoved);
+      if (err) {
+        if (rejectDone) rejectDone(err);
+        else earlyError = err;
+      } else if (resolveDone) {
+        resolveDone(logs);
+      }
+    };
+    let collected;
+    // Register listeners BEFORE Runtime.enable so buffered console logs flushed
+    // during enable are captured instead of dropped.
+    chrome.debugger.onEvent.addListener(onEvent);
+    chrome.debugger?.onDetach?.addListener(onDetach);
+    chrome.tabs?.onRemoved?.addListener(onRemoved);
+    try {
+      await enqueueDebuggerOp(params.tabId, async () => {
+        await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.enable');
+        if (!detachedOrClosed) {
+          runtimeEnabled = true;
+          runtimeEnableRefsByTab.set(params.tabId, (runtimeEnableRefsByTab.get(params.tabId) ?? 0) + 1);
+        }
+      });
+      if (earlyError) throw earlyError;
+      assertOutputAllowed(context);
+      if (detachedOrClosed || settled) {
+        collected = logs;
+      } else {
+        collected = await new Promise((resolve, reject) => {
+          resolveDone = resolve;
+          rejectDone = reject;
+          activeSleep = createCancellableSleep(timeout);
+          void activeSleep.promise.then(() => {
+            if (settled) return;
+            if (!context?.sensitive) {
+              const lock = browserOutputLock(context?.epoch);
+              if (lock) {
+                finish(new Error(lock));
+                return;
+              }
+            }
+            finish();
+          });
+        });
+      }
+    } finally {
+      finish();
+      if (runtimeEnabled) {
+        await enqueueDebuggerOp(params.tabId, async () => {
+          const remaining = Math.max(0, (runtimeEnableRefsByTab.get(params.tabId) ?? 1) - 1);
+          if (remaining === 0) {
+            runtimeEnableRefsByTab.delete(params.tabId);
+            if (!detachedOrClosed && (context?.sensitive || !browserOutputLock(context?.epoch))) {
+              try {
+                await chrome.debugger.sendCommand({ tabId: params.tabId }, 'Runtime.disable');
+              } catch (_) {}
+            }
+          } else {
+            runtimeEnableRefsByTab.set(params.tabId, remaining);
+          }
+        });
       }
     }
     assertOutputAllowed(context);
@@ -1563,9 +1624,11 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
       ? { logs: collected, count: collected.length, truncated: true }
       : { logs: collected, count: collected.length };
   } else if (action === 'cleanupManagedTabs') {
-    result = await cleanupManagedTabs(params);
+    result = await cleanupManagedTabs(params, context);
   } else if (action === 'setOverlayHidden') {
+    overlayHiddenDirty = true;
     overlayHidden = Boolean(params.hidden);
+    await overlayPrefsReady;
     persistOverlayPrefs();
     await Promise.all(
       Array.from(controlledTabIds, (id) =>
@@ -1577,6 +1640,7 @@ async function executeAction(action, params = {}, context = { epoch: outputLockE
     );
     result = { success: true, hidden: overlayHidden };
   } else if (action === 'getOverlayState') {
+    await overlayPrefsReady;
     result = {
       success: true,
       overlayHidden,
@@ -1633,13 +1697,20 @@ chrome.debugger.onEvent.addListener(async (source, method, params) => {
   }
 });
 
+chrome.debugger?.onDetach?.addListener((source) => {
+  if (source?.tabId !== undefined) {
+    runtimeEnableRefsByTab.delete(source.tabId);
+  }
+});
+
 chrome.tabs.onRemoved.addListener(async (tabId) => {
-  try { await unprotectTab(tabId); } catch { protectedTabStateUnavailable = true; }
   bumpTabControlGeneration(tabId);
   controlledTabIds.delete(tabId);
+  runtimeEnableRefsByTab.delete(tabId);
   if (controlledTabId === tabId) {
     controlledTabId = lastControlledTabId();
   }
+  try { await unprotectTab(tabId); } catch { protectedTabStateUnavailable = true; }
 });
 
 function isProtectedTab(tabId) {

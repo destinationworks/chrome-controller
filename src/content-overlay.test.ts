@@ -446,6 +446,157 @@ test('browser: content script protects passwords, handles fixed elements, valida
     assert.equal(dynFill.success, true);
     assert.equal(dynFill.redacted, true);
     assert.equal('text' in dynFill, false);
+
+    // 10. Sensitive contenteditable element is redacted in snapshotElements
+    await page.evaluate(() => {
+      const ce = document.createElement('div');
+      ce.id = 'otp-ce';
+      ce.setAttribute('contenteditable', 'true');
+      ce.setAttribute('autocomplete', 'one-time-code');
+      ce.innerText = 'SECRET-OTP-482910';
+      document.body.appendChild(ce);
+    });
+    const ceSnap = await dispatch({ action: 'snapshotElements', showOverlay: false });
+    const ceEntry = (ceSnap.elements as Array<{ selector: string; text: string }>).find((e) => e.selector === 'div#otp-ce');
+    assert.ok(ceEntry, 'sensitive contenteditable element should be listed');
+    assert.equal(ceEntry.text, '', 'sensitive contenteditable innerText must be redacted');
+
+    // 11. Shadow DOM inputs prevent Alt+O hijack and mask visualizeAction typing logs
+    const shadowCheck = await page.evaluate(() => {
+      const host = document.createElement('div');
+      host.id = 'shadow-input-host';
+      document.body.appendChild(host);
+      const sr = host.attachShadow({ mode: 'open' });
+      const inp = document.createElement('input');
+      inp.type = 'password';
+      inp.id = 'shadow-pw';
+      sr.appendChild(inp);
+      inp.focus();
+      const ev = new KeyboardEvent('keydown', { key: 'o', code: 'KeyO', altKey: true, bubbles: true, composed: true, cancelable: true });
+      inp.dispatchEvent(ev);
+      return { defaultPrevented: ev.defaultPrevented };
+    });
+    assert.equal(shadowCheck.defaultPrevented, false, 'Alt+O inside open Shadow DOM input must not be hijacked');
+
+    await dispatch({ action: 'visualizeAction', type: 'insertText', detail: 'ShadowLeakXYZ', sound: false });
+    const shadowHudText = await page.evaluate(() => {
+      const realRoot = Array.from(document.querySelectorAll('#chrome-controller-overlay-root')).find((el) => !el.hasAttribute('data-spoof'))!;
+      return realRoot.textContent || '';
+    });
+    assert.doesNotMatch(shadowHudText, /ShadowLeakXYZ/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('content overlay hydration never overwrites explicit controller state or drag position', async () => {
+  const browser = await launchBrowser();
+  const cssPath = path.join(extensionDir, 'content.css');
+  const jsPath = path.join(extensionDir, 'content.js');
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    await page.setContent('<!doctype html><html><body><p>Hydration race test</p></body></html>');
+    await page.addStyleTag({ path: cssPath });
+    await page.evaluate(`(() => {
+      let resolveHydration = null;
+      window.__resolveHydration = (v) => resolveHydration?.(v);
+      window.__contentListeners = [];
+      window.chrome = {
+        runtime: {
+          onMessage: {
+            addListener: (fn) => window.__contentListeners.push(fn),
+          },
+          sendMessage: (msg) => {
+            if (msg.action === 'getOverlayState') {
+              return new Promise((resolve) => { resolveHydration = resolve; });
+            }
+            return Promise.resolve({ success: true });
+          },
+        },
+      };
+    })()`);
+    await page.addScriptTag({ path: jsPath });
+    await page.evaluate(() => {
+      const listener = (window as any).__contentListeners[0];
+      listener({ action: 'setControllerState', selected: true, overlayHidden: true, reason: 'test' }, {}, () => {});
+      listener({ action: 'setOverlayHidden', hidden: true }, {}, () => {});
+      // Late stale hydration arrives with overlayHidden: false
+      (window as any).__resolveHydration({
+        success: true,
+        overlayHidden: false,
+        hudPosition: { left: '300px', top: '400px' },
+      });
+    });
+    await page.waitForTimeout(25);
+    const state = await page.evaluate(() => {
+      const root = document.getElementById('chrome-controller-overlay-root');
+      const hud = root?.querySelector('.chrome-controller-hud') as HTMLElement | null;
+      return {
+        hidden: root?.classList.contains('chrome-controller-hidden-overlay') ?? false,
+        left: hud?.style.left ?? '',
+        top: hud?.style.top ?? '',
+      };
+    });
+    assert.equal(state.hidden, true, 'late stale hydration must not undo explicit overlayHidden: true');
+    assert.equal(state.left, '300px', 'unset hudPosition should still hydrate cleanly');
+    assert.equal(state.top, '400px');
+
+    // Second page: verify explicit HUD drag before hydration beats stale stored hudPosition.
+    const page2 = await context.newPage();
+    await page2.setContent('<!doctype html><html><body><p>HUD drag hydration race</p></body></html>');
+    await page2.addStyleTag({ path: cssPath });
+    await page2.evaluate(`(() => {
+      let resolveHydration = null;
+      window.__resolveHydration = (v) => resolveHydration?.(v);
+      window.__contentListeners = [];
+      window.chrome = {
+        runtime: {
+          onMessage: {
+            addListener: (fn) => window.__contentListeners.push(fn),
+          },
+          sendMessage: (msg) => {
+            if (msg.action === 'getOverlayState') {
+              return new Promise((resolve) => { resolveHydration = resolve; });
+            }
+            return Promise.resolve({ success: true });
+          },
+        },
+      };
+    })()`);
+    await page2.addScriptTag({ path: jsPath });
+    await page2.evaluate(() => {
+      const listener = (window as any).__contentListeners[0];
+      listener({ action: 'setControllerState', selected: true, reason: 'drag-test' }, {}, () => {});
+    });
+    await page2.hover('.chrome-controller-hud');
+    await page2.waitForFunction(() => {
+      const hud = document.querySelector('.chrome-controller-hud');
+      return hud ? hud.getBoundingClientRect().width >= 300 : false;
+    });
+    const statusBox = await (await page2.$('.chrome-controller-status'))!.boundingBox();
+    assert.ok(statusBox);
+    await page2.mouse.move(statusBox.x + statusBox.width / 2, statusBox.y + statusBox.height / 2);
+    await page2.mouse.down();
+    await page2.mouse.move(120, 180);
+    await page2.mouse.up();
+    const draggedPos = await page2.evaluate(() => {
+      const hud = document.querySelector('.chrome-controller-hud') as HTMLElement;
+      return { left: hud.style.left, top: hud.style.top };
+    });
+    await page2.evaluate(() => {
+      (window as any).__resolveHydration({
+        success: true,
+        overlayHidden: false,
+        hudPosition: { left: '700px', top: '600px' },
+      });
+    });
+    await page2.waitForTimeout(25);
+    const afterHydratePos = await page2.evaluate(() => {
+      const hud = document.querySelector('.chrome-controller-hud') as HTMLElement;
+      return { left: hud.style.left, top: hud.style.top };
+    });
+    assert.deepEqual(afterHydratePos, draggedPos, 'stale hydration must not overwrite dragged HUD position');
   } finally {
     await browser.close();
   }

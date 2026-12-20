@@ -40,11 +40,10 @@ fn validate_regular_owned_file(path: &Path) -> Result<bool, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid` has no preconditions.
-        let uid = unsafe { libc::geteuid() };
+        let uid = crate::pqc::store::current_uid();
         if meta.uid() != uid {
             return Err(format!(
-                "Refusing launcher not owned by current user ({uid}): {}",
+                "Refusing launcher not owned by current user: {}",
                 path.display()
             ));
         }
@@ -180,8 +179,7 @@ pub fn run_install_host(argv: &[String], repo_root_hint: Option<&Path>) -> i32 {
                                 return 1;
                             }
                         };
-                        // SAFETY: `geteuid` has no preconditions.
-                        let uid = unsafe { libc::geteuid() };
+                        let uid = crate::pqc::store::current_uid();
                         if !meta.is_file() || meta.uid() != uid {
                             eprintln!(
                                 "Error: Refusing invalid or unowned launcher path: {}",

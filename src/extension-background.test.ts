@@ -110,6 +110,7 @@ function createWorker(
     localStorage?: Map<string, unknown>;
     now?: () => number;
     storageReadsFailing?: boolean;
+    storageGetImpl?: (keys: string | string[]) => Promise<Record<string, unknown> | undefined>;
     storageSetImpl?: (values: Record<string, unknown>) => Promise<void>;
     distinctNativePorts?: boolean;
     nativePostMessageImpl?: (message: Record<string, unknown>, portIndex: number) => void;
@@ -215,8 +216,19 @@ function createWorker(
     },
     storage: {
       session: {
-        async get(key: string) {
+        async get(key: string | string[]) {
           if (options.storageReadsFailing) throw new Error('synthetic session storage read failure');
+          if (options.storageGetImpl) {
+            const override = await options.storageGetImpl(key);
+            if (override !== undefined) return clone(override);
+          }
+          if (Array.isArray(key)) {
+            const out: Record<string, unknown> = {};
+            for (const k of key) {
+              if (sharedStorage.has(k)) out[k] = clone(sharedStorage.get(k));
+            }
+            return out;
+          }
           return sharedStorage.has(key) ? { [key]: clone(sharedStorage.get(key)) } : {};
         },
         async set(values: Record<string, unknown>) {
@@ -2288,40 +2300,45 @@ test('initial native postMessage throw clears nativePort, schedules reconnect, a
   assert.equal(worker.alarmState.has('reconnect'), true);
 });
 
-test('persistProtectedTabGuards serializes overlapping storage writes so newer guard is never overwritten', async () => {
+test('persistProtectedTabGuards serializes overlapping storage writes after startup completes', async () => {
   const resolvers: Array<() => void> = [];
   const writtenSnapshots: Array<Record<string, number>> = [];
-  const storage = new Map<string, unknown>();
+  let holdWrites = false;
+  const storage = new Map<string, unknown>([
+    ['chromeControllerProtectedTabGuards', { '20': Date.now() + 60_000 }],
+  ]);
   const worker = createWorker(storage, {
     storageSetImpl: (values) => {
-      if ('chromeControllerProtectedTabGuards' in values) {
+      if (holdWrites && 'chromeControllerProtectedTabGuards' in values) {
         writtenSnapshots.push(values.chromeControllerProtectedTabGuards as Record<string, number>);
         return new Promise<void>((resolve) => { resolvers.push(resolve); });
       }
       return Promise.resolve();
     },
   });
-  // First write comes from startup restoreProtectedTabGuards()
+  // Finish startup so protectedTabGuardsReady is resolved before concurrent writes begin.
   await flushWorkerTasks();
-  assert.equal(resolvers.length, 1);
-  // Queue first guard while startup persist is still in flight
+  holdWrites = true;
+
+  // Trigger two genuinely concurrent guard persist calls not blocked by sensitiveActionDepth:
+  // tab 10 reservation + tab 20 unprotect via tabRemoved.
   const p1 = worker.nativeOnMessage.emit({ id: 2020, action: 'syntheticSensitiveFailure', tabId: 10, sensitive: true, guardTtlSeconds: 300 });
+  const p2 = worker.tabRemoved.emit(20);
   await flushWorkerTasks();
-  assert.equal(resolvers.length, 1, 'second write must wait in serialization queue');
-  resolvers.shift()!();
-  await flushWorkerTasks();
-  assert.equal(resolvers.length, 2 - 1);
-  resolvers.shift()!();
-  await flushWorkerTasks();
-  // Drain finalization write
-  while (resolvers.length > 0) {
+  assert.equal(resolvers.length, 1, 'second concurrent persist must wait in persistGuardsQueue');
+  assert.equal(Object.keys(writtenSnapshots[0]).includes('10'), true);
+  // Release writes one by one in FIFO order.
+  let steps = 0;
+  while (resolvers.length > 0 && steps < 10) {
+    steps += 1;
     resolvers.shift()!();
     await flushWorkerTasks();
   }
-  await p1;
+  await Promise.all([p1, p2]);
   const finalMap = storage.get('chromeControllerProtectedTabGuards') as Record<string, number>;
   assert.ok(finalMap['10'] > Date.now(), 'final persisted snapshot must retain tab 10 guard');
-  assert.ok(writtenSnapshots.length >= 2);
+  assert.equal(finalMap['20'], undefined, 'final persisted snapshot must reflect tab 20 removal');
+  assert.ok(writtenSnapshots.length >= 2, 'both concurrent writes must have executed serially');
 });
 
 test('alarm unprotectTab failure sets protectedTabStateUnavailable and locks output', async () => {
@@ -2672,14 +2689,159 @@ test('HUD typing visualization never forwards raw typed text from background wor
 });
 
 test('background stores and returns overlayHidden and sanitized hudPosition via runtime messaging', async () => {
-  const worker = createWorker(new Map());
+  const shared = new Map<string, unknown>();
+  const worker = createWorker(shared);
   await flushWorkerTasks();
   const runtimeHook = (worker.context as unknown as { chrome: { runtime: { onMessage: { emit: (...args: unknown[]) => Promise<void> } } } }).chrome.runtime.onMessage;
   let res: Record<string, unknown> | undefined;
+  await runtimeHook.emit({ action: 'setOverlayHidden', hidden: true }, {}, (r: Record<string, unknown>) => { res = r; });
+  assert.equal(res?.success, true);
+  assert.equal(res?.hidden, true);
   await runtimeHook.emit({ action: 'setHudPosition', left: '120px', top: '240px' }, {}, (r: Record<string, unknown>) => { res = r; });
   assert.equal(res?.success, true);
   await runtimeHook.emit({ action: 'setHudPosition', left: 'expression(alert(1))', top: '10px' }, {}, (r: Record<string, unknown>) => { res = r; });
   assert.equal(res?.success, false);
   await runtimeHook.emit({ action: 'getOverlayState' }, {}, (r: Record<string, unknown>) => { res = r; });
+  assert.equal(res?.overlayHidden, true);
   assert.deepEqual(structuredClone(res?.hudPosition), { left: '120px', top: '240px' });
+
+  // Simulate MV3 cold restart with delayed storage.session.get for overlay prefs.
+  let resolvePrefs: ((v: Record<string, unknown>) => void) | null = null;
+  const coldWorker = createWorker(shared, {
+    storageGetImpl: async (keys) => {
+      if (Array.isArray(keys) && keys.includes('chromeControllerOverlayHidden')) {
+        return new Promise((resolve) => { resolvePrefs = resolve; });
+      }
+      return undefined;
+    },
+  });
+  const coldHook = (coldWorker.context as unknown as { chrome: { runtime: { onMessage: { emit: (...args: unknown[]) => Promise<void> } } } }).chrome.runtime.onMessage;
+  const coldReplies: Array<Record<string, unknown>> = [];
+  const getPromise = coldHook.emit({ action: 'getOverlayState' }, {}, (r: Record<string, unknown>) => { coldReplies.push(r); });
+  await flushWorkerTasks();
+  assert.equal(coldReplies.length, 0, 'getOverlayState must await overlayPrefsReady on cold start');
+  // Concurrent setOverlayHidden + setHudPosition while startup restore is pending must NOT be clobbered.
+  let setRes: Record<string, unknown> | undefined;
+  let posRes: Record<string, unknown> | undefined;
+  const setPromise = coldHook.emit({ action: 'setOverlayHidden', hidden: false }, {}, (r: Record<string, unknown>) => { setRes = r; });
+  const posPromise = coldHook.emit({ action: 'setHudPosition', left: '50px', top: '60px' }, {}, (r: Record<string, unknown>) => { posRes = r; });
+  await flushWorkerTasks();
+  resolvePrefs!({
+    chromeControllerOverlayHidden: true,
+    chromeControllerHudPosition: { left: '120px', top: '240px' },
+  });
+  await Promise.all([getPromise, setPromise, posPromise]);
+  await flushWorkerTasks();
+  assert.equal(setRes?.hidden, false);
+  assert.deepEqual(structuredClone(posRes?.hudPosition), { left: '50px', top: '60px' });
+  assert.equal(coldReplies[0]?.overlayHidden, false, 'dirty local write must win over stale startup restore');
+  assert.deepEqual(structuredClone(coldReplies[0]?.hudPosition), { left: '50px', top: '60px' }, 'dirty hudPosition must win over stale startup restore');
+});
+
+test('getConsoleLogs captures buffered Runtime.enable events, refcounts Runtime.disable, enforces byte cap, and rejects mid-lock', async () => {
+  const clock = virtualClock();
+  let disableCount = 0;
+  let enableCount = 0;
+  const worker = createWorker(new Map(), {
+    timers: clock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Runtime.enable') {
+        enableCount += 1;
+        // Flush a buffered console event synchronously BEFORE Runtime.enable resolves!
+        void worker.debuggerOnEvent.emit({ tabId: 42 }, 'Runtime.consoleAPICalled', {
+          type: 'log',
+          args: [{ value: 'buffered-before-enable' }],
+        });
+      }
+      if (method === 'Runtime.disable') {
+        disableCount += 1;
+      }
+      return {};
+    },
+  });
+  await flushWorkerTasks();
+  const c1 = timeNativeAction(clock, worker, { id: 2501, action: 'getConsoleLogs', tabId: 42, timeoutMs: 200 });
+  const c2 = timeNativeAction(clock, worker, { id: 2502, action: 'getConsoleLogs', tabId: 42, timeoutMs: 500 });
+  const [r1, r2] = await Promise.all([c1, c2]);
+  assert.equal(enableCount, 2);
+  assert.equal(disableCount, 1, 'Runtime.disable must only fire when the last concurrent listener exits');
+  const logs1 = r1.response?.result.logs as Array<{ arguments: unknown[] }>;
+  assert.equal(logs1[0].arguments[0], 'buffered-before-enable');
+  assert.equal(r2.response?.error, undefined);
+
+  // Byte cap (MAX_CONSOLE_LOG_BYTES = 1 MiB) marks truncated: true
+  const bClock = virtualClock();
+  const bWorker = createWorker(new Map(), {
+    timers: bClock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Runtime.enable') {
+        for (let i = 0; i < 4; i += 1) {
+          void bWorker.debuggerOnEvent.emit({ tabId: 42 }, 'Runtime.consoleAPICalled', {
+            type: 'log',
+            args: [{ value: 'X'.repeat(400 * 1024) }],
+          });
+        }
+      }
+      return {};
+    },
+  });
+  const bRes = await timeNativeAction(bClock, bWorker, { id: 2503, action: 'getConsoleLogs', tabId: 42, timeoutMs: 50 });
+  assert.equal(bRes.response?.result.truncated, true);
+  assert.ok((bRes.response?.result.count as number) <= 2);
+
+  // Mid-collection browserOutputLock fails closed
+  const lClock = virtualClock();
+  const lWorker = createWorker(new Map(), {
+    timers: lClock,
+    debuggerSendCommand: async (_t, method) => {
+      if (method === 'Runtime.enable') {
+        lClock.setTimeout(() => {
+          void lWorker.nativeOnMessage.emit({ id: 2505, action: 'syntheticSensitiveFailure', tabId: 99, sensitive: true, guardTtlSeconds: 60 });
+          void lWorker.debuggerOnEvent.emit({ tabId: 42 }, 'Runtime.consoleAPICalled', { type: 'log', args: [{ value: 'leaked' }] });
+        }, 10);
+      }
+      return {};
+    },
+  });
+  const lRes = await timeNativeAction(lClock, lWorker, { id: 2504, action: 'getConsoleLogs', tabId: 42, timeoutMs: 500 });
+  assert.match(String(lRes.response?.error), /locked/i);
+});
+
+test('cleanupManagedTabs re-checks output lock, captureVideo rejects zero frames, and sensitive sendCommand skips HUD', async () => {
+  let removed: number[] = [];
+  const cWorker = createWorker(new Map(), {
+    tabGroupsQuery: async () => {
+      await cWorker.nativeOnMessage.emit({ id: 2600, action: 'syntheticSensitiveFailure', tabId: 77, sensitive: true, guardTtlSeconds: 60 });
+      return [{ id: 1, title: 'AI Tool' }];
+    },
+    tabsQuery: async () => [{ id: 77, groupId: 1 }],
+    tabsRemove: async (ids) => { removed = Array.isArray(ids) ? ids : [ids]; },
+  });
+  await flushWorkerTasks();
+  await cWorker.nativeOnMessage.emit({ id: 2601, action: 'cleanupManagedTabs', closeTabs: true });
+  assert.match(String(cWorker.nativeMessages.find((m) => m.id === 2601)?.error), /locked/i);
+  assert.equal(removed.length, 0, 'cleanupManagedTabs must not remove tabs after output lock activates');
+
+  const vWorker = createWorker(new Map());
+  await flushWorkerTasks();
+  await vWorker.nativeOnMessage.emit({ id: 2602, action: 'captureVideo', tabId: 42, fps: 0.1, duration: 1 });
+  assert.match(String(vWorker.nativeMessages.find((m) => m.id === 2602)?.error), /between 1 and 300/i);
+
+  const hudMessages: string[] = [];
+  const sWorker = createWorker(new Map(), {
+    tabsSendMessage: async (_id, msg) => {
+      if (msg.action === 'visualizeAction') hudMessages.push(String(msg.type));
+      return { success: true };
+    },
+  });
+  await flushWorkerTasks();
+  await sWorker.nativeOnMessage.emit({
+    id: 2603,
+    action: 'sendCommand',
+    tabId: 42,
+    sensitive: true,
+    method: 'Input.insertText',
+    commandParams: { text: 'secret', animateTyping: false },
+  });
+  assert.equal(hudMessages.length, 0, 'sensitive sendCommand must not emit visualizeAction to light DOM');
 });

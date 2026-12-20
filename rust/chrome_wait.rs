@@ -230,17 +230,37 @@ fn validate_capture_video_params(params: &Map<String, Value>) -> Result<(f64, f6
         ));
     }
     let frames = js_round(duration * fps);
-    if !frames.is_finite() || frames > MAX_VIDEO_FRAMES {
+    if !frames.is_finite() || frames < 1.0 || frames > MAX_VIDEO_FRAMES {
         return Err(format!(
-            "Invalid captureVideo frame count {frames}: maximum is {MAX_VIDEO_FRAMES}"
+            "Invalid captureVideo frame count {frames}: must be between 1 and {MAX_VIDEO_FRAMES}"
         ));
     }
     Ok((fps, duration, frames))
 }
 
+fn validate_get_console_logs_params(params: &Map<String, Value>) -> Result<f64, String> {
+    let timeout = match params.get("timeoutMs") {
+        None | Some(Value::Null) => 2000.0,
+        Some(Value::String(s)) if s.trim().is_empty() => {
+            return Err(format!(
+                "Invalid timeoutMs: must be a finite number in [0, {MAX_CHROME_WAIT_MS}]"
+            ));
+        }
+        Some(v) => js_to_number(Some(v)),
+    };
+    if !timeout.is_finite() || timeout < 0.0 || timeout > MAX_CHROME_WAIT_MS as f64 {
+        return Err(format!(
+            "Invalid timeoutMs: must be a finite number in [0, {MAX_CHROME_WAIT_MS}]"
+        ));
+    }
+    Ok(timeout)
+}
+
 fn validate_action_params(action: &str, params: &Map<String, Value>) -> Result<(), String> {
     if action == "captureVideo" {
         let _ = validate_capture_video_params(params)?;
+    } else if action == "getConsoleLogs" {
+        let _ = validate_get_console_logs_params(params)?;
     } else if action == "batch" {
         let items = params
             .get("actions")
@@ -250,8 +270,14 @@ fn validate_action_params(action: &str, params: &Map<String, Value>) -> Result<(
         if let Some(items) = items {
             for item in items {
                 if let Some(obj) = item.as_object() {
-                    if obj.get("action").and_then(Value::as_str) == Some("captureVideo") {
-                        let _ = validate_capture_video_params(obj)?;
+                    match obj.get("action").and_then(Value::as_str) {
+                        Some("captureVideo") => {
+                            let _ = validate_capture_video_params(obj)?;
+                        }
+                        Some("getConsoleLogs") => {
+                            let _ = validate_get_console_logs_params(obj)?;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -280,7 +306,8 @@ fn work_ms(action: &str, params: &Map<String, Value>, bound: Bound) -> f64 {
     }
 
     if action == "getConsoleLogs" {
-        return work_ms_clamp(number_after_truthy_default(params.get("timeoutMs"), 2000.0));
+        let timeout = validate_get_console_logs_params(params).unwrap_or(0.0);
+        return work_ms_clamp(timeout);
     }
 
     if action == "sendCommand" {

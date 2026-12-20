@@ -778,6 +778,51 @@ async fn relay_replaces_stale_ws_client_with_close_1000_and_handles_port_conflic
         }
     });
     wait_for_extension_ready(&server).await;
+    for bad_video in [
+        json!({ "action": "captureVideo", "tabId": 1, "fps": 999, "duration": 999 }),
+        json!({ "action": "captureVideo", "tabId": 1, "fps": 30, "duration": 60 }),
+        json!({ "action": "captureVideo", "tabId": 1, "fps": 0.1, "duration": 1 }),
+    ] {
+        let (st_bad_video, _) = send_relay_http_request(&cfg, &bad_video, 2000)
+            .await
+            .unwrap();
+        assert_eq!(
+            st_bad_video,
+            StatusCode::BAD_REQUEST,
+            "expected 400 on connected relay for {bad_video}"
+        );
+    }
+    let (st_bad_batch_video, bad_batch_body) = send_relay_http_request(
+        &cfg,
+        &json!({ "action": "batch", "actions": [{ "action": "captureVideo", "tabId": 1, "fps": 30, "duration": 60 }] }),
+        2000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        st_bad_batch_video,
+        StatusCode::MULTI_STATUS,
+        "{bad_batch_body:?}"
+    );
+    assert_eq!(
+        bad_batch_body.get("success"),
+        Some(&json!(false)),
+        "{bad_batch_body:?}"
+    );
+    assert!(
+        bad_batch_body
+            .get("results")
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("Invalid captureVideo frame count 1800"),
+        "{bad_batch_body:?}"
+    );
+    assert!(
+        captured.lock().unwrap().is_empty(),
+        "invalid captureVideo requests must never be forwarded to Chrome"
+    );
     let (st_clean, _) = send_relay_http_request(
         &cfg,
         &json!({ "action": "queryTabs", "sensitive": true, "guardTtlSeconds": 100 }),

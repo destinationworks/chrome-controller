@@ -68,8 +68,17 @@ function applyHudPosition(root, pos) {
 function setStoredHudPosition(left, top) {
   const valid = validHudPosition({ left, top });
   if (!valid) return;
+  hudPositionExplicitlySet = true;
   state.hudPosition = valid;
   void sendExtensionMessage({ action: 'setHudPosition', left: valid.left, top: valid.top });
+}
+
+function deepActiveElement(root = document) {
+  let active = root?.activeElement || null;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
 }
 
 function isSensitiveInput(el) {
@@ -374,8 +383,12 @@ function setAudioMuted(muted) {
   }
 }
 
+let overlayHiddenExplicitlySet = false;
+let hudPositionExplicitlySet = false;
+
 function setOverlayHidden(hidden, options = {}) {
   const persist = options.persist !== false;
+  overlayHiddenExplicitlySet = true;
   state.overlayHidden = Boolean(hidden);
   setRootClass('chrome-controller-hidden-overlay', state.overlayHidden);
 
@@ -464,7 +477,7 @@ function snapshotElements(options = {}) {
     const type = el.getAttribute('type') || '';
     const sensitive = isSensitiveInput(el);
     const text = (
-      el.innerText ||
+      (sensitive ? '' : el.innerText) ||
       el.ariaLabel ||
       el.placeholder ||
       (sensitive ? '' : el.value) ||
@@ -637,7 +650,7 @@ function handleVisualAction(request) {
   }
 
   if (type === 'typing' || type === 'insertText') {
-    const masked = isSensitiveInput(document.activeElement);
+    const masked = isSensitiveInput(deepActiveElement());
     logAction(type === 'insertText' ? 'Insert text' : 'Type', masked ? '[redacted]' : request.detail);
     return;
   }
@@ -699,7 +712,8 @@ function wireKeyboardShortcuts() {
     'keydown',
     (e) => {
       if (!state.selected) return;
-      if (isEditableTarget(e.target) || isEditableTarget(document.activeElement)) return;
+      const composedTarget = typeof e.composedPath === 'function' ? e.composedPath()[0] : null;
+      if (isEditableTarget(composedTarget) || isEditableTarget(e.target) || isEditableTarget(deepActiveElement())) return;
       // Alt+O (or Option+O on macOS) toggles overlay visibility on controlled tabs
       if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'o' || e.key === 'O' || e.code === 'KeyO')) {
         e.preventDefault();
@@ -715,14 +729,14 @@ function hydrateOverlayStateFromExtension() {
   if (!IS_TOP_FRAME) return;
   void sendExtensionMessage({ action: 'getOverlayState' }).then((res) => {
     if (!res || typeof res !== 'object' || res.success !== true) return;
-    if (typeof res.overlayHidden === 'boolean') {
+    if (!overlayHiddenExplicitlySet && typeof res.overlayHidden === 'boolean') {
       state.overlayHidden = res.overlayHidden;
       if (overlayRoot && overlayRoot.isConnected) {
         setOverlayHidden(res.overlayHidden, { persist: false });
       }
     }
     const validPos = validHudPosition(res.hudPosition);
-    if (validPos) {
+    if (!hudPositionExplicitlySet && validPos) {
       state.hudPosition = validPos;
       if (overlayRoot && overlayRoot.isConnected) {
         applyHudPosition(overlayRoot, validPos);

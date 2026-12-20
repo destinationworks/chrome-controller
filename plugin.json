@@ -1,6 +1,6 @@
 {
   "name": "chrome-controller",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Local Chrome control bridge for AI agents — Pi plugin + MCP server",
   "author": {
     "name": "Destination Works",
