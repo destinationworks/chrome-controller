@@ -511,7 +511,7 @@ async function handleNativeMessage(message, port = nativePort) {
         throw new Error('Protected-tab reservation failed');
       }
     }
-    const result = await executeAction(action, params, { epoch, sensitive });
+    const result = await executeRequest(action, params, { epoch, sensitive });
     if (reservation) {
       try {
         await finalizeProtectedTab(reservation);
@@ -1060,6 +1060,9 @@ function batchItemsOf(action, params) {
   if (!Array.isArray(items)) {
     throw new Error('Batch payload must include an actions array');
   }
+  if (items.length > MAX_BATCH) {
+    throw new Error(`Batch payload exceeds maximum of ${MAX_BATCH} actions (got ${items.length})`);
+  }
   return items;
 }
 
@@ -1069,9 +1072,6 @@ async function runBatch(actions, options = {}, context = null) {
   const batchContext = { epoch, sensitive };
   if (actions.length === 0) {
     throw new Error('Batch payload must include at least one action');
-  }
-  if (actions.length > MAX_BATCH) {
-    throw new Error(`Batch payload exceeds maximum of ${MAX_BATCH} actions (got ${actions.length})`);
   }
   const mode = options.mode === 'sequential' ? 'sequential' : 'parallel';
   const stopOnError = options.stopOnError !== false;
@@ -1134,6 +1134,51 @@ async function runBatch(actions, options = {}, context = null) {
   }));
 
   return { mode, results, success: results.every((item) => item.success) };
+}
+
+// One worker per profile. Claim the entire ordinary request synchronously, including
+// later batch items. Never queue input that could run after its caller times out.
+const busyTabs = new Map();
+const debuggerActions = new Set(['attachDebugger', 'ensureDebugger', 'detachDebugger']);
+let cleaningTabs = false;
+
+async function executeRequest(action, params, context) {
+  // Protected operations have their own admission, epoch and recovery protocol.
+  if (context.sensitive) return executeAction(action, params, context);
+  const items = batchItemsOf(action, params) ?? [{ action, tabId: params.tabId }];
+  const targets = new Map();
+  let cleanup = false;
+  for (const item of items) {
+    if (item?.action === 'cleanupManagedTabs') cleanup = true;
+    // Keep routing, explicit cancellation and shared console listeners available.
+    if (!Number.isSafeInteger(item?.tabId) || ['hasTab', 'releaseTab', 'getConsoleLogs'].includes(item.action)) continue;
+    // Only debugger lifecycle calls may share their existing per-tab queue.
+    const debuggerOnly = debuggerActions.has(item.action) && targets.get(item.tabId) !== false;
+    targets.set(item.tabId, debuggerOnly);
+  }
+  if ((cleanup && (cleaningTabs || busyTabs.size)) || (targets.size && cleaningTabs)) {
+    throw new Error('Not started: tab is busy with another request');
+  }
+  for (const [id, debuggerOnly] of targets) {
+    const owner = busyTabs.get(id);
+    if (owner && !(debuggerOnly && owner.debuggerOnly)) {
+      throw new Error('Not started: tab is busy with another request');
+    }
+  }
+  if (cleanup) cleaningTabs = true;
+  for (const [id, debuggerOnly] of targets) {
+    const owner = busyTabs.get(id) ?? { debuggerOnly, count: 0 };
+    owner.count++;
+    busyTabs.set(id, owner);
+  }
+  try {
+    return await executeAction(action, params, context);
+  } finally {
+    for (const id of targets.keys()) {
+      if (--busyTabs.get(id).count === 0) busyTabs.delete(id);
+    }
+    if (cleanup) cleaningTabs = false;
+  }
 }
 
 async function executeAction(action, params = {}, context = { epoch: outputLockEpoch, sensitive: false }) {
@@ -1669,7 +1714,7 @@ async function handleWsMessage(message, targetSocket = socket, generation = rela
   }
   let payload;
   try {
-    payload = { result: await executeAction(action, params, { epoch, sensitive: false }) };
+    payload = { result: await executeRequest(action, params, { epoch, sensitive: false }) };
   } catch (err) {
     console.error('Error executing action %s:', action, err);
     payload = { error: err.toString() };

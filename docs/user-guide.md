@@ -354,6 +354,23 @@ Pass `profileId` (reported by `chrome_query_tabs` and `chrome_create_tab`) whene
 more than one profile is connected: the request then goes straight to that profile
 with no probing. secure-clipboard-mcp's browser tools accept it as `profile_id`.
 
+### Concurrent clients in one profile
+
+Send independent page commands to different tabs. The extension reserves each
+target tab for the lifetime of the request it receives, across Native Messaging
+and the relay. A batch delivered together reserves all of its tabs before the
+first item runs. Its own sequential or parallel mode still applies. When the
+host splits a batch across profiles, each worker sees separate requests.
+
+If another request holds a target, the worker replies
+`Not started: tab is busy with another request`. Wait for the owner to finish,
+verify the target again, and retry only the refused request or item. Never
+replay an entire split batch or a timed-out action on this basis. Managed-tab
+cleanup excludes page commands across the profile. Routing probes, explicit
+release, shared console listeners and protected operations keep their existing
+rules. This is per-request exclusion, not ownership across a series of calls.
+Use a sequential batch for ordered input on one tab.
+
 A tab can still disappear or navigate after admission. An uncertain failure once
 the actual secret operation begins retains the existing close-or-quarantine
 behavior. Admission proves target existence in the connected profile at that

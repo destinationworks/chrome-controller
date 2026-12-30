@@ -1,0 +1,22 @@
+# 2026-12-30 — Independent Chrome clients could interleave commands on one tab
+
+- **Status:** Resolved
+- **Task/context:** Check parallel browser automation with independent clients, routing and synthetic tabs.
+- **Unexpected observation or failure:** An evaluation on a busy tab started while an earlier client was still awaiting a page promise.
+- **Evidence:** Two installed MCP clients on 1.4.1 overlapped as expected on different background tabs. On one tab the second client observed the first client's in-progress flag. Both new regression tests dispatched conflicting commands before the fix.
+- **Approaches tried:**
+  - **Attempt:** Rely on the existing group and debugger queues.
+    - **Outcome:** Did not work.
+    - **Why:** Those queues finish before the page command settles.
+  - **Attempt:** Consider a FIFO queue for arbitrary page actions.
+    - **Outcome:** Rejected.
+    - **Why:** A queued click could run after its caller timed out. A host-only lock would also miss the relay and commands still running after a host timeout.
+  - **Attempt:** Reserve all ordinary tab targets in the profile worker before dispatch.
+    - **Outcome:** Worked.
+    - **Why:** Both transports reach the same worker, which can refuse overlapping work before sending input and release ownership on settlement.
+- **Root cause:** Tab routing established location without mutual exclusion for the lifetime of a request.
+- **Resolution:** Check the complete target set synchronously, fail closed on a collision and release in finally. Preserve debugger lifecycle ordering, protected-action precedence, cancellation and shared console listeners.
+- **Verification:** Worker regressions cover both transport directions, independent tabs, batch admission, error cleanup and debugger detachment. Two real isolated Chrome profiles exercised a held page promise, rejection before mutation, reuse and reload.
+- **Prevention/follow-up:** Keep conflict admission at the worker entry points. Do not replay partially dispatched batches. Verify the packaged worker separately after release.
+- **Reusable learning:** Resource setup and operation lifetimes differ. Hold the target through the last asynchronous operation that can affect it.
+- **References:** `Chrome Extension/background.js`, `src/extension-background.test.ts`, `docs/user-guide.md`.
