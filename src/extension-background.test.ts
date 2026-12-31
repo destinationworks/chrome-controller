@@ -1495,9 +1495,10 @@ test('a single relay read in flight when a guard appears returns neither its res
     data: JSON.stringify({ id: 62, action: 'evaluateOnPage', tabId: 42, expression: 'slow-read' }),
   });
   const failing = socket.onmessage?.({
-    data: JSON.stringify({ id: 63, action: 'evaluateOnPage', tabId: 42, expression: 'slow-failing-read' }),
+    data: JSON.stringify({ id: 63, action: 'evaluateOnPage', tabId: 43, expression: 'slow-failing-read' }),
   });
   await flushWorkerTasks();
+  assert.deepEqual(cdp.evaluated().sort(), ['slow-failing-read', 'slow-read']);
   await worker.nativeOnMessage.emit({ id: 64, ...guardedExtraction });
   read.resolve({ result: { value: 'synthetic-secret' } });
   failingRead.reject(new Error('Uncaught ReferenceError: synthetic-secret is not defined'));
@@ -1520,10 +1521,11 @@ test('a single native read in flight when a guard appears returns neither its re
   const failing = worker.nativeOnMessage.emit({
     id: 66,
     action: 'evaluateOnPage',
-    tabId: 42,
+    tabId: 43,
     expression: 'slow-failing-read',
   });
   await flushWorkerTasks();
+  assert.deepEqual(cdp.evaluated().sort(), ['slow-failing-read', 'slow-read']);
   await worker.nativeOnMessage.emit({ id: 67, ...guardedExtraction });
   read.resolve({ result: { value: 'synthetic-secret' } });
   failingRead.reject(new Error('Uncaught ReferenceError: synthetic-secret is not defined'));
@@ -2844,4 +2846,97 @@ test('cleanupManagedTabs re-checks output lock, captureVideo rejects zero frames
     commandParams: { text: 'secret', animateTyping: false },
   });
   assert.equal(hudMessages.length, 0, 'sensitive sendCommand must not emit visualizeAction to light DOM');
+});
+
+test('independent clients cannot interleave page actions on a tab held by a batch', async () => {
+  const cdp = cdpRecorder();
+  const hold = cdp.hold('slow-read');
+  const worker = createWorker(new Map(), { debuggerSendCommand: cdp.send });
+  await flushWorkerTasks();
+  const socket = await openRelayBesideNative(worker);
+  const read = (tabId: number, expression: string) => ({ action: 'evaluateOnPage', tabId, expression });
+  const send = (id: number, tabId: number, expression: string) =>
+    worker.nativeOnMessage.emit({ id, ...read(tabId, expression) });
+  const batch = socket.onmessage?.({ data: JSON.stringify({
+    id: 81, action: 'batch', mode: 'sequential', commands: [read(42, 'slow-read'), read(43, 'later')],
+  }) });
+  await flushWorkerTasks();
+  assert.deepEqual(cdp.evaluated(), ['slow-read']);
+  await send(82, 42, 'conflict');
+  await worker.nativeOnMessage.emit({ id: 83, action: 'batch', actions: [read(44, 'partial'), read(43, 'collision')] });
+  await send(84, 44, 'independent');
+  assert.deepEqual(cdp.evaluated(), ['slow-read', 'independent']);
+  for (const id of [82, 83]) assert.match(String(worker.nativeMessages.find(m => m.id === id)?.error), /Not started: tab is busy/);
+  hold.resolve({});
+  await batch;
+  assert.equal(relayReply(socket, 81)?.result.success, true);
+  await send(85, 42, 'again');
+  assert.deepEqual(cdp.evaluated(), ['slow-read', 'independent', 'later', 'again']);
+});
+
+test('a failed native command releases its tab for the next client', async () => {
+  const cdp = cdpRecorder();
+  const hold = cdp.hold('failed');
+  const worker = createWorker(new Map(), { debuggerSendCommand: cdp.send });
+  await flushWorkerTasks();
+  const read = (id: number, expression: string) =>
+    worker.nativeOnMessage.emit({ id, action: 'evaluateOnPage', tabId: 42, expression });
+  const first = read(91, 'failed');
+  await flushWorkerTasks();
+  await read(92, 'conflict');
+  assert.match(String(worker.nativeMessages.find(m => m.id === 92)?.error), /Not started: tab is busy/);
+  hold.reject(new Error('page gone'));
+  await first;
+  await read(93, 'retry');
+  assert.match(String(worker.nativeMessages.find(m => m.id === 91)?.error), /page gone/);
+  assert.deepEqual(cdp.evaluated(), ['failed', 'retry']);
+});
+
+test('a parallel native batch keeps every tab until the final command settles, even after failure', async () => {
+  const cdp = cdpRecorder();
+  const failure = cdp.hold('fail');
+  const pending = cdp.hold('pending');
+  const worker = createWorker(new Map(), { debuggerSendCommand: cdp.send });
+  await flushWorkerTasks();
+  const socket = await openRelayBesideNative(worker);
+  const batch = worker.nativeOnMessage.emit({ id: 94, action: 'batch', mode: 'parallel', actions: [
+    { action: 'evaluateOnPage', tabId: 42, expression: 'fail' },
+    { action: 'evaluateOnPage', tabId: 43, expression: 'pending' },
+  ] });
+  await flushWorkerTasks();
+  failure.reject(new Error('failed'));
+  await flushWorkerTasks();
+  const screenshot = { action: 'captureScreenshot', tabId: 42 };
+  for (const request of [screenshot, { action: 'batch', actions: [screenshot] }, { action: 'cleanupManagedTabs', closeTabs: true }]) {
+    const id = socket.sent.length + 100;
+    await socket.onmessage?.({ data: JSON.stringify({ id, ...request }) });
+    assert.match(relayReply(socket, id)?.error, /Not started: tab is busy/);
+  }
+  assert.equal(cdp.screenshots(), 0);
+  pending.resolve({});
+  await batch;
+  assert.equal((worker.nativeMessages.find(m => m.id === 94)?.result as {success: boolean}).success, false);
+  await worker.nativeOnMessage.emit({ id: 95, ...screenshot });
+  assert.equal(cdp.screenshots(), 1);
+});
+
+test('a detach cannot interrupt a page command and cleanup excludes new page actions', async () => {
+  const cdp = cdpRecorder();
+  const pending = cdp.hold('pending');
+  const worker = createWorker(new Map(), { debuggerSendCommand: cdp.send });
+  await flushWorkerTasks();
+  const run = (id: number, action: string) => worker.nativeOnMessage.emit({ id, action, tabId: 42 });
+  const first = worker.nativeOnMessage.emit({ id: 96, action: 'evaluateOnPage', tabId: 42, expression: 'pending' });
+  await flushWorkerTasks();
+  await run(97, 'detachDebugger');
+  assert.match(String(worker.nativeMessages.find(m => m.id === 97)?.error), /Not started: tab is busy/);
+  pending.resolve({});
+  await first;
+  const cleanup = worker.nativeOnMessage.emit({ id: 98, action: 'cleanupManagedTabs' });
+  const second = run(99, 'captureScreenshot');
+  await Promise.all([cleanup, second]);
+  assert.match(String(worker.nativeMessages.find(m => m.id === 99)?.error), /Not started: tab is busy/);
+  assert.equal(cdp.screenshots(), 0);
+  await run(100, 'captureScreenshot');
+  assert.equal(cdp.screenshots(), 1);
 });
