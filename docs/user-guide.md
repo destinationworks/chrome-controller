@@ -241,8 +241,12 @@ consulting the relay, plus the host's own view from `hostPing` when available: `
 - **Security**: Chrome spawns `~/.chrome-controller/bin/chrome-controller native-host` directly via standard I/O (`stdio`) after `npm run reinstall -- --extension-id <ID>` (or `scripts/native-host-launcher.sh` when registered via `npm run install-host` without a prior reinstall).
 - If Chrome Controller commands hang rather than fail, the native host may be wedged: the process is
   alive and its socket still accepts connections, but it answers nothing, and SIGTERM will not stop it.
-  Run `npm run watchdog` to identify the state and `npm run watchdog -- --recover` to clear it, then
-  toggle the extension off and on at `chrome://extensions` to make Chrome spawn a fresh host.
+  Run `npm run watchdog` to identify the state and `npm run watchdog -- --recover` to clear it. The
+  extension then starts a fresh host by itself within about a minute.
+- From 1.4.2 the extension connects when Chrome starts and tries again every minute while it has no host,
+  so `No native host is running` normally clears by itself. If it does not (or with an older extension),
+  open any http(s) page and wait up to 90 seconds. Toggle the extension off and on at
+  `chrome://extensions` only when that does not help.
 - MCP tool errors say which side failed. Only `NATIVE_IPC_UNAVAILABLE` means the socket could not be
   reached (no host, or a stale socket), and only that error may fall back to the HTTP relay when
   `CHROME_CONTROLLER_ALLOW_RELAY=1`:

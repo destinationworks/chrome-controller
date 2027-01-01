@@ -87,11 +87,11 @@ TRANSPARENCY & PRIVACY
 • Privacy policy: https://github.com/destinationworks/chrome-controller/blob/main/PRIVACY.md
 
 ------------------------------------------------------------
-WHAT'S NEW IN 1.4.1
+WHAT'S NEW IN 1.4.2
 ------------------------------------------------------------
-• Hardened security & output locking: tightened guarded extraction expression lexing (postfix ++/--), added sensitive contenteditable redaction, Shadow DOM Alt+O and typing-mask support, pre-flight frame-size checks, and output-lock re-checks in cleanupManagedTabs.
-• More reliable console logging and HUD state: registered Debugger listeners before Runtime.enable so buffered logs are captured, refcounted concurrent Runtime.disable calls, fixed MV3 cold-start overlay preference races, and enforced captureVideo frame-count and getConsoleLogs timeoutMs parity.
-• Reliability fixes across the local bridge: closed backpressured IPC sockets cleanly to prevent descriptor leaks, fixed multi-profile guarded capacity/reservation and batch probe-jitter handling, prevented MCP shutdown hangs on stalled stdout, and resolved all CodeQL alerts.
+• The extension now connects to the local bridge as soon as Chrome starts. Before, it could stay asleep after a restart of Chrome or the computer until you opened a web page.
+• If Chrome stops the extension's background worker, the extension now reconnects by itself within about a minute.
+• Two agents can no longer mix their commands on one tab: a page that is busy with one request answers "tab is busy" to the next. Different tabs still work at the same time.
 • No new permissions.
 ```
 

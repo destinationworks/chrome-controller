@@ -60,22 +60,25 @@ pub fn host_state_remediation(key: &str) -> &'static str {
         "wedged" => {
             "The native host process is alive but its event loop is stuck, so it accepts connections and answers nothing. \
 Run `npm run watchdog -- --recover` to clear it (SIGTERM is swallowed in this state and SIGKILL is required), \
-then re-enable the extension at chrome://extensions to make Chrome spawn a fresh host."
+then wait up to 90 seconds: the extension starts a fresh host by itself. Re-enable the extension at chrome://extensions \
+only if it does not."
         }
         "error" => {
             "The native host could not be probed due to a local socket security or PQC configuration error. \
 Check file permissions and ownership on the IPC socket and PQC store (run `chrome-controller pqc-setup status`)."
         }
         "stale-socket" => {
-            "A dead host left its socket file behind. The next host start removes it automatically; \
-re-enable the extension at chrome://extensions to spawn one."
+            "A dead host left its socket file behind. The next host start removes it automatically: open any web page \
+(http or https) in Chrome and wait up to 90 seconds. Only if there is still no host, re-enable the extension at chrome://extensions."
         }
         "down" => {
-            "No native host is running. Re-enable the extension at chrome://extensions so Chrome spawns it, \
+            "No native host is running. Chrome is closed or the extension sleeps: open any web page (http or https) \
+in Chrome and wait up to 90 seconds. Only if there is still no host, re-enable the extension at chrome://extensions \
 and confirm the host manifest is registered with `npm run install-host <EXTENSION_ID>`."
         }
         "extensionSilent" => {
-            "The extension service worker is not responding. Toggle the extension off and on at chrome://extensions \
+            "The extension service worker is not responding. On a busy computer Chrome only answers late: wait a minute \
+and try again. If Chrome itself is frozen, restart Chrome. Otherwise toggle the extension off and on at chrome://extensions \
 (Web Store installs have no Reload button, but the enable toggle restarts the service worker)."
         }
         _ => "",

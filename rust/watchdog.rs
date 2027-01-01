@@ -924,7 +924,7 @@ pub fn format_report(probe: &ProbeResult, recovery: Option<&RecoveryResult>) -> 
     }
 
     if probe.state == HostState::Wedged && recovery.is_none() {
-        lines.push("hint:   run with --recover to escalate SIGTERM -> SIGKILL, then re-enable the extension in chrome://extensions.".to_string());
+        lines.push("hint:   run with --recover to escalate SIGTERM -> SIGKILL, then wait up to 90 seconds for the extension to start a fresh host; re-enable it in chrome://extensions only if it does not.".to_string());
     }
     if let Some(rec) = recovery {
         lines.push(format!("recovery: {}", rec.detail));

@@ -1296,3 +1296,33 @@ async fn mcp_server_exits_promptly_on_shutdown_when_stdout_pipe_is_stalled() {
     assert_eq!(code, 0);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+/// The advice agents pass on to the user. Opening a web page wakes a sleeping extension, a live
+/// extension replaces a killed host within about a minute, and a slow Chrome answers again by
+/// itself, so no state may send the user to the extension toggle first.
+/// See docs/leanings/2027-01-02-extension-stays-asleep-after-chrome-restart.md.
+#[test]
+fn health_advice_offers_the_cheap_remedy_before_the_extension_toggle() {
+    let open_page = ["open any web page", "open a web page"];
+    let wait = ["wait a minute", "wait up to 90 seconds"];
+    for (key, remedies) in [
+        ("wedged", &wait[..]),
+        ("down", &open_page[..]),
+        ("down", &wait[..]),
+        ("stale-socket", &open_page[..]),
+        ("stale-socket", &wait[..]),
+        ("extensionSilent", &wait[..]),
+    ] {
+        let advice = host_state_remediation(key).to_lowercase();
+        let remedy = remedies.iter().filter_map(|r| advice.find(r)).min();
+        assert!(remedy.is_some(), "{key}: none of {remedies:?} in: {advice}");
+        let toggle = ["toggle", "re-enable", "chrome://extensions"]
+            .iter()
+            .filter_map(|t| advice.find(t))
+            .min();
+        assert!(
+            toggle.is_none_or(|t| remedy.unwrap() < t),
+            "{key}: the extensions page comes before the cheap remedy: {advice}"
+        );
+    }
+}
