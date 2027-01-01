@@ -84,6 +84,7 @@ function eventHook() {
       await Promise.all(listeners.map((listener) => listener(...args)));
     },
     clear() { listeners.length = 0; },
+    hasListeners() { return listeners.length > 0; },
   };
 }
 
@@ -108,6 +109,7 @@ function createWorker(
     debuggerAttach?: (target: unknown, version: string) => Promise<void>;
     debuggerDetach?: (target: unknown) => Promise<void>;
     localStorage?: Map<string, unknown>;
+    alarmState?: Map<string, Record<string, unknown>>;
     now?: () => number;
     storageReadsFailing?: boolean;
     storageGetImpl?: (keys: string | string[]) => Promise<Record<string, unknown> | undefined>;
@@ -132,7 +134,8 @@ function createWorker(
   const debuggerOnDetach = eventHook();
   const tabRemoved = eventHook();
   const alarmEvent = eventHook();
-  const alarmState = new Map<string, Record<string, unknown>>();
+  const alarmState = options.alarmState ?? new Map<string, Record<string, unknown>>();
+  const startupEvent = eventHook();
   let queryTabsCalls = 0;
   let removeTabCalls = 0;
   let debuggerSendCalls = 0;
@@ -190,6 +193,7 @@ function createWorker(
       id: 'a'.repeat(32),
       lastError: undefined,
       onMessage: eventHook(),
+      onStartup: startupEvent,
       // Each connect is a fresh port: the previous port's listeners are gone.
       connectNative: () => {
         const portIndex = nativeConnects;
@@ -258,6 +262,7 @@ function createWorker(
       onAlarm: alarmEvent,
       async create(name: string, info: Record<string, unknown>) { alarmState.set(name, clone(info)); },
       async clear(name: string) { return alarmState.delete(name); },
+      async get(name: string) { return clone(alarmState.get(name)); },
     },
     tabs: {
       onRemoved: tabRemoved,
@@ -359,6 +364,7 @@ function createWorker(
     removeTabCalls: () => removeTabCalls,
     setStorageWritesFailing(value: boolean) { storageWritesFailing = value; },
     sockets: WebSocketMock.instances,
+    startupEvent,
     tabRemoved,
   };
 }
@@ -2178,6 +2184,7 @@ test('debugger.onEvent drops events whose pre-await epoch is invalidated by a gu
       id: 'a'.repeat(32),
       lastError: undefined,
       onMessage: eventHook(),
+      onStartup: eventHook(),
       connectNative: () => ({
         onMessage: nativeOnMessage,
         onDisconnect: nativeOnDisconnect,
@@ -2939,4 +2946,60 @@ test('a detach cannot interrupt a page command and cleanup excludes new page act
   assert.equal(cdp.screenshots(), 0);
   await run(100, 'captureScreenshot');
   assert.equal(cdp.screenshots(), 1);
+});
+
+// Chrome does not run an installed extension's worker when the browser starts. It wakes the
+// worker only for an event the worker listens to, and a browser that restarts without a web
+// page sends none of them except runtime.onStartup. See
+// docs/leanings/2027-01-02-extension-stays-asleep-after-chrome-restart.md.
+test('a Chrome start with no web page open wakes the worker and connects it once', async () => {
+  const beforeRestart = createWorker(new Map());
+  // Checked before any await: Chrome ignores a listener that is registered later.
+  assert.equal(beforeRestart.startupEvent.hasListeners(), true,
+    'no runtime.onStartup listener: Chrome leaves the worker asleep and the host is never started');
+
+  const afterRestart = createWorker(new Map());
+  await afterRestart.startupEvent.emit();
+  await flushWorkerTasks();
+  assert.equal(afterRestart.nativeConnects(), 1, 'the start must not open a second native port');
+});
+
+// A worker that dies takes its native port with it, so its own onDisconnect never runs. Only an
+// alarm that was already set can wake the next worker.
+test('a worker that dies while connected leaves an alarm that reconnects the next one', async () => {
+  for (const event of ['relayConfig', 'relayConfigUnavailable']) {
+    const alarmState = new Map<string, Record<string, unknown>>();
+    const storage = new Map<string, unknown>();
+    const connected = createWorker(storage, { alarmState });
+    await flushWorkerTasks();
+    await connected.nativeOnMessage.emit(event === 'relayConfig' ? {
+      event,
+      relay: { instance: 'default', wsPort: 43112, apiKey: TEST_API_KEY, pid: 1, startedAt: new Date().toISOString() },
+    } : { event });
+    await flushWorkerTasks();
+
+    const assertAlarmIsSet = (when: string) => {
+      const period = Number(alarmState.get('reconnect')?.periodInMinutes);
+      assert.ok(period > 0 && period <= 1, `${event}: no repeating alarm ${when}, so nothing wakes the next worker`);
+    };
+    assertAlarmIsSet('after the handshake');
+    await connected.nativeOnMessage.emit({ id: 1, action: 'queryTabs' });
+    await flushWorkerTasks();
+    assertAlarmIsSet('after an ordinary request');
+    await connected.alarmEvent.emit({ name: 'reconnect' });
+    await flushWorkerTasks();
+    assertAlarmIsSet('after it fired while connected');
+    assert.equal(connected.nativeConnects(), 1, `${event}: the alarm must not open a second port while connected`);
+
+    const next = createWorker(storage, { alarmState });
+    await next.alarmEvent.emit({ name: 'reconnect' });
+    await flushWorkerTasks();
+    assert.equal(next.nativeConnects(), 1, `${event}: the woken worker must not connect twice`);
+  }
+});
+
+test('a worker that dies before the host answers also leaves the reconnect alarm', async () => {
+  const worker = createWorker(new Map());
+  await flushWorkerTasks();
+  assert.equal(worker.alarmState.has('reconnect'), true);
 });

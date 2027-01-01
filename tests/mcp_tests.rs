@@ -1296,3 +1296,26 @@ async fn mcp_server_exits_promptly_on_shutdown_when_stdout_pipe_is_stalled() {
     assert_eq!(code, 0);
     assert!(started.elapsed() < Duration::from_secs(1));
 }
+
+/// The advice agents pass on to the user. Opening a web page wakes a sleeping extension, and a
+/// slow Chrome answers again by itself, so no state may send the user to the extensions page first.
+/// See docs/leanings/2027-01-02-extension-stays-asleep-after-chrome-restart.md.
+#[test]
+fn health_advice_offers_the_cheap_remedy_before_the_extension_toggle() {
+    let open_page = ["open any web page", "open a web page"];
+    let wait = ["try again", "retry", "check again"];
+    for (key, remedies) in [
+        ("down", &open_page[..]),
+        ("stale-socket", &open_page[..]),
+        ("extensionSilent", &wait[..]),
+    ] {
+        let advice = host_state_remediation(key).to_lowercase();
+        let remedy = remedies.iter().filter_map(|r| advice.find(r)).min();
+        assert!(remedy.is_some(), "{key}: none of {remedies:?} in: {advice}");
+        let toggle = advice.find("chrome://extensions");
+        assert!(
+            toggle.is_none_or(|t| remedy.unwrap() < t),
+            "{key}: the extensions page comes before the cheap remedy: {advice}"
+        );
+    }
+}
