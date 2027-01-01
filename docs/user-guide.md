@@ -243,6 +243,9 @@ consulting the relay, plus the host's own view from `hostPing` when available: `
   alive and its socket still accepts connections, but it answers nothing, and SIGTERM will not stop it.
   Run `npm run watchdog` to identify the state and `npm run watchdog -- --recover` to clear it, then
   toggle the extension off and on at `chrome://extensions` to make Chrome spawn a fresh host.
+- From 1.4.2 the extension connects when Chrome starts and tries again every minute while it has no host,
+  so `No native host is running` normally clears by itself. If it does not (or with an older extension),
+  open any http(s) page first: that wakes the extension. Toggle it only when a page does not help.
 - MCP tool errors say which side failed. Only `NATIVE_IPC_UNAVAILABLE` means the socket could not be
   reached (no host, or a stale socket), and only that error may fall back to the HTTP relay when
   `CHROME_CONTROLLER_ALLOW_RELAY=1`:

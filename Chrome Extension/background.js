@@ -373,13 +373,11 @@ function connectNative() {
       nativeHandshakeConfirmed = true;
       try {
         if (msg?.event === 'relayConfig') {
-          try { chrome.alarms.clear(RECONNECT_ALARM); } catch (_) {}
           closeWs();
           await configureRelay(msg.relay);
           return;
         }
         if (msg?.event === 'relayConfigUnavailable') {
-          try { chrome.alarms.clear(RECONNECT_ALARM); } catch (_) {}
           closeWs();
           await configureRelay(null);
           return;
@@ -1796,5 +1794,10 @@ chrome.tabGroups.onRemoved.addListener((group) => {
   }
 });
 
+// Chrome starts this worker with the browser only if it listens to onStartup.
+chrome.runtime.onStartup.addListener(() => connectNative());
+// Stays set while connected: a worker that dies takes its port along without onDisconnect,
+// and only an alarm already set wakes the next one.
+scheduleReconnect();
 // Try connecting via Native Messaging host first
 connectNative();

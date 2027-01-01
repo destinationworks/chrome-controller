@@ -1644,7 +1644,7 @@ test('secret target admission reads only matching tab identity and never reserve
     const response = worker.nativeMessages.find((m) => m.id === 901);
     assert.deepEqual(response, outcome === 'present' ? { id: 901, result: { tabId: 42 } } : { id: 901, error: 'Guarded target admission failed' });
     assert.deepEqual([...storage.entries()], before);
-    assert.equal(worker.alarmState.size, 0);
+    assert.deepEqual([...worker.alarmState.keys()].filter((name) => name.startsWith('protected-tab:')), []);
     assert.equal(worker.removeTabCalls(), 0);
     assert.equal(worker.debuggerSendCalls(), 0);
     assert.deepEqual(worker.chromeTouches(), []);
@@ -2381,14 +2381,14 @@ test('WS fallback keeps reconnect alarm active and closes socket once native han
   assert.equal(worker.nativePorts.length, 2, 'reconnect alarm must probe native even while WS is open');
   assert.equal(ws.readyState, 1, 'WS stays usable until native handshake confirms');
 
-  // Handshake confirmation closes WS and clears reconnect alarm
+  // Handshake confirmation closes WS and keeps the reconnect alarm
   const port2 = worker.nativePorts[1];
   await port2.onMessage.emit({
     event: 'relayConfig',
     relay: { instance: 'default', wsPort: 43112, apiKey: TEST_API_KEY, pid: 1, startedAt: new Date().toISOString() },
   });
   assert.equal(ws.readyState, 3, 'WS must close once native handshake confirms');
-  assert.equal(worker.alarmState.has('reconnect'), false, 'reconnect alarm clears after native handshake confirms');
+  assert.equal(worker.alarmState.has('reconnect'), true, 'reconnect alarm outlives the handshake');
 });
 
 test('captureVideo validates bounds with ?? and aborts immediately on detach, tab close, fatal CDP error, or output lock', async () => {

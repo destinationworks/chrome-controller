@@ -67,15 +67,17 @@ then re-enable the extension at chrome://extensions to make Chrome spawn a fresh
 Check file permissions and ownership on the IPC socket and PQC store (run `chrome-controller pqc-setup status`)."
         }
         "stale-socket" => {
-            "A dead host left its socket file behind. The next host start removes it automatically; \
-re-enable the extension at chrome://extensions to spawn one."
+            "A dead host left its socket file behind. The next host start removes it automatically: open any web page \
+(http or https) in Chrome to start one. If that does not help, re-enable the extension at chrome://extensions."
         }
         "down" => {
-            "No native host is running. Re-enable the extension at chrome://extensions so Chrome spawns it, \
+            "No native host is running. Chrome is closed or the extension sleeps: open any web page (http or https) \
+in Chrome and check again after a few seconds. If that does not help, re-enable the extension at chrome://extensions \
 and confirm the host manifest is registered with `npm run install-host <EXTENSION_ID>`."
         }
         "extensionSilent" => {
-            "The extension service worker is not responding. Toggle the extension off and on at chrome://extensions \
+            "The extension service worker is not responding. On a busy computer Chrome only answers late: wait a minute \
+and try again. If Chrome itself is frozen, restart Chrome. Otherwise toggle the extension off and on at chrome://extensions \
 (Web Store installs have no Reload button, but the enable toggle restarts the service worker)."
         }
         _ => "",
