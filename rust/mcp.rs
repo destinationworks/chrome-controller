@@ -60,7 +60,8 @@ pub fn host_state_remediation(key: &str) -> &'static str {
         "wedged" => {
             "The native host process is alive but its event loop is stuck, so it accepts connections and answers nothing. \
 Run `npm run watchdog -- --recover` to clear it (SIGTERM is swallowed in this state and SIGKILL is required), \
-then re-enable the extension at chrome://extensions to make Chrome spawn a fresh host."
+then wait up to 90 seconds: the extension starts a fresh host by itself. Re-enable the extension at chrome://extensions \
+only if it does not."
         }
         "error" => {
             "The native host could not be probed due to a local socket security or PQC configuration error. \
@@ -68,11 +69,11 @@ Check file permissions and ownership on the IPC socket and PQC store (run `chrom
         }
         "stale-socket" => {
             "A dead host left its socket file behind. The next host start removes it automatically: open any web page \
-(http or https) in Chrome to start one. If that does not help, re-enable the extension at chrome://extensions."
+(http or https) in Chrome and wait up to 90 seconds. Only if there is still no host, re-enable the extension at chrome://extensions."
         }
         "down" => {
             "No native host is running. Chrome is closed or the extension sleeps: open any web page (http or https) \
-in Chrome and check again after a few seconds. If that does not help, re-enable the extension at chrome://extensions \
+in Chrome and wait up to 90 seconds. Only if there is still no host, re-enable the extension at chrome://extensions \
 and confirm the host manifest is registered with `npm run install-host <EXTENSION_ID>`."
         }
         "extensionSilent" => {

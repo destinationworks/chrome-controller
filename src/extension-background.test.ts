@@ -1644,7 +1644,7 @@ test('secret target admission reads only matching tab identity and never reserve
     const response = worker.nativeMessages.find((m) => m.id === 901);
     assert.deepEqual(response, outcome === 'present' ? { id: 901, result: { tabId: 42 } } : { id: 901, error: 'Guarded target admission failed' });
     assert.deepEqual([...storage.entries()], before);
-    assert.deepEqual([...worker.alarmState.keys()].filter((name) => name.startsWith('protected-tab:')), []);
+    assert.deepEqual([...worker.alarmState.keys()], ['reconnect'], 'admission must not set a protected-tab alarm');
     assert.equal(worker.removeTabCalls(), 0);
     assert.equal(worker.debuggerSendCalls(), 0);
     assert.deepEqual(worker.chromeTouches(), []);
@@ -2949,8 +2949,8 @@ test('a detach cannot interrupt a page command and cleanup excludes new page act
 });
 
 // Chrome does not run an installed extension's worker when the browser starts. It wakes the
-// worker only for an event the worker listens to, and a browser that restarts without a web
-// page sends none of them except runtime.onStartup. See
+// worker only for an event the worker listens to. A browser that starts without a web page sends
+// runtime.onStartup at once; the alarm is the slower second way. See
 // docs/leanings/2027-01-02-extension-stays-asleep-after-chrome-restart.md.
 test('a Chrome start with no web page open wakes the worker and connects it once', async () => {
   const beforeRestart = createWorker(new Map());
@@ -2964,8 +2964,8 @@ test('a Chrome start with no web page open wakes the worker and connects it once
   assert.equal(afterRestart.nativeConnects(), 1, 'the start must not open a second native port');
 });
 
-// A worker that dies takes its native port with it, so its own onDisconnect never runs. Only an
-// alarm that was already set can wake the next worker.
+// A worker that dies takes its native port with it, so its own onDisconnect never runs. With no
+// page event, only an alarm that was already set wakes the next worker.
 test('a worker that dies while connected leaves an alarm that reconnects the next one', async () => {
   for (const event of ['relayConfig', 'relayConfigUnavailable']) {
     const alarmState = new Map<string, Record<string, unknown>>();

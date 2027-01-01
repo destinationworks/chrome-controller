@@ -24,7 +24,7 @@ Use this skill when the user asks you to control Chrome, inspect browser tabs, c
 4. **Standalone Relay Server (Fallback Only)** — `npm start` (opens HTTP/WS ports). **STRICTLY RESTRICTED**: Ports may ONLY be used when Native Messaging fails, and requires explicit user notification.
 
 > [!TIP]
-> **Hanging tools?** Run `npm run watchdog`. A wedged host keeps its socket bound and answers nothing, so commands hang instead of failing; `npm run watchdog -- --recover` clears it, then re-enable the extension at `chrome://extensions`. A failed tool call is not proof the host died: confirm with `npm run watchdog` before saying so.
+> **Hanging tools?** Run `npm run watchdog`. A wedged host keeps its socket bound and answers nothing, so commands hang instead of failing; `npm run watchdog -- --recover` clears it, and the extension starts a fresh host within about a minute; re-enable it at `chrome://extensions` only if it does not. A failed tool call is not proof the host died: confirm with `npm run watchdog` before saying so.
 
 ## Install
 

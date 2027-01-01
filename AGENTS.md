@@ -22,8 +22,9 @@ The controller supports two operational modes:
    npm run watchdog            # alive | wedged | stale-socket | down
    npm run watchdog -- --recover   # escalates SIGTERM -> SIGKILL on a wedged host
    ```
-   Then re-enable the extension at `chrome://extensions` so Chrome spawns a fresh host
-   (Web Store installs have no Reload button; the enable toggle restarts the service worker).
+   The extension then starts a fresh host by itself within about a minute. Only if it does not within
+   90 seconds, re-enable it at `chrome://extensions` (Web Store installs have no Reload button; the
+   enable toggle restarts the service worker).
 
    A failed browser tool is not evidence that the host died. The MCP server labels only a failed
    connect as `NATIVE_IPC_UNAVAILABLE`; an unprefixed error is the host's own answer (e.g. Chrome
