@@ -382,6 +382,7 @@ Follow the guard-history and expiry requirements below and preserve unrelated ta
 
 1. Record the source revision and package version, then run `npm ci --ignore-scripts`,
    `npm run typecheck`, `npm run lint`, `npm test`, `npm run build`, and `npm audit --audit-level=low`.
+   On macOS, use a short private `TMPDIR` for tests so generated Unix socket paths fit.
    Verify CI on the merged commit before updating the runtime. Advisory data can change
    between a passing pull request and the build on `main`, even with an identical lockfile.
    The Pi CLI is a pinned development dependency and an optional runtime peer. MCP-only
