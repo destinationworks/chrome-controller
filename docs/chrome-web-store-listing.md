@@ -91,6 +91,7 @@ WHAT'S NEW IN 1.4.2
 ------------------------------------------------------------
 • The extension now connects to the local bridge as soon as Chrome starts. Before, it could stay asleep after a restart of Chrome or the computer until you opened a web page.
 • If Chrome stops the extension's background worker, the extension now reconnects by itself within about a minute.
+• Two agents can no longer mix their commands on one tab: a page that is busy with one request answers "tab is busy" to the next. Different tabs still work at the same time.
 • No new permissions.
 ```
 
