@@ -2965,7 +2965,7 @@ test('a Chrome start with no web page open wakes the worker and connects it once
 });
 
 // A worker that dies takes its native port with it, so its own onDisconnect never runs. With no
-// page event, only an alarm that was already set wakes the next worker.
+// other event, only an alarm that was already set wakes the next worker.
 test('a worker that dies while connected leaves an alarm that reconnects the next one', async () => {
   for (const event of ['relayConfig', 'relayConfigUnavailable']) {
     const alarmState = new Map<string, Record<string, unknown>>();

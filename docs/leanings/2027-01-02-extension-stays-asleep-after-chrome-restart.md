@@ -20,7 +20,7 @@
     - **Outcome:** Partial
     - **Why:** With the extension process at priority 4, as in the owner's Chrome, answers through the extension slowed from 28 ms to 73 ms (median) and from 37 ms to 377 ms (worst), while the host's own answers did not change. The real 8 s limit was not reached; that needs the load of 130 to 430 seen in most of those outages.
 - **Root cause:**
-  1. `background.js` had no `chrome.runtime.onStartup` listener. Chrome starts an installed extension's worker only for an event it listens to, so after a Chrome start without an http(s) page (whose content script sends a message) nothing woke it.
+  1. `background.js` had no `chrome.runtime.onStartup` listener. Chrome starts an installed extension's worker only for an event it listens to, so after a Chrome start without an http(s) page (whose content script sends a message) it slept until some other event it listens to, such as a closed tab.
   2. The worker cleared its `reconnect` alarm once the host answered. If the worker then died, its port died with it, `onDisconnect` never ran, and no alarm was left to wake the next worker.
   3. Silence of a live host has more than one cause. Chrome itself was frozen on 2026-12-27 (WindowServer reported the browser process as unresponsive from 04:40 until it was killed at 07:15); why it froze is unknown. Most other cases coincide with an overloaded Mac.
   4. The health advice named the extension toggle first, so people were asked for it even when a page or a short wait was enough.

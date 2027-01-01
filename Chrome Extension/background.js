@@ -1797,7 +1797,7 @@ chrome.tabGroups.onRemoved.addListener((group) => {
 // Chrome starts this worker with the browser only if it listens to onStartup.
 chrome.runtime.onStartup.addListener(() => connectNative());
 // Stays set while connected: a worker that dies takes its port along without onDisconnect,
-// and without a page event only an alarm already set wakes the next one.
+// and without another event only an alarm already set wakes the next one.
 scheduleReconnect();
 // Try connecting via Native Messaging host first
 connectNative();
